@@ -43,13 +43,15 @@ import { AuthoritativeLedger, computeUsageRollup } from './ledger.mjs';
 import { countProbeHits, MAX_PROBE_HITS } from './coverage.mjs';
 import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
-  PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO, VALID_PROVIDERS,
+  AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
+  ROLE_POLICY_TABLE, UnresolvedModelSlugError, VALID_PROVIDERS,
   invoke, isStrictlyReadOnlyRole, loadNativeRoleBody, ModelRouter,
   normalizeProvider, normalizeStudioUsage, parseResponseEnvelope, parseResponsePacket,
   realAgyRefusalUnderNodeTest, redactStudioKey, resolveProvider, resolveSlug,
   resolveStudioRoute, hasStudioApiKey, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
   argonQuotaBreakerState, tripArgonQuotaBreaker, isArgonSlug, formatDurationKo,
 } from './runner.mjs';
+import { isDelegationAllowed } from '../src/core/studio-tool-adapter.mjs';
 import { invokeStudio } from './studio-runner.mjs';
 import { createInterface } from 'node:readline';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
@@ -280,9 +282,9 @@ export function parseZenEnvelope(stdout, redactOpts = undefined) {
  * Resolves Zen's exact slug from the frozen ROLE_POLICY_TABLE against the
  * installed agy surface. NTG_ZEN_MODEL pins a slug explicitly instead.
  */
-export function resolveZenModel({ agyPath = process.env.AGY_PATH || 'agy', installedModels } = {}) {
+export function resolveZenModel({ agyPath = process.env.AGY_PATH || 'agy', installedModels, ...rest } = {}) {
   if (process.env.NTG_ZEN_MODEL) return process.env.NTG_ZEN_MODEL;
-  return resolveSlug(ZEN_ROLE, { agyPath, installedModels });
+  return resolveSlug(ZEN_ROLE, { ...rest, agyPath, installedModels });
 }
 
 /**
@@ -308,6 +310,19 @@ function safeStudioModelForRole(role, routeOpts) {
   } catch {
     return null;
   }
+}
+
+function isEligiblePreSpawnStudioFallbackError(err, normalizedRole) {
+  if (err instanceof AuthorityExpansionError) return false;
+  if (!(err instanceof UnresolvedModelSlugError)) return false;
+  if (
+    err.reason === 'EXCLUDED_MODEL' ||
+    err.reason === 'INVALID_OVERRIDE' ||
+    err.reason === 'AGY_REFUSED_UNDER_NODE_TEST'
+  ) {
+    return false;
+  }
+  return Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole);
 }
 
 function attachStateAwareHandoff(err, role, { hasStudioKey, studioModel }) {
@@ -356,8 +371,14 @@ export function nativeZen(request, opts = {}) {
     shellSafetyGuardPath,
     zenShellGuardPath,
     pythonBin,
+    delegateHandler,
+    delegationChain,
+    maxDelegationDepth,
   } = opts;
   const startTime = Date.now();
+  const deadlineMs = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs)
+    ? opts.deadlineMs
+    : startTime + timeout;
   const effectiveEnv =
     customEnv && typeof customEnv === 'object' ? { ...process.env, ...customEnv } : process.env;
   const redactOpts = { apiKey, env: effectiveEnv };
@@ -374,52 +395,76 @@ export function nativeZen(request, opts = {}) {
     + 'coverage_sites, check the candidate coverage_table rows against them; '
     + 'still search beyond the table. Request:\n' + JSON.stringify(request);
 
-  if (resolvedProvider === PROVIDER_STUDIO) {
-    return (async () => {
-      const studioRoute = resolveStudioRoute(ZEN_ROLE, {
-        ...opts,
-        studioModel,
-        modelOverride,
+  const invokeZenViaStudio = async (fallbackMeta = null) => {
+    const studioRoute = resolveStudioRoute(ZEN_ROLE, {
+      ...opts,
+      studioModel,
+      modelOverride,
+      env: effectiveEnv,
+      apiKey,
+    });
+    const res = await invokeStudio(
+      ZEN_ROLE,
+      { task: instruction },
+      {
+        model: studioRoute.model,
+        enableTools: enableTools ?? true,
+        cwd,
+        timeout,
+        deadlineMs,
         env: effectiveEnv,
         apiKey,
-      });
-      const res = await invokeStudio(
-        ZEN_ROLE,
-        { task: instruction },
-        {
-          model: studioRoute.model,
-          enableTools: enableTools ?? true,
-          cwd,
-          timeout,
-          env: effectiveEnv,
-          apiKey,
-          fetchImpl,
-          maxToolTurns,
-          roleBodyDir,
-          commandTimeoutMs,
-          guardTimeoutMs,
-          shellSafetyGuardPath,
-          zenShellGuardPath,
-          pythonBin,
-        }
-      );
-      if (!res.ok) {
-        const err = new Error(
-          redact(`zen studio invocation failed: ${res.error}${res.message ? `: ${res.message}` : ''}`)
-        );
-        err.error = res.error;
-        err.provider = PROVIDER_STUDIO;
-        throw err;
+        fetchImpl,
+        maxToolTurns,
+        roleBodyDir,
+        commandTimeoutMs,
+        guardTimeoutMs,
+        shellSafetyGuardPath,
+        zenShellGuardPath,
+        pythonBin,
+        delegateHandler,
+        delegationChain,
+        maxDelegationDepth,
       }
-      const packet = parseZenPacketText(res.response, normalizeStudioUsage(res.usage));
-      packet.duration_ms = Math.max(0, Date.now() - startTime);
-      packet.slug = studioRoute.model;
-      packet.provider = PROVIDER_STUDIO;
-      return packet;
-    })();
+    );
+    if (!res.ok) {
+      const err = new Error(
+        redact(`zen studio invocation failed: ${res.error}${res.message ? `: ${res.message}` : ''}`)
+      );
+      err.error = res.error;
+      err.provider = PROVIDER_STUDIO;
+      throw err;
+    }
+    const packet = parseZenPacketText(res.response, normalizeStudioUsage(res.usage));
+    packet.duration_ms = Math.max(0, Date.now() - startTime);
+    packet.slug = studioRoute.model;
+    packet.provider = PROVIDER_STUDIO;
+    if (fallbackMeta) {
+      Object.assign(packet, fallbackMeta);
+    }
+    return packet;
+  };
+
+  if (resolvedProvider === PROVIDER_STUDIO) {
+    return invokeZenViaStudio();
   }
 
-  let slug = resolveZenModel({ agyPath, installedModels });
+  let slug;
+  try {
+    slug = resolveZenModel({ ...opts, agyPath, installedModels });
+  } catch (err) {
+    if (
+      resolvedProvider === PROVIDER_AUTO &&
+      isEligiblePreSpawnStudioFallbackError(err, ZEN_ROLE) &&
+      hasStudioApiKey(redactOpts)
+    ) {
+      return invokeZenViaStudio({
+        fallback_from: PROVIDER_AGY,
+        fallback_reason: err.reason || err.error || 'UNRESOLVED_MODEL_SLUG',
+      });
+    }
+    throw err;
+  }
   const prompt = `${loadNativeRoleBody(ZEN_ROLE, { roleBodyDir, env: effectiveEnv })}\n\n${instruction}`;
   const args = [
     '--model', slug,
@@ -533,11 +578,17 @@ export function nativeSpecialist(role, slice, opts = {}) {
     shellSafetyGuardPath,
     zenShellGuardPath,
     pythonBin,
+    delegateHandler,
+    delegationChain,
+    maxDelegationDepth,
   } = opts;
   const normalizedRole = typeof role === 'string' && role.trim().toLowerCase() === 'strix_halo'
     ? 'strix-halo'
     : String(role || '').trim().toLowerCase();
   const startTime = Date.now();
+  const deadlineMs = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs)
+    ? opts.deadlineMs
+    : startTime + timeout;
   const effectiveEnv =
     customEnv && typeof customEnv === 'object' ? { ...process.env, ...customEnv } : process.env;
   const redactOpts = { apiKey, env: effectiveEnv };
@@ -585,6 +636,7 @@ export function nativeSpecialist(role, slice, opts = {}) {
         enableTools: enableTools ?? true,
         cwd,
         timeout,
+        deadlineMs,
         env: effectiveEnv,
         apiKey,
         fetchImpl,
@@ -595,6 +647,9 @@ export function nativeSpecialist(role, slice, opts = {}) {
         shellSafetyGuardPath,
         zenShellGuardPath,
         pythonBin,
+        delegateHandler,
+        delegationChain,
+        maxDelegationDepth,
       }
     );
     if (!res.ok) {
@@ -628,12 +683,27 @@ export function nativeSpecialist(role, slice, opts = {}) {
     return invokeSpecialistViaStudio();
   }
 
+  const agyPath = explicitAgyPath || process.env.AGY_PATH || 'agy';
+  let slug;
+  try {
+    slug = resolveSlug(normalizedRole, { ...opts, agyPath, installedModels, ...(shouldEscalate ? { escalate: true } : {}) });
+  } catch (err) {
+    if (
+      resolvedProvider === PROVIDER_AUTO &&
+      isEligiblePreSpawnStudioFallbackError(err, normalizedRole) &&
+      hasStudioApiKey(redactOpts)
+    ) {
+      return invokeSpecialistViaStudio({
+        fallback_from: PROVIDER_AGY,
+        fallback_reason: err.reason || err.error || 'UNRESOLVED_MODEL_SLUG',
+      });
+    }
+    throw err;
+  }
   const refusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
   if (refusal) {
     throw new Error(refusal.message);
   }
-  const agyPath = explicitAgyPath || process.env.AGY_PATH || 'agy';
-  const slug = resolveSlug(normalizedRole, { agyPath, installedModels, ...(shouldEscalate ? { escalate: true } : {}) });
   const prompt = `${loadNativeRoleBody(normalizedRole, { roleBodyDir, env: effectiveEnv })}\n\n${instruction}`;
   const args = [
     '--model', slug,
@@ -890,6 +960,7 @@ export async function main(argv, deps = {}) {
 
   let ledgerOpen = false;
   let controller;
+  let hostStudioDelegateHandler = deps.runnerOptions?.delegateHandler;
 
   // Display-only GUI event stream (#175): one events.jsonl line beside the
   // ledger per runner-dispatched role invocation start/end. Best-effort: an
@@ -1040,7 +1111,7 @@ export async function main(argv, deps = {}) {
     return result;
   };
 
-  const wrappedInvokeZen = async (request) => {
+  const wrappedInvokeZen = async (request, zenOpts = {}) => {
     const startTime = Date.now();
     const milestoneId = request?.milestone_id ?? request?.run_id ?? (ledgerOpen ? controller?.state?.current_milestone : null) ?? null;
     let slug = null;
@@ -1055,6 +1126,7 @@ export async function main(argv, deps = {}) {
     const baseInvokeZen = deps.invokeZen ?? (req => nativeZen(req, {
       ...spineRunnerOptions,
       timeout: roleTimeoutMs(ZEN_ROLE),
+      ...zenOpts,
     }));
     let verdict;
     try {
@@ -1261,6 +1333,72 @@ export async function main(argv, deps = {}) {
     });
     return result;
   };
+
+  if (typeof hostStudioDelegateHandler !== 'function') {
+    hostStudioDelegateHandler = async ({
+      callerRole,
+      targetRole,
+      task,
+      packet: childPacket,
+      escalate,
+      cwd: childCwd,
+      deadlineMs,
+      timeoutMs,
+      delegationChain,
+      maxDelegationDepth,
+      env: childEnv,
+    }) => {
+      if (!isDelegationAllowed(callerRole, targetRole)) {
+        const err = new Error(`Role "${callerRole}" is not authorized to delegate to "${targetRole}".`);
+        err.error = 'DELEGATION_TARGET_DENIED';
+        throw err;
+      }
+      const remaining = typeof deadlineMs === 'number' && Number.isFinite(deadlineMs)
+        ? Math.max(1, deadlineMs - Date.now())
+        : timeoutMs;
+      const sharedChildOpts = {
+        provider: PROVIDER_STUDIO,
+        ...(childCwd ? { cwd: childCwd } : {}),
+        ...(remaining !== undefined ? { timeout: remaining } : {}),
+        ...(typeof deadlineMs === 'number' ? { deadlineMs } : {}),
+        ...(escalate ? { escalate: true } : {}),
+        ...(Array.isArray(delegationChain) ? { delegationChain } : {}),
+        ...(typeof maxDelegationDepth === 'number' ? { maxDelegationDepth } : {}),
+        ...(childEnv ? { env: childEnv } : {}),
+        delegateHandler: hostStudioDelegateHandler,
+      };
+      if (targetRole === ZEN_ROLE) {
+        return wrappedInvokeZen(
+          {
+            ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+            task,
+          },
+          sharedChildOpts
+        );
+      }
+      if (['strix-halo', 'bobcat', 'jaguar', 'puma'].includes(targetRole)) {
+        return wrappedInvokeSpecialist(
+          targetRole,
+          {
+            ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+            task,
+          },
+          sharedChildOpts
+        );
+      }
+      return wrappedInvokeRole(
+        targetRole,
+        {
+          ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+          task,
+        },
+        sharedChildOpts
+      );
+    };
+    if (spineRunnerOptions.delegateHandler === undefined) {
+      spineRunnerOptions.delegateHandler = hostStudioDelegateHandler;
+    }
+  }
 
   const resolvedPlanningDecisionValue =
     opts.planningDecision ?? effectiveEnv.NTG_PLANNING_DECISION ?? null;

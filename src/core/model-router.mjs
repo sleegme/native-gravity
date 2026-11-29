@@ -378,7 +378,9 @@ export function listInstalledModels(opts = {}) {
 
   const refusal = realAgyRefusalUnderNodeTest(opts.agyPath);
   if (refusal) {
-    throw new Error(`Failed to list installed models: ${refusal.message}`);
+    const err = new Error(`Failed to list installed models: ${refusal.message}`);
+    err.code = "AGY_REFUSED_UNDER_NODE_TEST";
+    throw err;
   }
 
   const cacheable = !opts.naviSpawn && !opts.noCache && !opts.refreshCache;
@@ -743,7 +745,12 @@ export function resolveSlug(role, opts = {}) {
     throw new UnresolvedModelSlugError(
       role,
       `Failed to discover installed models for role "${role}": ${err.message}`,
-      { cause: err }
+      {
+        cause: err,
+        ...(err?.code === "AGY_REFUSED_UNDER_NODE_TEST"
+          ? { reason: "AGY_REFUSED_UNDER_NODE_TEST" }
+          : {}),
+      }
     );
   }
 
@@ -946,6 +953,7 @@ export function resolveRouteForProvider(role, opts = {}) {
       err instanceof UnresolvedModelSlugError &&
       err.reason !== "EXCLUDED_MODEL" &&
       err.reason !== "INVALID_OVERRIDE" &&
+      err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
       hasStudioApiKey(opts);
     if (!canFallback) {
       throw err;

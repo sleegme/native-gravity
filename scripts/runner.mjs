@@ -1135,6 +1135,7 @@ async function executeStudioInvocation({
   redactOpts,
   startTime,
   timeout,
+  deadlineMs,
   fallbackMeta = null,
   priorAttempts = 0,
 }) {
@@ -1167,6 +1168,7 @@ async function executeStudioInvocation({
       model: studioRoute.model,
       enableTools: options.enableTools ?? true,
       timeout,
+      ...(typeof deadlineMs === "number" ? { deadlineMs } : {}),
       cwd: options.cwd,
       env: effectiveEnv,
       apiKey: options.apiKey,
@@ -1178,6 +1180,9 @@ async function executeStudioInvocation({
       shellSafetyGuardPath: options.shellSafetyGuardPath,
       zenShellGuardPath: options.zenShellGuardPath,
       pythonBin: options.pythonBin,
+      delegateHandler: options.delegateHandler,
+      delegationChain: options.delegationChain,
+      maxDelegationDepth: options.maxDelegationDepth,
       maxReadBytes: options.maxReadBytes,
       maxOutputChars: options.maxOutputChars,
       maxDirEntries: options.maxDirEntries,
@@ -1327,6 +1332,7 @@ export function invoke(role, packet, opts = {}) {
       redactOpts,
       startTime,
       timeout: totalTimeout,
+      deadlineMs: deadline,
     });
   }
 
@@ -1354,6 +1360,7 @@ export function invoke(role, packet, opts = {}) {
       err instanceof UnresolvedModelSlugError &&
       err.reason !== "EXCLUDED_MODEL" &&
       err.reason !== "INVALID_OVERRIDE" &&
+      err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
       Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole) &&
       hasStudioApiKey(redactOpts)
     ) {
@@ -1365,6 +1372,7 @@ export function invoke(role, packet, opts = {}) {
         redactOpts,
         startTime,
         timeout: totalTimeout,
+        deadlineMs: deadline,
         fallbackMeta: {
           fallback_from: PROVIDER_AGY,
           fallback_reason: err.reason || err.error || "UNRESOLVED_MODEL_SLUG",
@@ -1486,6 +1494,7 @@ export function invoke(role, packet, opts = {}) {
         redactOpts,
         startTime,
         timeout: Math.max(1, deadline - Date.now()),
+        deadlineMs: deadline,
         priorAttempts: attempts,
         fallbackMeta: {
           fallback_from: PROVIDER_AGY,

@@ -7,9 +7,11 @@ import {
   STUDIO_TOOL_NAMES,
   StudioToolRoleError,
   executeStudioToolCall,
+  getAllowedDelegationTargets,
   getAllowedStudioTools,
   getGeminiToolsForRole,
   getRoleFunctionDeclarations,
+  isDelegationAllowed,
   isToolAllowedForRole,
   runPreToolGuards,
 } from "../src/core/studio-tool-adapter.mjs";
@@ -34,7 +36,7 @@ function withTempWorkspace(fn) {
 
 test("role-filtered Gemini functionDeclarations derive strictly from ROLE_AUTHORITY_TABLE across all 10 roles", () => {
   const expectedByRole = {
-    steamroller: ["read_file", "list_dir"],
+    steamroller: ["read_file", "list_dir", "invoke_subagent"],
     piledriver: ["read_file", "list_dir"],
     "strix-halo": ["read_file", "list_dir"],
     strix_halo: ["read_file", "list_dir"],
@@ -43,8 +45,8 @@ test("role-filtered Gemini functionDeclarations derive strictly from ROLE_AUTHOR
     navi: ["read_file", "list_dir"],
     puma: ["read_file", "list_dir", "write_file", "edit_file"],
     zen: ["read_file", "list_dir", "run_command"],
-    bobcat: ["read_file", "list_dir", "write_file", "edit_file", "run_command"],
-    bulldozer: ["read_file", "list_dir", "write_file", "edit_file", "run_command"],
+    bobcat: ["read_file", "list_dir", "write_file", "edit_file", "run_command", "invoke_subagent"],
+    bulldozer: ["read_file", "list_dir", "write_file", "edit_file", "run_command", "invoke_subagent"],
   };
 
   for (const [role, expected] of Object.entries(expectedByRole)) {
@@ -798,5 +800,168 @@ test("F2 regression: redaction occurs before truncation across guard stderr, rea
     assert.equal(cmdRes.stderr.includes(encodedKey), false);
     assert.equal(cmdRes.stderr.includes(encodedPrefix), false);
     assert.ok(cmdRes.stderr.includes("[redacted]"));
+  });
+});
+
+test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, recursion/depth, and deadlineMs", async () => {
+  assert.deepEqual([...getAllowedDelegationTargets("bobcat")], ["strix-halo"]);
+  assert.deepEqual(
+    [...getAllowedDelegationTargets("bulldozer")],
+    ["jaguar", "puma", "bobcat", "strix-halo"]
+  );
+  assert.deepEqual([...getAllowedDelegationTargets("jaguar")], []);
+  assert.equal(isDelegationAllowed("bobcat", "strix-halo"), true);
+  assert.equal(isDelegationAllowed("bobcat", "zen"), false);
+  assert.equal(isDelegationAllowed("bulldozer", "zen"), false);
+  assert.equal(isDelegationAllowed("bulldozer", "excavator"), false);
+
+  const bobcatDecl = getRoleFunctionDeclarations("bobcat").find((d) => d.name === "invoke_subagent");
+  assert.deepEqual([...bobcatDecl.parameters.properties.target_role.enum], ["strix-halo"]);
+  const bulldozerDecl = getRoleFunctionDeclarations("bulldozer").find((d) => d.name === "invoke_subagent");
+  assert.deepEqual(
+    [...bulldozerDecl.parameters.properties.target_role.enum],
+    ["jaguar", "puma", "bobcat", "strix-halo"]
+  );
+
+  await withTempWorkspace(async (cwd) => {
+    const seen = [];
+    const delegateHandler = async (req) => {
+      seen.push(req);
+      return { ok: true, verdict: "ACCEPT", caller: req.packet.caller, notes: "checked" };
+    };
+
+    // Authorized bobcat -> strix-halo binds caller: "bobcat"
+    const okRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "invoke_subagent", args: { target_role: "strix_halo", task: "Review diff" } },
+      { cwd, delegateHandler, deadlineMs: Date.now() + 5000 }
+    );
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.target_role, "strix-halo");
+    assert.equal(okRes.caller, "bobcat");
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0].delegationChain, ["bobcat", "strix-halo"]);
+
+    // Unauthorized target delegations fail closed without invoking handler
+    for (const [caller, target] of [
+      ["bobcat", "bulldozer"],
+      ["bobcat", "zen"],
+      ["bulldozer", "zen"],
+      ["bulldozer", "piledriver"],
+      ["bulldozer", "excavator"],
+      ["bobcat", "bobcat"],
+    ]) {
+      const denied = await executeStudioToolCall(
+        caller,
+        { name: "invoke_subagent", args: { target_role: target, task: "Do work" } },
+        { cwd, delegateHandler }
+      );
+      assert.equal(denied.ok, false, `${caller} -> ${target} must fail`);
+      assert.equal(denied.denied, true);
+      assert.equal(denied.error, "DELEGATION_TARGET_DENIED");
+    }
+
+    // Non-delegating roles fail closed at ROLE_AUTHORITY_TABLE boundary
+    for (const nonDelegator of ["puma", "jaguar", "zen", "piledriver", "strix-halo"]) {
+      const denied = await executeStudioToolCall(
+        nonDelegator,
+        { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
+        { cwd, delegateHandler }
+      );
+      assert.equal(denied.ok, false);
+      assert.equal(denied.denied, true);
+      assert.equal(denied.error, "ROLE_AUTHORITY_DENIED");
+    }
+
+    // Caller spoofing on strix-halo fails closed
+    const spoofRes = await executeStudioToolCall(
+      "bobcat",
+      {
+        name: "invoke_subagent",
+        args: {
+          target_role: "strix-halo",
+          task: "Review",
+          packet: { caller: "steamroller" },
+        },
+      },
+      { cwd, delegateHandler }
+    );
+    assert.equal(spoofRes.ok, false);
+    assert.equal(spoofRes.denied, true);
+    assert.equal(spoofRes.error, "DELEGATION_CALLER_SPOOF_DENIED");
+
+    // Recursion and depth bounds
+    const recRes = await executeStudioToolCall(
+      "bulldozer",
+      { name: "invoke_subagent", args: { target_role: "bobcat", task: "Implement" } },
+      { cwd, delegateHandler, delegationChain: ["steamroller", "bobcat"] }
+    );
+    assert.equal(recRes.ok, false);
+    assert.equal(recRes.error, "DELEGATION_RECURSION_DENIED");
+
+    const depthRes = await executeStudioToolCall(
+      "bulldozer",
+      { name: "invoke_subagent", args: { target_role: "jaguar", task: "Scan" } },
+      { cwd, delegateHandler, delegationChain: ["steamroller", "bulldozer"], maxDelegationDepth: 2 }
+    );
+    assert.equal(depthRes.ok, false);
+    assert.equal(depthRes.error, "MAX_DELEGATION_DEPTH_EXCEEDED");
+
+    // Forbidden conversational fields in packet fail closed
+    const forbiddenRes = await executeStudioToolCall(
+      "bobcat",
+      {
+        name: "invoke_subagent",
+        args: { target_role: "strix-halo", task: "Review", packet: { messages: [] } },
+      },
+      { cwd, delegateHandler }
+    );
+    assert.equal(forbiddenRes.ok, false);
+    assert.equal(forbiddenRes.error, "INVALID_HANDOFF_PACKET");
+
+    // Missing delegateHandler fails closed
+    const noHandlerRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
+      { cwd }
+    );
+    assert.equal(noHandlerRes.ok, false);
+    assert.equal(noHandlerRes.error, "DELEGATION_HANDLER_UNAVAILABLE");
+
+    assert.equal(seen.length, 1, "Denied calls must never invoke delegateHandler");
+
+    // Expired wall-clock deadlineMs fails closed before guards, shell commands, and delegations
+    const expired = Date.now() - 10;
+    const guardTimeoutRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "write_file", args: { path: "never.txt", content: "x" } },
+      { cwd, deadlineMs: expired }
+    );
+    assert.equal(guardTimeoutRes.ok, false);
+    assert.equal(guardTimeoutRes.error, "GUARD_TIMEOUT");
+    assert.equal(fs.existsSync(path.join(cwd, "never.txt")), false);
+
+    const cmdTimeoutRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "run_command", args: { command: "echo hi" } },
+      { cwd, deadlineMs: Date.now() + 50 }
+    );
+    assert.equal(cmdTimeoutRes.ok, true);
+
+    const expiredCmdRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "run_command", args: { command: "echo hi" } },
+      { cwd, deadlineMs: expired }
+    );
+    assert.equal(expiredCmdRes.ok, false);
+    assert.equal(expiredCmdRes.error, "GUARD_TIMEOUT");
+
+    const delTimeoutRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
+      { cwd, delegateHandler, deadlineMs: expired }
+    );
+    assert.equal(delTimeoutRes.ok, false);
+    assert.equal(delTimeoutRes.error, "TIMEOUT");
   });
 });

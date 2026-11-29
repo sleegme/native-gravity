@@ -155,17 +155,19 @@ GOOGLE_AI_STUDIO_API_KEY="your-key" NTG_STUDIO_MODEL_BOBCAT=gemini-2.5-pro ntg-v
 `src/core/studio-tool-adapter.mjs` and `scripts/studio-runner.mjs` preserve Capability vs. Authority Decoupling across providers:
 
 - `ROLE_AUTHORITY_TABLE` determines which Gemini `functionDeclarations` are exposed to each role:
-  - `read_file`, `list_dir` for read-only, advisory, orchestrator, and desktop roles (`steamroller`, `piledriver`, `strix-halo`, `jaguar`, `instinct`, `navi`)
+  - `read_file`, `list_dir` for read-only, advisory, and desktop roles (`piledriver`, `strix-halo`, `jaguar`, `instinct`, `navi`)
+  - `+ invoke_subagent` (constrained to `allowedDelegations` / `allowedCallers`) for `steamroller`
   - `+ write_file`, `edit_file` for `puma`
   - `+ run_command` for `zen`
-  - All 5 (`read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`) for `bobcat` and `bulldozer`
-- Every `functionCall` is validated against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file` and `list_dir`), and every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) passes through the universal Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`) before execution, failing closed on denial, timeout, or malformed/non-zero guard exit.
+  - `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` for `bobcat` (target `strix-halo`) and `bulldozer` (targets `jaguar`, `puma`, `bobcat`, `strix-halo`)
+- Multi-turn Studio tool loops share one wall-clock timeout budget (`deadlineMs`) across all model turns, Python guards, shell commands, and `invoke_subagent` delegations.
+- Every `functionCall` is validated against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file` and `list_dir`, plus caller/recursion/depth bounds for `invoke_subagent`), and every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) passes through the universal Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`) before execution, failing closed on denial, timeout, or malformed/non-zero guard exit.
 
 ### Safe AGY quota failover (`--provider auto`)
 
 When a Google AI Studio API key is configured, failover distinguishes pre-invocation routing from post-launch runtime exhaustion:
 
-- **Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):** If AGY catalog/slug resolution fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, and `AuthorityExpansionError`), no AGY subprocess has executed yet (zero replay risk), so `invoke()` routes directly to `google-ai-studio` for any valid role with provenance metadata (`provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason`; no `fallback_from_slug`). `studioFallback: true` alone does not trigger this pre-invocation path.
+- **Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):** If AGY catalog/slug resolution fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`), no AGY subprocess has executed yet (zero replay risk), so `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any valid role with provenance metadata (`provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason`; no `fallback_from_slug`). `studioFallback: true` alone does not trigger this pre-invocation path.
 - **Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):** If an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED`:
   - **Strictly read-only, side-effect-free roles** (`piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio` with provenance metadata (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`).
   - **Effectful, delegating, shell-verifying, or desktop roles** (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) never blindly replay; they fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint` so you can inspect workspace and ledger state before explicitly resuming with `--provider google-ai-studio`.

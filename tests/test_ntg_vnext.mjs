@@ -3978,3 +3978,138 @@ process.exit(0);
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('PR #247 fixes: nativeSpecialist and nativeZen support --provider auto pre-spawn Studio fallback without relaxing fail-closed guards', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-auto-prespawn-'));
+  try {
+    const okFetch = (text) => async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text }] } }],
+        usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 5, totalTokenCount: 16 },
+      }),
+    });
+
+    // 1. nativeSpecialist with provider: 'auto' falls back pre-spawn when AGY catalog is empty
+    const specFallback = await nativeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1', caller: 'bulldozer' },
+      {
+        provider: 'auto',
+        installedModels: [],
+        apiKey: 'AIzaTestAutoNativeSpec123',
+        cwd: dir,
+        fetchImpl: okFetch(JSON.stringify({ verdict: 'ACCEPT', findings: [] })),
+      }
+    );
+    assert.equal(specFallback.provider, 'google-ai-studio');
+    assert.equal(specFallback.fallback_from, 'agy');
+    assert.equal(specFallback.fallback_reason, 'NOT_FOUND');
+    assert.equal(specFallback.verdict, 'ACCEPT');
+
+    // 2. nativeSpecialist with provider: 'auto' falls back pre-spawn when AGY binary is missing
+    const specMissingBin = await nativeSpecialist(
+      'bobcat',
+      { milestone_id: 'M1', task: 'Do work' },
+      {
+        provider: 'auto',
+        agyPath: join(dir, 'nonexistent-agy-binary'),
+        apiKey: 'AIzaTestAutoNativeBobcat123',
+        cwd: dir,
+        fetchImpl: okFetch(JSON.stringify({ status: 'READY', changes_made: ['a.js'] })),
+      }
+    );
+    assert.equal(specMissingBin.provider, 'google-ai-studio');
+    assert.equal(specMissingBin.fallback_from, 'agy');
+    assert.equal(specMissingBin.status, 'READY');
+
+    // 3. nativeZen with provider: 'auto' falls back pre-spawn when AGY catalog is empty
+    const zenFallback = await nativeZen(
+      { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+      {
+        provider: 'auto',
+        installedModels: [],
+        apiKey: 'AIzaTestAutoNativeZen123',
+        cwd: dir,
+        fetchImpl: okFetch(
+          JSON.stringify({
+            milestone_id: 'M1',
+            plan_version: 1,
+            result_ref: 'ref-1',
+            verdict: 'GO',
+            verification_evidence: [{ classification: 'OBSERVED', criterion: 'c1', result: 'ok' }],
+          })
+        ),
+      }
+    );
+    assert.equal(zenFallback.provider, 'google-ai-studio');
+    assert.equal(zenFallback.fallback_from, 'agy');
+    assert.equal(zenFallback.fallback_reason, 'NOT_FOUND');
+    assert.equal(zenFallback.verdict, 'GO');
+
+    // 4. Default provider 'agy' and studioFallback: true alone MUST NOT fall back pre-spawn
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'agy',
+            studioFallback: true,
+            installedModels: [],
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /No installed model found/
+    );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            provider: 'agy',
+            studioFallback: true,
+            installedModels: [],
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /No installed model found/
+    );
+
+    // 5. AuthorityExpansionError and AGY_REFUSED_UNDER_NODE_TEST MUST NEVER fall back
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            installedModels: [],
+            expandMutation: true,
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /cannot expand tool, mutation, delegation, or verification authority/
+    );
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /refusing to spawn the ambient agy binary under `node --test`/
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

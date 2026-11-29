@@ -22,6 +22,14 @@ const okResponse = (text = 'OK', extra = {}) => ({
   }),
 });
 
+const okToolCallResponse = (name, args = {}) => ({
+  ok: true, status: 200, statusText: 'OK',
+  json: async () => ({
+    candidates: [{ content: { parts: [{ functionCall: { name, args } }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 },
+  }),
+});
+
 test('missing API key fails fast with typed error, no network call', async () => {
   let called = false;
   const res = await invokeStudio('steamroller', packet, {
@@ -213,7 +221,7 @@ test('multi-turn tool loop executes functionCalls, feeds functionResponses back,
     // Verify tools declarations sent on turn 1
     assert.deepEqual(
       requests[0].tools[0].functionDeclarations.map((d) => d.name),
-      ['read_file', 'list_dir', 'write_file', 'edit_file', 'run_command']
+      ['read_file', 'list_dir', 'write_file', 'edit_file', 'run_command', 'invoke_subagent']
     );
 
     // Verify functionResponse for write_file sent on turn 2
@@ -596,4 +604,106 @@ test('M3 hybrid runner: invoke() with provider auto falls back to Studio when AG
   assert.equal(exclErr.ok, false);
   assert.equal(exclErr.error, 'UNRESOLVED_MODEL_SLUG');
   assert.equal(netCalled, false);
+});
+
+test('invokeStudio enforces a single shared wall-clock deadline across model turns and tool calls', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ntg-studio-deadline-'));
+  try {
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'hello', 'utf8');
+    let fetchCalls = 0;
+
+    const res = await invokeStudio('jaguar', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      timeout: 60,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        // Turn 1 consumes 75ms, exhausting the 60ms shared wall-clock budget
+        await new Promise((r) => setTimeout(r, 75));
+        return okToolCallResponse('read_file', { path: 'a.txt' });
+      },
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'TIMEOUT');
+    assert.equal(fetchCalls, 1, 'Must not start a second model turn after wall-clock budget expires');
+    assert.equal(res.toolCalls.length, 0, 'Must not execute tool calls after wall-clock budget expires');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('invokeStudio executes authorized invoke_subagent delegations with isolated child authority and denies unauthorized targets', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ntg-studio-delegate-'));
+  try {
+    fs.writeFileSync(path.join(cwd, 'target.txt'), 'verified-content', 'utf8');
+    const seenToolNamesByRole = {};
+    let bulldozerTurn = 0;
+    let haloTurn = 0;
+
+    const res = await invokeStudio('bulldozer', packet, {
+      model: 'gemini-2.5-pro',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      timeout: 10000,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const declNames = body.tools?.[0]?.functionDeclarations?.map((d) => d.name) ?? [];
+
+        // Child invocation: strix-halo uses gemini-2.5-pro and receives ONLY read_file, list_dir
+        const userText = body.contents?.[0]?.parts?.[0]?.text ?? '';
+        if (userText.includes('## Role\nstrix-halo')) {
+          seenToolNamesByRole['strix-halo'] = declNames;
+          haloTurn += 1;
+          if (haloTurn === 1) {
+            return okToolCallResponse('read_file', { path: 'target.txt' });
+          }
+          return okResponse('{"verdict":"ACCEPT","findings":[]}');
+        }
+
+        // Parent invocation: bulldozer
+        seenToolNamesByRole.bulldozer = declNames;
+        bulldozerTurn += 1;
+        if (bulldozerTurn === 1) {
+          return okToolCallResponse('invoke_subagent', {
+            target_role: 'strix-halo',
+            task: 'Review target.txt',
+          });
+        }
+        if (bulldozerTurn === 2) {
+          return okToolCallResponse('invoke_subagent', {
+            target_role: 'zen',
+            task: 'Should be denied',
+          });
+        }
+        return okResponse('{"status":"DONE"}');
+      },
+    });
+
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.response, '{"status":"DONE"}');
+    assert.deepEqual(seenToolNamesByRole.bulldozer, [
+      'read_file',
+      'list_dir',
+      'write_file',
+      'edit_file',
+      'run_command',
+      'invoke_subagent',
+    ]);
+    assert.deepEqual(seenToolNamesByRole['strix-halo'], ['read_file', 'list_dir']);
+    assert.equal(res.toolCalls.length, 2);
+    assert.equal(res.toolCalls[0].name, 'invoke_subagent');
+    assert.equal(res.toolCalls[0].target_role, 'strix-halo');
+    assert.equal(res.toolCalls[0].ok, true);
+    assert.equal(res.toolCalls[1].name, 'invoke_subagent');
+    assert.equal(res.toolCalls[1].target_role, 'zen');
+    assert.equal(res.toolCalls[1].ok, false);
+    assert.equal(res.toolCalls[1].denied, true);
+    assert.equal(res.toolCalls[1].error, 'DELEGATION_TARGET_DENIED');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });

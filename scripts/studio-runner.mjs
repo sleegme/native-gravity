@@ -1,12 +1,13 @@
 import process from "node:process";
 import { composeBoundedPrompt, loadNativeRoleBody } from "./runner.mjs";
-import { normalizeRoleName } from "../src/core/model-router.mjs";
+import { normalizeRoleName, resolveStudioRoute } from "../src/core/model-router.mjs";
 import {
   redactStudioKey,
   resolveStudioApiKey,
 } from "../src/core/studio-config.mjs";
 import {
   executeStudioToolCall,
+  getAllowedDelegationTargets,
   getGeminiToolsForRole,
   redactStructuredValue,
 } from "../src/core/studio-tool-adapter.mjs";
@@ -321,7 +322,74 @@ export async function invokeStudio(role, packet, opts = {}) {
     };
   }
 
-  const timeout = typeof opts.timeout === "number" ? opts.timeout : 90000;
+  const startMs = Date.now();
+  const hasExplicitTimeout = typeof opts.timeout === "number" && Number.isFinite(opts.timeout);
+  const hasExplicitDeadline = typeof opts.deadlineMs === "number" && Number.isFinite(opts.deadlineMs);
+  const timeout = hasExplicitTimeout
+    ? opts.timeout
+    : hasExplicitDeadline
+      ? Math.max(0, opts.deadlineMs - startMs)
+      : 90000;
+  const deadline = hasExplicitDeadline
+    ? hasExplicitTimeout
+      ? Math.min(opts.deadlineMs, startMs + opts.timeout)
+      : opts.deadlineMs
+    : startMs + timeout;
+  const remainingMs = () => deadline - Date.now();
+
+  const normalizedRole = normalizeRoleName(role);
+  const delegationChain =
+    Array.isArray(opts.delegationChain) && opts.delegationChain.length > 0
+      ? opts.delegationChain.map((s) => normalizeRoleName(s)).filter(Boolean)
+      : [normalizedRole];
+
+  let effectiveDelegateHandler = opts.delegateHandler;
+  if (
+    enableTools &&
+    typeof effectiveDelegateHandler !== "function" &&
+    getAllowedDelegationTargets(normalizedRole).length > 0
+  ) {
+    effectiveDelegateHandler = async ({
+      targetRole,
+      packet: childPacket,
+      escalate,
+      cwd: childCwd,
+      deadlineMs: childDeadlineMs,
+      delegationChain: nextChain,
+      maxDelegationDepth: nextMaxDepth,
+      env: childEnv,
+    }) => {
+      const childRoute = resolveStudioRoute(targetRole, {
+        env: childEnv ?? opts.env,
+        apiKey,
+        escalate,
+      });
+      return invokeStudio(targetRole, childPacket, {
+        model: childRoute.model,
+        enableTools: true,
+        cwd: childCwd ?? opts.cwd,
+        env: childEnv ?? opts.env,
+        apiKey,
+        fetchImpl: opts.fetchImpl,
+        deadlineMs: childDeadlineMs ?? deadline,
+        maxToolTurns: opts.maxToolTurns,
+        commandTimeoutMs: opts.commandTimeoutMs,
+        guardTimeoutMs: opts.guardTimeoutMs,
+        shellSafetyGuardPath: opts.shellSafetyGuardPath,
+        zenShellGuardPath: opts.zenShellGuardPath,
+        pythonBin: opts.pythonBin,
+        roleBodyDir: opts.roleBodyDir,
+        delegationChain: nextChain,
+        maxDelegationDepth: nextMaxDepth ?? opts.maxDelegationDepth,
+        maxReadBytes: opts.maxReadBytes,
+        maxOutputChars: opts.maxOutputChars,
+        maxDirEntries: opts.maxDirEntries,
+        generationConfig: opts.generationConfig,
+        thinkingConfig: opts.thinkingConfig,
+      });
+    };
+  }
+
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${STUDIO_API_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
@@ -335,6 +403,22 @@ export async function invokeStudio(role, packet, opts = {}) {
   while (true) {
     attempts += 1;
     turns += 1;
+
+    const fetchRemaining = remainingMs();
+    if (fetchRemaining <= 0) {
+      return {
+        ok: false,
+        error: "TIMEOUT",
+        role,
+        model,
+        provider: STUDIO_PROVIDER,
+        timeout,
+        attempts,
+        ...(enableTools ? { turns, toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        message: "Wall-clock timeout budget exceeded before model request.",
+      };
+    }
 
     const body = { contents };
     if (generationConfig) {
@@ -350,7 +434,7 @@ export async function invokeStudio(role, packet, opts = {}) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeout),
+        signal: AbortSignal.timeout(Math.max(1, fetchRemaining)),
       });
     } catch (err) {
       const timeoutHit = err?.name === "TimeoutError" || err?.name === "AbortError";
@@ -435,16 +519,38 @@ export async function invokeStudio(role, packet, opts = {}) {
 
         const responseParts = [];
         for (const fc of functionCalls) {
+          const toolRemaining = remainingMs();
+          if (toolRemaining <= 0) {
+            return {
+              ok: false,
+              error: "TIMEOUT",
+              ...meta,
+              timeout,
+              ...(usage ? { usage } : {}),
+              message: "Wall-clock timeout budget exceeded during tool execution.",
+            };
+          }
+
           const fcName = typeof fc?.name === "string" ? fc.name : "";
           const rawResult = await executeStudioToolCall(role, fc, {
             cwd: opts.cwd,
             env: opts.env,
             apiKey,
-            commandTimeoutMs: opts.commandTimeoutMs,
-            guardTimeoutMs: opts.guardTimeoutMs,
+            deadlineMs: deadline,
+            commandTimeoutMs:
+              typeof opts.commandTimeoutMs === "number" && opts.commandTimeoutMs > 0
+                ? Math.min(opts.commandTimeoutMs, Math.max(1, toolRemaining))
+                : undefined,
+            guardTimeoutMs:
+              typeof opts.guardTimeoutMs === "number" && opts.guardTimeoutMs > 0
+                ? Math.min(opts.guardTimeoutMs, Math.max(1, toolRemaining))
+                : undefined,
             shellSafetyGuardPath: opts.shellSafetyGuardPath,
             zenShellGuardPath: opts.zenShellGuardPath,
             pythonBin: opts.pythonBin,
+            delegateHandler: effectiveDelegateHandler,
+            delegationChain,
+            maxDelegationDepth: opts.maxDelegationDepth,
             maxReadBytes: opts.maxReadBytes,
             maxOutputChars: opts.maxOutputChars,
             maxDirEntries: opts.maxDirEntries,
@@ -456,6 +562,7 @@ export async function invokeStudio(role, packet, opts = {}) {
             name: redactText(fcName || "unknown", redactOpts),
             ok: Boolean(redactedResult?.ok),
             denied: Boolean(redactedResult?.denied),
+            ...(redactedResult?.target_role ? { target_role: redactedResult.target_role } : {}),
             ...(redactedResult?.error ? { error: redactedResult.error } : {}),
             ...(redactedResult?.guard ? { guard: redactedResult.guard } : {}),
             ...(redactedResult?.reason ? { reason: redactedResult.reason } : {}),

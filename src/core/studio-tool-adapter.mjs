@@ -33,17 +33,33 @@ export const STUDIO_TOOL_NAMES = Object.freeze([
   "write_file",
   "edit_file",
   "run_command",
+  "invoke_subagent",
 ]);
 
 export const READ_TOOLS = Object.freeze(["read_file", "list_dir"]);
 export const FILE_MUTATION_TOOLS = Object.freeze(["write_file", "edit_file"]);
+export const DELEGATION_TOOLS = Object.freeze(["invoke_subagent"]);
 
 export const DEFAULT_GUARD_TIMEOUT_MS = 10_000;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAX_DELEGATION_DEPTH = 3;
 export const DEFAULT_MAX_READ_BYTES = 128 * 1024;
 export const DEFAULT_REDACTION_OVERLAP_BYTES = 1024;
 export const DEFAULT_MAX_OUTPUT_CHARS = 32 * 1024;
 export const DEFAULT_MAX_DIR_ENTRIES = 500;
+
+const FORBIDDEN_DELEGATION_PACKET_KEYS = Object.freeze([
+  "messages",
+  "conversation",
+  "history",
+  "transcript",
+]);
+
+function computeRemainingBudgetMs(opts = {}) {
+  return typeof opts?.deadlineMs === "number" && Number.isFinite(opts.deadlineMs)
+    ? opts.deadlineMs - Date.now()
+    : null;
+}
 
 export class StudioToolRoleError extends Error {
   constructor(role, message) {
@@ -249,6 +265,62 @@ export function redactStructuredValue(value, opts = {}) {
 }
 
 /**
+ * Returns the ordered list of target NTG roles that `role` is authorized to
+ * delegate to, derived strictly from `ROLE_AUTHORITY_TABLE`.
+ * Fails closed with StudioToolRoleError on unknown roles.
+ */
+export function getAllowedDelegationTargets(role) {
+  const resolved = lookupRoleAuthority(role);
+  if (!resolved) {
+    throw new StudioToolRoleError(role);
+  }
+  const { role: callerRole, authority } = resolved;
+  const rawTargets = Array.isArray(authority.allowedDelegations)
+    ? authority.allowedDelegations
+    : [];
+  const targets = [];
+  for (const rawTarget of rawTargets) {
+    const target = normalizeRoleName(rawTarget);
+    if (!target || !Object.prototype.hasOwnProperty.call(ROLE_AUTHORITY_TABLE, target)) {
+      continue;
+    }
+    if (target === callerRole) {
+      continue;
+    }
+    if (target === "zen" && authority.canInvokeZen !== true) {
+      continue;
+    }
+    const targetAuthority = ROLE_AUTHORITY_TABLE[target];
+    if (
+      Array.isArray(targetAuthority.allowedCallers) &&
+      !targetAuthority.allowedCallers.includes(callerRole)
+    ) {
+      continue;
+    }
+    if (!targets.includes(target)) {
+      targets.push(target);
+    }
+  }
+  return Object.freeze(targets);
+}
+
+/**
+ * Returns true iff `callerRole` is authorized by `ROLE_AUTHORITY_TABLE` to
+ * delegate to `targetRole`. Unknown or retired roles return false (fail closed).
+ */
+export function isDelegationAllowed(callerRole, targetRole) {
+  const caller = lookupRoleAuthority(callerRole);
+  if (!caller) {
+    return false;
+  }
+  const normalizedTarget = normalizeRoleName(targetRole);
+  if (!normalizedTarget) {
+    return false;
+  }
+  return getAllowedDelegationTargets(caller.role).includes(normalizedTarget);
+}
+
+/**
  * Returns the ordered list of Studio tool names permitted for the given NTG role,
  * derived strictly from ROLE_AUTHORITY_TABLE. Fails closed on unknown roles.
  */
@@ -257,13 +329,16 @@ export function getAllowedStudioTools(role) {
   if (!resolved) {
     throw new StudioToolRoleError(role);
   }
-  const { authority } = resolved;
+  const { role: normalizedRole, authority } = resolved;
   const allowed = ["read_file", "list_dir"];
   if (authority.canMutateProjectFiles === true && authority.readOnly !== true) {
     allowed.push("write_file", "edit_file");
   }
   if (authority.canRunCommand === true) {
     allowed.push("run_command");
+  }
+  if (getAllowedDelegationTargets(normalizedRole).length > 0) {
+    allowed.push("invoke_subagent");
   }
   return Object.freeze(allowed);
 }
@@ -280,7 +355,7 @@ export function isToolAllowedForRole(role, toolName) {
   if (!resolved) {
     return false;
   }
-  const { authority } = resolved;
+  const { role: normalizedRole, authority } = resolved;
   if (toolName === "read_file" || toolName === "list_dir") {
     return true;
   }
@@ -290,7 +365,42 @@ export function isToolAllowedForRole(role, toolName) {
   if (toolName === "run_command") {
     return authority.canRunCommand === true;
   }
+  if (toolName === "invoke_subagent") {
+    return getAllowedDelegationTargets(normalizedRole).length > 0;
+  }
   return false;
+}
+
+function buildInvokeSubagentDeclaration(allowedTargets) {
+  return Object.freeze({
+    name: "invoke_subagent",
+    description:
+      "Delegate a bounded task to an authorized NTG specialist/subagent role and await its structured result.",
+    parameters: Object.freeze({
+      type: "OBJECT",
+      properties: Object.freeze({
+        target_role: Object.freeze({
+          type: "STRING",
+          enum: Object.freeze([...allowedTargets]),
+          description: "Authorized target NTG role to invoke.",
+        }),
+        task: Object.freeze({
+          type: "STRING",
+          description: "Clear, self-contained bounded task or review request for the subagent.",
+        }),
+        packet: Object.freeze({
+          type: "OBJECT",
+          description:
+            "Optional structured handoff fields (e.g. bounded_scope, acceptance_criteria, context_files, evidence).",
+        }),
+        escalate: Object.freeze({
+          type: "BOOLEAN",
+          description: "Optional flag requesting escalated model capability for the target role.",
+        }),
+      }),
+      required: Object.freeze(["target_role", "task"]),
+    }),
+  });
 }
 
 /**
@@ -299,7 +409,14 @@ export function isToolAllowedForRole(role, toolName) {
  */
 export function getRoleFunctionDeclarations(role) {
   const allowedTools = getAllowedStudioTools(role);
-  return Object.freeze(allowedTools.map((name) => TOOL_DECLARATION_MAP[name]));
+  return Object.freeze(
+    allowedTools.map((name) => {
+      if (name === "invoke_subagent") {
+        return buildInvokeSubagentDeclaration(getAllowedDelegationTargets(role));
+      }
+      return TOOL_DECLARATION_MAP[name];
+    })
+  );
 }
 
 /**
@@ -328,10 +445,22 @@ function invokeSinglePythonGuard(guardPath, guardLabel, payload, normalizedRole,
     typeof opts?.pythonBin === "string" && opts.pythonBin.trim()
       ? opts.pythonBin.trim()
       : "python3";
-  const timeout =
+  const requestedTimeout =
     typeof opts?.guardTimeoutMs === "number" && opts.guardTimeoutMs > 0
       ? opts.guardTimeoutMs
       : DEFAULT_GUARD_TIMEOUT_MS;
+  const remaining = computeRemainingBudgetMs(opts);
+  if (remaining !== null && remaining <= 0) {
+    return {
+      allowed: false,
+      decision: "deny",
+      error: "GUARD_TIMEOUT",
+      guard: guardLabel,
+      reason: "Wall-clock timeout budget exceeded before pre-tool guard execution.",
+    };
+  }
+  const timeout =
+    remaining !== null ? Math.min(requestedTimeout, Math.max(1, remaining)) : requestedTimeout;
 
   if (typeof guardPath !== "string" || !guardPath.trim() || !fs.existsSync(guardPath)) {
     return {
@@ -1311,10 +1440,27 @@ function execRunCommand(normalizedRole, args, cwd, opts) {
     };
   }
 
-  const timeout =
+  const requestedTimeout =
     typeof opts?.commandTimeoutMs === "number" && opts.commandTimeoutMs > 0
       ? opts.commandTimeoutMs
       : DEFAULT_COMMAND_TIMEOUT_MS;
+  const remaining = computeRemainingBudgetMs(opts);
+  if (remaining !== null && remaining <= 0) {
+    return {
+      ok: false,
+      error: "COMMAND_TIMEOUT",
+      tool: "run_command",
+      role: normalizedRole,
+      exitCode: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      timedOut: true,
+      reason: "Wall-clock timeout budget exceeded before command execution.",
+    };
+  }
+  const timeout =
+    remaining !== null ? Math.min(requestedTimeout, Math.max(1, remaining)) : requestedTimeout;
   const maxOutputChars =
     typeof opts?.maxOutputChars === "number" && opts.maxOutputChars > 0
       ? opts.maxOutputChars
@@ -1363,6 +1509,230 @@ function execRunCommand(normalizedRole, args, cwd, opts) {
     ...(truncated ? { truncated: true } : {}),
     ...(timedOut ? { error: "COMMAND_TIMEOUT" } : {}),
     ...(execError ? { error: "COMMAND_EXECUTION_ERROR", reason: execError } : {}),
+  };
+}
+
+async function execInvokeSubagent(normalizedRole, args, cwd, opts) {
+  const rawTarget =
+    typeof args?.target_role === "string"
+      ? args.target_role
+      : typeof args?.type_name === "string"
+        ? args.type_name
+        : typeof args?.TypeName === "string"
+          ? args.TypeName
+          : typeof args?.role === "string"
+            ? args.role
+            : null;
+  const rawTask =
+    typeof args?.task === "string"
+      ? args.task
+      : typeof args?.prompt === "string"
+        ? args.prompt
+        : typeof args?.Prompt === "string"
+          ? args.Prompt
+          : typeof args?.objective === "string"
+            ? args.objective
+            : null;
+
+  if (
+    !rawTarget ||
+    !rawTarget.trim() ||
+    rawTarget.includes("\0") ||
+    !rawTask ||
+    !rawTask.trim() ||
+    rawTask.includes("\0")
+  ) {
+    return {
+      ok: false,
+      error: "INVALID_TOOL_ARGS",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      reason:
+        "invoke_subagent requires non-empty string 'target_role' and 'task' arguments without NUL bytes.",
+    };
+  }
+
+  const targetRole = normalizeRoleName(rawTarget);
+  const task = rawTask.trim();
+
+  if (!isDelegationAllowed(normalizedRole, targetRole)) {
+    return {
+      ok: false,
+      denied: true,
+      error: "DELEGATION_TARGET_DENIED",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole || rawTarget.trim(),
+      reason: `Role "${normalizedRole}" is not authorized by ROLE_AUTHORITY_TABLE to delegate to "${targetRole || rawTarget.trim()}".`,
+    };
+  }
+
+  if (
+    args.packet !== undefined &&
+    (args.packet === null || typeof args.packet !== "object" || Array.isArray(args.packet))
+  ) {
+    return {
+      ok: false,
+      error: "INVALID_HANDOFF_PACKET",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: "Optional 'packet' argument must be a plain object when provided.",
+    };
+  }
+
+  for (const forbidden of FORBIDDEN_DELEGATION_PACKET_KEYS) {
+    if (
+      (forbidden in args && args[forbidden] !== undefined) ||
+      (args.packet && forbidden in args.packet && args.packet[forbidden] !== undefined)
+    ) {
+      return {
+        ok: false,
+        denied: true,
+        error: "INVALID_HANDOFF_PACKET",
+        tool: "invoke_subagent",
+        role: normalizedRole,
+        target_role: targetRole,
+        reason: `Forbidden conversational state field "${forbidden}" in delegation packet.`,
+      };
+    }
+  }
+
+  const childPacket = {
+    ...(args.packet && typeof args.packet === "object" ? args.packet : {}),
+    task,
+  };
+
+  if (targetRole === "strix-halo") {
+    if (childPacket.caller !== undefined && normalizeRoleName(childPacket.caller) !== normalizedRole) {
+      return {
+        ok: false,
+        denied: true,
+        error: "DELEGATION_CALLER_SPOOF_DENIED",
+        tool: "invoke_subagent",
+        role: normalizedRole,
+        target_role: targetRole,
+        reason: `Strix Halo caller "${String(childPacket.caller)}" does not match active caller "${normalizedRole}".`,
+      };
+    }
+    childPacket.caller = normalizedRole;
+  }
+
+  const envSource = opts?.env && typeof opts.env === "object" ? opts.env : process.env;
+  const envChain =
+    typeof envSource?.NTG_RUNNER_CHAIN === "string"
+      ? envSource.NTG_RUNNER_CHAIN.split(":")
+          .map((s) => normalizeRoleName(s))
+          .filter(Boolean)
+      : [];
+  const optChain = Array.isArray(opts?.delegationChain)
+    ? opts.delegationChain.map((s) => normalizeRoleName(s)).filter(Boolean)
+    : [];
+  const activeChain = [];
+  for (const r of [...envChain, ...optChain, normalizedRole]) {
+    if (r && !activeChain.includes(r)) {
+      activeChain.push(r);
+    }
+  }
+
+  if (activeChain.includes(targetRole)) {
+    return {
+      ok: false,
+      denied: true,
+      error: "DELEGATION_RECURSION_DENIED",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: `Recursive delegation to "${targetRole}" denied (active chain: ${activeChain.join(" -> ")}).`,
+    };
+  }
+
+  const maxDepth =
+    typeof opts?.maxDelegationDepth === "number" &&
+    Number.isInteger(opts.maxDelegationDepth) &&
+    opts.maxDelegationDepth >= 1
+      ? opts.maxDelegationDepth
+      : DEFAULT_MAX_DELEGATION_DEPTH;
+
+  if (activeChain.length >= maxDepth) {
+    return {
+      ok: false,
+      denied: true,
+      error: "MAX_DELEGATION_DEPTH_EXCEEDED",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: `Delegation depth ${activeChain.length + 1} exceeds maxDelegationDepth (${maxDepth}).`,
+    };
+  }
+
+  const remaining = computeRemainingBudgetMs(opts);
+  if (remaining !== null && remaining <= 0) {
+    return {
+      ok: false,
+      error: "TIMEOUT",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: "Wall-clock timeout budget exceeded before subagent delegation.",
+    };
+  }
+
+  if (typeof opts?.delegateHandler !== "function") {
+    return {
+      ok: false,
+      denied: true,
+      error: "DELEGATION_HANDLER_UNAVAILABLE",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: "No host delegation handler is configured for invoke_subagent.",
+    };
+  }
+
+  const workspaceRoot = path.resolve(typeof cwd === "string" && cwd.trim() ? cwd : process.cwd());
+  let delegateResult;
+  try {
+    delegateResult = await opts.delegateHandler({
+      callerRole: normalizedRole,
+      targetRole,
+      task,
+      packet: childPacket,
+      escalate: Boolean(args.escalate),
+      cwd: workspaceRoot,
+      deadlineMs: opts?.deadlineMs,
+      timeoutMs: remaining !== null ? Math.max(1, remaining) : undefined,
+      delegationChain: [...activeChain, targetRole],
+      maxDelegationDepth: maxDepth,
+      env: opts?.env,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.error || err?.code || "DELEGATION_FAILED",
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      reason: err?.message ?? String(err),
+    };
+  }
+
+  if (!delegateResult || typeof delegateResult !== "object" || Array.isArray(delegateResult)) {
+    return {
+      ok: true,
+      tool: "invoke_subagent",
+      role: normalizedRole,
+      target_role: targetRole,
+      result: delegateResult,
+    };
+  }
+
+  return {
+    ...delegateResult,
+    ok: delegateResult.ok !== false,
+    tool: "invoke_subagent",
+    role: normalizedRole,
+    target_role: targetRole,
   };
 }
 
@@ -1442,6 +1812,9 @@ export async function executeStudioToolCall(role, functionCall, opts = {}) {
       break;
     case "run_command":
       result = execRunCommand(normalizedRole, args, cwd, opts);
+      break;
+    case "invoke_subagent":
+      result = await execInvokeSubagent(normalizedRole, args, cwd, opts);
       break;
     default:
       result = {
