@@ -2,7 +2,7 @@
 
 [한국어](ko/status.md) · [Usage](usage.md) · [Internals](internals.md)
 
-- **Native Gravity**: 2.1.2
+- **Native Gravity**: 2.2.0
 - **Status**: NTG 2.0 (Season 2 on `feat/ntg-2.0.0`)
 - **Compatibility**:
   - Host `agy models` surface verified (`gemini-4-argon-{low,medium,high}`, `gemini-4-hydrogen-{low,medium,high,xhigh}`, `gemini-3.8-flash-{low,medium,high}`, `claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-{low,medium,high}`)
@@ -17,6 +17,7 @@ The [Versioning Policy](versioning.md) defines the version rules and lifecycle s
 - **Authority-decoupled `ModelRouter`:** `src/core/model-router.mjs` routes capability dynamically (`Carbon Medium` -> `Gemini 4 Argon Medium`, excluding `gemini-pro-orchestrator-g1-pro`) while forbidding any expansion of immutable role permissions.
 - **Universal safety guard & observation-first telemetry:** `hooks/shell-safety-guard.py` and `hooks/zen-shell-guard.py` enforce protected paths, read-only/Zen locks (`NTG_ACTIVE_ROLE=zen`), and privilege boundaries across BOTH `run_command` and file-mutation tools with zero bypass markers. `hooks/telemetry-guard.py` replaces retired `hooks/budget-guard.py`.
 - **Tactical & Material replanning + 1.x compatibility:** `LedgerKernel` increments `plan_version` and marks all prior Zen `GO` and Halo reviews `STALE` on both Tactical and Material replans, manages owner-token locks (`src/core/lock-manager.mjs`), enforces orchestration recovery safety caps (`max_recovery_retries = 3`), and preserves 1.x `.ntg/ledger.json`, `plan.json`, and `plugin.json` round-trips (`src/core/v1-compat.mjs`).
+- **Google AI Studio provider integration & safe quota failover:** Hybrid provider routing (`--provider <agy|google-ai-studio|auto>` / `NTG_PROVIDER`, default `agy`) via `scripts/studio-runner.mjs`, per-role model resolution (`src/core/studio-config.mjs` + `src/core/model-router.mjs`: `gemini-2.5-pro` for `steamroller`/`piledriver`/`bulldozer`/`strix-halo`/`zen`/`instinct`, `gemini-2.5-flash` for `bobcat`/`navi`, `gemini-2.5-flash-lite` for `jaguar`/`puma`, overridable via `NTG_STUDIO_MODEL_<ROLE>`, `NTG_STUDIO_MODELS_JSON`, `NTG_STUDIO_MODEL`, or `.ntg/studio-models.json` / `NTG_STUDIO_CONFIG_PATH` without expanding `ROLE_AUTHORITY_TABLE`), `GOOGLE_AI_STUDIO_API_KEY` / `GOOGLE_API_KEY` redaction (raw + URL-encoded), guarded Gemini function calling (`src/core/studio-tool-adapter.mjs` validating every `functionCall` against `ROLE_AUTHORITY_TABLE` with workspace-boundary containment for `read_file`/`list_dir`, and passing every mutating/shell `functionCall` (`write_file`, `edit_file`, `run_command`) through `hooks/shell-safety-guard.py` plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`), and safe AGY quota failover (`--provider auto`: transparent failover with `provider`/`fallback_from` provenance on `RESOURCE_EXHAUSTED` / `ARGON_QUOTA_EXHAUSTED` for read-only `piledriver`/`strix-halo`/`jaguar`/`instinct`; fail-closed `requires_state_aware_handoff: true` for effectful/delegating `bulldozer`/`steamroller`/`bobcat`/`puma`/`zen`/`navi`).
 
 ## Limits and known boundaries
 
@@ -31,6 +32,7 @@ Deterministic offline suites (`SKIP_LIVE_TESTS=1 node --test tests/*.mjs` + `pyt
 - `LedgerKernel`, `LightweightLog`, owner-token `lock-manager`, Halo freshness/staleness binding, tactical/material replanning, and 1.x `.ntg/ledger.json` / `plan.json` / `plugin.json` round-trip compatibility (`tests/test_ledger.mjs`, `tests/test_ledger_guard.mjs`, `tests/test_v1_compat_roundtrip.mjs`)
 - Universal `hooks/shell-safety-guard.py`, `hooks/zen-shell-guard.py`, `hooks/telemetry-guard.py`, and Model-Aware Harness Layers 1–3 (`tests/test_shell_safety_guard.py`, `tests/test_zen_shell_guard.py`, `tests/test_telemetry_guard.py`, `tests/test_harness.mjs`)
 - `SteamrollerController`, `TrackRunner`, `MinimalSpine`/`SteamrollerSpine`, and `ntg-vnext` runtime/CLI transitions (`tests/test_spine.mjs`, `tests/test_ntg_vnext.mjs`)
+- Google AI Studio per-role model config, guarded `functionDeclarations`/`functionCall` tool adapter, direct `studio-runner` credential redaction, and hybrid AGY quota failover (`tests/test_studio_config.mjs`, `tests/test_studio_tool_adapter.mjs`, `tests/test_studio_runner.mjs`)
 
 ## Historical baseline records (1.x pre-Season 2)
 

@@ -1,24 +1,122 @@
-import { composeBoundedPrompt } from "./runner.mjs";
+import process from "node:process";
+import { composeBoundedPrompt, loadNativeRoleBody } from "./runner.mjs";
+import { normalizeRoleName } from "../src/core/model-router.mjs";
+import {
+  redactStudioKey,
+  resolveStudioApiKey,
+} from "../src/core/studio-config.mjs";
+import {
+  executeStudioToolCall,
+  getGeminiToolsForRole,
+  redactStructuredValue,
+} from "../src/core/studio-tool-adapter.mjs";
 
 /**
- * Direct Google AI Studio execution lane (issue #2).
+ * Direct Google AI Studio execution lane (issue #2 / NTG 2.2+ Studio tool loop).
  *
- * A/B the same Gemini family through two execution profiles:
+ * A/B or fallback the same Gemini family through two execution profiles:
  *   model ── agy (Antigravity harness, invokeTransport)
  *         └─ google-ai-studio (direct generateContent REST call)
  *
- * This lane exists to separate model behavior from AGY harness/context/policy.
- * It is an additional execution lane, never a replacement runtime: it has no
- * tools, no subagents, no ledger authority — just one prompt in, one response
- * out, with provider metadata attached so comparisons can be attributed.
+ * Supports:
+ * - Single-turn generation (default, backward-compatible with existing callers).
+ * - Bounded multi-turn function-calling loops (`opts.enableTools: true`) where
+ *   Gemini `functionDeclarations` and every `functionCall` dispatch route strictly
+ *   through NTG's `ROLE_AUTHORITY_TABLE` and universal Python pre-tool guards
+ *   (`hooks/shell-safety-guard.py` + `hooks/zen-shell-guard.py` for `zen`).
  *
- * Credentials: GOOGLE_AI_STUDIO_API_KEY or GOOGLE_API_KEY env var. The key is
- * sent only as the ?key= query parameter to Google; it is never written into
- * results, errors, logs, or ledger state.
+ * Credentials: GOOGLE_AI_STUDIO_API_KEY or GOOGLE_API_KEY env var (or opts.apiKey).
+ * The key is sent only as the ?key= query parameter to Google; it is redacted
+ * (raw and URL-encoded) from all results, errors, tool outputs, and audit records.
  */
 
 export const STUDIO_PROVIDER = "google-ai-studio";
 export const STUDIO_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+export const DEFAULT_MAX_TOOL_TURNS = 8;
+
+const NATIVE_STUDIO_ROLES = new Set(["zen", "strix-halo", "bobcat", "jaguar", "puma"]);
+const FORBIDDEN_PACKET_KEYS = ["messages", "conversation", "history", "transcript"];
+
+function composeStudioPrompt(role, packet, opts = {}) {
+  const normalized = normalizeRoleName(role);
+  if (!NATIVE_STUDIO_ROLES.has(normalized)) {
+    return composeBoundedPrompt(role, packet, opts);
+  }
+
+  if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
+    const err = new Error("Handoff packet must be a non-null object");
+    err.error = "INVALID_HANDOFF_PACKET";
+    throw err;
+  }
+
+  for (const forbidden of FORBIDDEN_PACKET_KEYS) {
+    if (forbidden in packet && packet[forbidden] !== undefined) {
+      const err = new Error(
+        `Forbidden conversational state field in handoff packet: "${forbidden}". Raw conversational state is prohibited.`
+      );
+      err.error = "INVALID_HANDOFF_PACKET";
+      throw err;
+    }
+  }
+
+  const task =
+    typeof packet.task === "string"
+      ? packet.task.trim()
+      : typeof packet.objective === "string"
+        ? packet.objective.trim()
+        : "";
+  if (!task) {
+    const err = new Error("Handoff packet requires a non-empty 'task' or 'objective' string");
+    err.error = "INVALID_HANDOFF_PACKET";
+    throw err;
+  }
+
+  const sections = [
+    `## Role\n${normalized}`,
+    `## Role Body\n${loadNativeRoleBody(normalized, opts)}`,
+    `## Task\n${task}`,
+  ];
+
+  const contextFiles = packet.contextFiles ?? packet.context_files;
+  if (contextFiles) {
+    if (Array.isArray(contextFiles) && contextFiles.length > 0) {
+      sections.push(`## Context Files\n${contextFiles.map((f) => `- ${f}`).join("\n")}`);
+    } else if (typeof contextFiles === "string" && contextFiles.trim()) {
+      sections.push(`## Context Files\n${contextFiles.trim()}`);
+    }
+  }
+
+  const evidence = packet.evidence;
+  if (evidence) {
+    if (Array.isArray(evidence) && evidence.length > 0) {
+      sections.push(`## Evidence\n${evidence.map((e) => `- ${e}`).join("\n")}`);
+    } else if (typeof evidence === "string" && evidence.trim()) {
+      sections.push(`## Evidence\n${evidence.trim()}`);
+    } else if (typeof evidence === "object" && Object.keys(evidence).length > 0) {
+      sections.push(`## Evidence\n${JSON.stringify(evidence, null, 2)}`);
+    }
+  }
+
+  const constraints = packet.constraints;
+  if (constraints) {
+    if (Array.isArray(constraints) && constraints.length > 0) {
+      sections.push(`## Constraints\n${constraints.map((c) => `- ${c}`).join("\n")}`);
+    } else if (typeof constraints === "string" && constraints.trim()) {
+      sections.push(`## Constraints\n${constraints.trim()}`);
+    }
+  }
+
+  const expectedOutput = packet.expectedOutput ?? packet.expected_output;
+  if (expectedOutput) {
+    if (Array.isArray(expectedOutput) && expectedOutput.length > 0) {
+      sections.push(`## Expected Output\n${expectedOutput.map((o) => `- ${o}`).join("\n")}`);
+    } else if (typeof expectedOutput === "string" && expectedOutput.trim()) {
+      sections.push(`## Expected Output\n${expectedOutput.trim()}`);
+    }
+  }
+
+  return sections.join("\n\n");
+}
 
 export class StudioApiKeyMissingError extends Error {
   constructor() {
@@ -37,116 +135,367 @@ export class StudioHttpError extends Error {
   }
 }
 
-/** Never let a key-bearing URL or header into a serialized result/error. */
-function redactKey(text, apiKey) {
-  if (!apiKey || typeof text !== "string") return text;
-  return text.split(apiKey).join("[redacted]");
+function redactText(text, redactOpts) {
+  if (typeof text !== "string") return text;
+  let out = redactStudioKey(text, redactOpts);
+  if (redactOpts?.env) {
+    out = redactStudioKey(out, { apiKey: redactOpts.apiKey });
+  }
+  return out;
 }
 
 function extractText(payload) {
   const parts = payload?.candidates?.[0]?.content?.parts;
   if (!Array.isArray(parts)) return "";
   return parts
-    .filter(part => part && typeof part.text === "string")
-    .map(part => part.text)
+    .filter((part) => part && typeof part.text === "string")
+    .map((part) => part.text)
     .join("");
+}
+
+function extractFunctionCalls(payload) {
+  const parts = payload?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return [];
+  return parts
+    .filter((part) => part && part.functionCall && typeof part.functionCall === "object")
+    .map((part) => part.functionCall);
+}
+
+function sumOptionalTokenField(prev, next) {
+  const hasPrev = typeof prev === "number";
+  const hasNext = typeof next === "number";
+  if (hasPrev && hasNext) return prev + next;
+  if (hasPrev) return prev;
+  if (hasNext) return next;
+  return undefined;
+}
+
+function accumulateUsage(current, usageMetadata) {
+  if (!usageMetadata || typeof usageMetadata !== "object") {
+    return current;
+  }
+  if (!current) {
+    return {
+      promptTokenCount: usageMetadata.promptTokenCount,
+      candidatesTokenCount: usageMetadata.candidatesTokenCount,
+      totalTokenCount: usageMetadata.totalTokenCount,
+    };
+  }
+  return {
+    promptTokenCount: sumOptionalTokenField(
+      current.promptTokenCount,
+      usageMetadata.promptTokenCount
+    ),
+    candidatesTokenCount: sumOptionalTokenField(
+      current.candidatesTokenCount,
+      usageMetadata.candidatesTokenCount
+    ),
+    totalTokenCount: sumOptionalTokenField(
+      current.totalTokenCount,
+      usageMetadata.totalTokenCount
+    ),
+  };
 }
 
 /**
  * Invoke a Gemini model through the direct AI Studio API.
  *
- * @param {string} role      NTG role whose bounded prompt contract applies
+ * @param {string} role      NTG role whose bounded prompt & tool authority contract applies
  * @param {object} packet    handoff packet (same shape as invoke())
  * @param {object} [opts]
- * @param {string} [opts.model]        Gemini model id, e.g. "gemini-3.1-flash"
+ * @param {string} [opts.model]        Gemini model id, e.g. "gemini-2.5-flash"
  * @param {number} [opts.timeout]      AbortSignal timeout ms (default 90000)
  * @param {object} [opts.generationConfig]  e.g. {temperature, maxOutputTokens}
  * @param {object} [opts.thinkingConfig]    e.g. {thinkingBudget} where exposed
+ * @param {boolean} [opts.enableTools] enable bounded multi-turn function-calling loop
+ * @param {number} [opts.maxToolTurns] max tool-execution rounds when enableTools is true (default 8)
+ * @param {string} [opts.cwd]          workspace directory for Studio workspace tools
+ * @param {object} [opts.env]          optional env object override (for tests / key resolution)
  * @param {Function} [opts.fetchImpl]  injectable fetch for tests
  * @param {string} [opts.apiKey]       override; env vars are the normal source
  * @returns result with provider metadata: {ok, response, error?, role, model,
- *          provider, attempts, usage?} — same envelope conventions as invoke().
+ *          provider, attempts, turns?, toolCalls?, usage?} — same envelope conventions as invoke().
  */
 export async function invokeStudio(role, packet, opts = {}) {
-  const apiKey = opts.apiKey
-    ?? process.env.GOOGLE_AI_STUDIO_API_KEY
-    ?? process.env.GOOGLE_API_KEY;
+  const apiKey = resolveStudioApiKey({ apiKey: opts.apiKey, env: opts.env });
   const model = opts.model;
+  const redactOpts = { apiKey, env: opts.env };
+
   if (!apiKey) {
-    return { ok: false, error: "STUDIO_API_KEY_MISSING", role, model, provider: STUDIO_PROVIDER,
-             message: new StudioApiKeyMissingError().message };
+    return {
+      ok: false,
+      error: "STUDIO_API_KEY_MISSING",
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      message: new StudioApiKeyMissingError().message,
+    };
   }
   if (typeof model !== "string" || !model.trim()) {
-    return { ok: false, error: "STUDIO_MODEL_REQUIRED", role, model, provider: STUDIO_PROVIDER,
-             message: "invokeStudio requires an explicit opts.model — this lane does not resolve AGY slugs" };
+    return {
+      ok: false,
+      error: "STUDIO_MODEL_REQUIRED",
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      message:
+        "invokeStudio requires an explicit opts.model — this lane does not resolve AGY slugs",
+    };
+  }
+
+  const enableTools = opts.enableTools === true;
+  let maxToolTurns = DEFAULT_MAX_TOOL_TURNS;
+  let tools;
+
+  if (enableTools) {
+    if (opts.maxToolTurns !== undefined) {
+      if (
+        typeof opts.maxToolTurns !== "number" ||
+        !Number.isInteger(opts.maxToolTurns) ||
+        opts.maxToolTurns < 1
+      ) {
+        return {
+          ok: false,
+          error: "INVALID_MAX_TOOL_TURNS",
+          role,
+          model,
+          provider: STUDIO_PROVIDER,
+          message: "opts.maxToolTurns must be a positive integer (>= 1).",
+        };
+      }
+      maxToolTurns = opts.maxToolTurns;
+    }
+
+    try {
+      tools = getGeminiToolsForRole(role);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err?.error || "UNKNOWN_ROLE",
+        role,
+        model,
+        provider: STUDIO_PROVIDER,
+        message: redactText(err?.message ?? String(err), redactOpts),
+      };
+    }
   }
 
   let prompt;
   try {
-    prompt = composeBoundedPrompt(role, packet, opts);
+    prompt = composeStudioPrompt(role, packet, opts);
   } catch (err) {
-    return { ok: false, error: err.error || "INVALID_HANDOFF_PACKET", role, model,
-             provider: STUDIO_PROVIDER, message: redactKey(err.message, apiKey) };
+    return {
+      ok: false,
+      error: err.error || "INVALID_HANDOFF_PACKET",
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      message: redactText(err.message, redactOpts),
+    };
   }
 
-  const body = { contents: [{ role: "user", parts: [{ text: prompt }] }] };
+  if (
+    !opts.fetchImpl &&
+    process.env.NODE_TEST_CONTEXT &&
+    process.env.NTG_LIVE_TESTS !== "1"
+  ) {
+    return {
+      ok: false,
+      error: "LIVE_STUDIO_REFUSED_IN_TEST",
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      message:
+        "Refusing live Google AI Studio network request under node --test without opts.fetchImpl or NTG_LIVE_TESTS=1.",
+    };
+  }
+
+  let generationConfig;
   if (opts.generationConfig && typeof opts.generationConfig === "object") {
-    body.generationConfig = opts.generationConfig;
+    generationConfig = { ...opts.generationConfig };
   }
   if (opts.thinkingConfig && typeof opts.thinkingConfig === "object") {
-    body.generationConfig = { ...(body.generationConfig || {}), thinkingConfig: opts.thinkingConfig };
+    generationConfig = {
+      ...(generationConfig || {}),
+      thinkingConfig: opts.thinkingConfig,
+    };
   }
 
   const timeout = typeof opts.timeout === "number" ? opts.timeout : 90000;
   const fetchImpl = opts.fetchImpl ?? fetch;
   const url = `${STUDIO_API_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  let res;
-  try {
-    res = await fetchImpl(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeout),
-    });
-  } catch (err) {
-    const timeoutHit = err?.name === "TimeoutError" || err?.name === "AbortError";
-    return { ok: false, error: timeoutHit ? "TIMEOUT" : "STUDIO_REQUEST_ERROR", role, model,
-             provider: STUDIO_PROVIDER, timeout, attempts: 1,
-             message: redactKey(String(err?.message ?? err), apiKey) };
-  }
+  const contents = [{ role: "user", parts: [{ text: prompt }] }];
+  let attempts = 0;
+  let turns = 0;
+  let toolTurnsExecuted = 0;
+  let usage = undefined;
+  const toolCalls = [];
 
-  const meta = { role, model, provider: STUDIO_PROVIDER, attempts: 1 };
-  if (!res.ok) {
-    let detail = "";
-    try { detail = String((await res.text())).slice(0, 1024); } catch { /* unreadable body */ }
-    return { ok: false, error: "STUDIO_HTTP_ERROR", ...meta,
-             status: res.status,
-             message: redactKey(`${res.status} ${res.statusText}${detail ? `: ${detail}` : ""}`, apiKey) };
-  }
+  while (true) {
+    attempts += 1;
+    turns += 1;
 
-  let payload;
-  try {
-    payload = await res.json();
-  } catch {
-    return { ok: false, error: "INVALID_RESPONSE_FORMAT", ...meta,
-             message: "AI Studio response was not JSON" };
-  }
+    const body = { contents };
+    if (generationConfig) {
+      body.generationConfig = generationConfig;
+    }
+    if (enableTools && tools) {
+      body.tools = tools;
+    }
 
-  const usage = payload?.usageMetadata && typeof payload.usageMetadata === "object"
-    ? {
-        promptTokenCount: payload.usageMetadata.promptTokenCount,
-        candidatesTokenCount: payload.usageMetadata.candidatesTokenCount,
-        totalTokenCount: payload.usageMetadata.totalTokenCount,
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch (err) {
+      const timeoutHit = err?.name === "TimeoutError" || err?.name === "AbortError";
+      return {
+        ok: false,
+        error: timeoutHit ? "TIMEOUT" : "STUDIO_REQUEST_ERROR",
+        role,
+        model,
+        provider: STUDIO_PROVIDER,
+        timeout,
+        attempts,
+        ...(enableTools ? { turns, toolCalls } : {}),
+        ...(usage ? { usage } : {}),
+        message: redactText(String(err?.message ?? err), redactOpts),
+      };
+    }
+
+    const meta = {
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      attempts,
+      ...(enableTools ? { turns, toolCalls } : {}),
+    };
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = redactText(String(await res.text()), redactOpts).slice(0, 1024);
+      } catch {
+        /* unreadable body */
       }
-    : undefined;
+      return {
+        ok: false,
+        error: "STUDIO_HTTP_ERROR",
+        ...meta,
+        status: res.status,
+        ...(usage ? { usage } : {}),
+        message: redactText(
+          `${res.status} ${res.statusText}${detail ? `: ${detail}` : ""}`,
+          redactOpts
+        ),
+      };
+    }
 
-  const text = extractText(payload);
-  if (!text.trim()) {
-    const reason = payload?.candidates?.[0]?.finishReason;
-    return { ok: false, error: "EMPTY_RESPONSE", ...meta,
-             ...(usage ? { usage } : {}),
-             ...(reason ? { finishReason: reason } : {}) };
+    let payload;
+    try {
+      payload = await res.json();
+    } catch {
+      return {
+        ok: false,
+        error: "INVALID_RESPONSE_FORMAT",
+        ...meta,
+        ...(usage ? { usage } : {}),
+        message: "AI Studio response was not JSON",
+      };
+    }
+
+    usage = accumulateUsage(usage, payload?.usageMetadata);
+
+    if (enableTools) {
+      const functionCalls = extractFunctionCalls(payload);
+      if (functionCalls.length > 0) {
+        if (toolTurnsExecuted >= maxToolTurns) {
+          return {
+            ok: false,
+            error: "MAX_TOOL_TURNS_EXCEEDED",
+            ...meta,
+            maxToolTurns,
+            ...(usage ? { usage } : {}),
+            message: `Tool loop exceeded maxToolTurns (${maxToolTurns}) without a final text response.`,
+          };
+        }
+
+        const candidateParts = payload?.candidates?.[0]?.content?.parts;
+        contents.push({
+          role: "model",
+          parts: Array.isArray(candidateParts)
+            ? candidateParts
+            : functionCalls.map((fc) => ({ functionCall: fc })),
+        });
+
+        const responseParts = [];
+        for (const fc of functionCalls) {
+          const fcName = typeof fc?.name === "string" ? fc.name : "";
+          const rawResult = await executeStudioToolCall(role, fc, {
+            cwd: opts.cwd,
+            env: opts.env,
+            apiKey,
+            commandTimeoutMs: opts.commandTimeoutMs,
+            guardTimeoutMs: opts.guardTimeoutMs,
+            shellSafetyGuardPath: opts.shellSafetyGuardPath,
+            zenShellGuardPath: opts.zenShellGuardPath,
+            pythonBin: opts.pythonBin,
+            maxReadBytes: opts.maxReadBytes,
+            maxOutputChars: opts.maxOutputChars,
+            maxDirEntries: opts.maxDirEntries,
+          });
+          const redactedResult = redactStructuredValue(rawResult, redactOpts);
+
+          toolCalls.push({
+            turn: turns,
+            name: redactText(fcName || "unknown", redactOpts),
+            ok: Boolean(redactedResult?.ok),
+            denied: Boolean(redactedResult?.denied),
+            ...(redactedResult?.error ? { error: redactedResult.error } : {}),
+            ...(redactedResult?.guard ? { guard: redactedResult.guard } : {}),
+            ...(redactedResult?.reason ? { reason: redactedResult.reason } : {}),
+          });
+
+          responseParts.push({
+            functionResponse: {
+              name: redactText(fcName || "unknown", redactOpts),
+              response: redactedResult,
+            },
+          });
+        }
+
+        contents.push({
+          role: "user",
+          parts: responseParts,
+        });
+
+        toolTurnsExecuted += 1;
+        continue;
+      }
+    }
+
+    const text = redactText(extractText(payload), redactOpts);
+    if (!text.trim()) {
+      const reason = payload?.candidates?.[0]?.finishReason;
+      return {
+        ok: false,
+        error: "EMPTY_RESPONSE",
+        ...meta,
+        ...(usage ? { usage } : {}),
+        ...(reason ? { finishReason: reason } : {}),
+      };
+    }
+
+    return {
+      ok: true,
+      response: text,
+      ...meta,
+      ...(usage ? { usage } : {}),
+    };
   }
-  return { ok: true, response: text, ...meta, ...(usage ? { usage } : {}) };
 }

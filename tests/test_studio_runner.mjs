@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { invokeStudio, StudioApiKeyMissingError } from '../scripts/studio-runner.mjs';
+import {
+  invoke,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
+} from '../scripts/runner.mjs';
 
 const SECRET = 'test-api-key-do-not-leak';
 const packet = { task: 'Return the word OK.' };
@@ -122,4 +131,469 @@ test('invalid packet is typed INVALID_HANDOFF_PACKET without network', async () 
   assert.equal(res.ok, false);
   assert.equal(res.error, 'INVALID_HANDOFF_PACKET');
   assert.equal(called, false);
+});
+
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntg-studio-runner-'));
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    const out = fn(dir);
+    if (out && typeof out.then === 'function') {
+      return out.finally(cleanup);
+    }
+    cleanup();
+    return out;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+function makeStudioTurn(parts, usageMetadata, finishReason = 'STOP') {
+  return {
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    json: async () => ({
+      candidates: [{ content: { role: 'model', parts }, finishReason }],
+      ...(usageMetadata ? { usageMetadata } : {}),
+    }),
+  };
+}
+
+test('multi-turn tool loop executes functionCalls, feeds functionResponses back, and aggregates usage', async () => {
+  await withTempDir(async (cwd) => {
+    const requests = [];
+    const responses = [
+      makeStudioTurn(
+        [{ functionCall: { name: 'write_file', args: { path: 'hello.txt', content: 'hi studio\n' } } }],
+        { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }
+      ),
+      makeStudioTurn(
+        [{ functionCall: { name: 'read_file', args: { path: 'hello.txt' } } }],
+        { promptTokenCount: 20, candidatesTokenCount: 4, totalTokenCount: 24 }
+      ),
+      makeStudioTurn(
+        [{ text: 'DONE: wrote and verified hello.txt' }],
+        { promptTokenCount: 30, candidatesTokenCount: 6, totalTokenCount: 36 }
+      ),
+    ];
+
+    const res = await invokeStudio('bobcat', packet, {
+      model: 'gemini-2.5-flash',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        requests.push(body);
+        return responses.shift();
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.response, 'DONE: wrote and verified hello.txt');
+    assert.equal(res.turns, 3);
+    assert.equal(res.attempts, 3);
+    assert.equal(res.toolCalls.length, 2);
+    assert.deepEqual(
+      res.toolCalls.map((tc) => ({ name: tc.name, ok: tc.ok, denied: tc.denied })),
+      [
+        { name: 'write_file', ok: true, denied: false },
+        { name: 'read_file', ok: true, denied: false },
+      ]
+    );
+    assert.deepEqual(res.usage, {
+      promptTokenCount: 60,
+      candidatesTokenCount: 15,
+      totalTokenCount: 75,
+    });
+
+    // Verify tools declarations sent on turn 1
+    assert.deepEqual(
+      requests[0].tools[0].functionDeclarations.map((d) => d.name),
+      ['read_file', 'list_dir', 'write_file', 'edit_file', 'run_command']
+    );
+
+    // Verify functionResponse for write_file sent on turn 2
+    const turn2UserParts = requests[1].contents[2].parts;
+    assert.equal(turn2UserParts[0].functionResponse.name, 'write_file');
+    assert.equal(turn2UserParts[0].functionResponse.response.ok, true);
+
+    // Verify functionResponse for read_file sent on turn 3
+    const turn3UserParts = requests[2].contents[4].parts;
+    assert.equal(turn3UserParts[0].functionResponse.name, 'read_file');
+    assert.equal(turn3UserParts[0].functionResponse.response.content, 'hi studio\n');
+
+    // Verify file actually exists on disk
+    assert.equal(fs.readFileSync(path.join(cwd, 'hello.txt'), 'utf8'), 'hi studio\n');
+  });
+});
+
+test('multi-turn tool loop denies READ_ONLY mutations and protected paths via real guards and returns denied functionResponse', async () => {
+  await withTempDir(async (cwd) => {
+    fs.mkdirSync(path.join(cwd, '.ntg'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.ntg', 'ledger.json'), '{"keep":true}\n', 'utf8');
+    fs.writeFileSync(path.join(cwd, 'hooks.json'), '{"hooks":[]}\n', 'utf8');
+    fs.writeFileSync(path.join(cwd, 'plugin.json'), '{"name":"ntg"}\n', 'utf8');
+
+    // 1. READ_ONLY jaguar hallucinating write_file
+    const jaguarRequests = [];
+    const jaguarTurns = [
+      makeStudioTurn(
+        [{ functionCall: { name: 'write_file', args: { path: 'should-fail.txt', content: 'nope' } } }],
+        { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 }
+      ),
+      makeStudioTurn(
+        [{ text: 'Understood, I am read-only.' }],
+        { promptTokenCount: 18, candidatesTokenCount: 5, totalTokenCount: 23 }
+      ),
+    ];
+
+    const jaguarRes = await invokeStudio('jaguar', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (_url, init) => {
+        jaguarRequests.push(JSON.parse(init.body));
+        return jaguarTurns.shift();
+      },
+    });
+
+    assert.equal(jaguarRes.ok, true);
+    assert.deepEqual(
+      jaguarRequests[0].tools[0].functionDeclarations.map((d) => d.name),
+      ['read_file', 'list_dir']
+    );
+    assert.equal(jaguarRes.toolCalls.length, 1);
+    assert.equal(jaguarRes.toolCalls[0].denied, true);
+    assert.equal(jaguarRes.toolCalls[0].error, 'ROLE_AUTHORITY_DENIED');
+    assert.equal(
+      jaguarRequests[1].contents[2].parts[0].functionResponse.response.error,
+      'ROLE_AUTHORITY_DENIED'
+    );
+    assert.equal(fs.existsSync(path.join(cwd, 'should-fail.txt')), false);
+
+    // 2. bobcat attempting writes to protected paths (.ntg/ledger.json, hooks.json, plugin.json)
+    const bobcatRequests = [];
+    const bobcatTurns = [
+      makeStudioTurn([
+        { functionCall: { name: 'write_file', args: { path: '.ntg/ledger.json', content: '{}' } } },
+        { functionCall: { name: 'write_file', args: { path: 'hooks.json', content: '{}' } } },
+        { functionCall: { name: 'write_file', args: { path: 'plugin.json', content: '{}' } } },
+      ]),
+      makeStudioTurn([{ text: 'All protected writes were blocked.' }]),
+    ];
+
+    const bobcatRes = await invokeStudio('bobcat', packet, {
+      model: 'gemini-2.5-flash',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (_url, init) => {
+        bobcatRequests.push(JSON.parse(init.body));
+        return bobcatTurns.shift();
+      },
+    });
+
+    assert.equal(bobcatRes.ok, true);
+    assert.equal(bobcatRes.toolCalls.length, 3);
+    for (const tc of bobcatRes.toolCalls) {
+      assert.equal(tc.ok, false);
+      assert.equal(tc.denied, true);
+      assert.equal(tc.error, 'GUARD_DENIED');
+      assert.equal(tc.guard, 'shell-safety-guard.py');
+    }
+    assert.equal(fs.readFileSync(path.join(cwd, '.ntg', 'ledger.json'), 'utf8'), '{"keep":true}\n');
+    assert.equal(fs.readFileSync(path.join(cwd, 'hooks.json'), 'utf8'), '{"hooks":[]}\n');
+    assert.equal(fs.readFileSync(path.join(cwd, 'plugin.json'), 'utf8'), '{"name":"ntg"}\n');
+  });
+});
+
+test('multi-turn zen shell calls allow read-only commands and deny mutating commands via real guards', async () => {
+  await withTempDir(async (cwd) => {
+    fs.writeFileSync(path.join(cwd, 'check.txt'), 'verified-content\n', 'utf8');
+
+    const zenRequests = [];
+    const zenTurns = [
+      makeStudioTurn([{ functionCall: { name: 'run_command', args: { command: 'cat check.txt' } } }]),
+      makeStudioTurn([{ functionCall: { name: 'run_command', args: { command: 'touch forbidden.txt' } } }]),
+      makeStudioTurn([{ text: 'VERIFIED' }]),
+    ];
+
+    const res = await invokeStudio('zen', packet, {
+      model: 'gemini-2.5-pro',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (_url, init) => {
+        zenRequests.push(JSON.parse(init.body));
+        return zenTurns.shift();
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.response, 'VERIFIED');
+    assert.deepEqual(
+      zenRequests[0].tools[0].functionDeclarations.map((d) => d.name),
+      ['read_file', 'list_dir', 'run_command']
+    );
+    assert.equal(res.toolCalls[0].ok, true);
+    assert.equal(res.toolCalls[0].denied, false);
+    assert.equal(
+      zenRequests[1].contents[2].parts[0].functionResponse.response.stdout,
+      'verified-content\n'
+    );
+    assert.equal(res.toolCalls[1].ok, false);
+    assert.equal(res.toolCalls[1].denied, true);
+    assert.equal(res.toolCalls[1].error, 'GUARD_DENIED');
+    assert.equal(fs.existsSync(path.join(cwd, 'forbidden.txt')), false);
+  });
+});
+
+test('multi-turn tool loop enforces maxToolTurns bound and validates options fail-closed', async () => {
+  await withTempDir(async (cwd) => {
+    let calls = 0;
+    const res = await invokeStudio('jaguar', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: SECRET,
+      enableTools: true,
+      maxToolTurns: 2,
+      cwd,
+      fetchImpl: async () => {
+        calls += 1;
+        return makeStudioTurn(
+          [{ functionCall: { name: 'list_dir', args: {} } }],
+          { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 }
+        );
+      },
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'MAX_TOOL_TURNS_EXCEEDED');
+    assert.equal(res.maxToolTurns, 2);
+    assert.equal(calls, 3);
+    assert.equal(res.turns, 3);
+    assert.equal(res.toolCalls.length, 2);
+    assert.deepEqual(res.usage, {
+      promptTokenCount: 15,
+      candidatesTokenCount: 6,
+      totalTokenCount: 21,
+    });
+
+    // Invalid maxToolTurns fails closed before any network call
+    let fetched = false;
+    const invalidMax = await invokeStudio('jaguar', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: SECRET,
+      enableTools: true,
+      maxToolTurns: 0,
+      cwd,
+      fetchImpl: async () => {
+        fetched = true;
+        return okResponse();
+      },
+    });
+    assert.equal(invalidMax.ok, false);
+    assert.equal(invalidMax.error, 'INVALID_MAX_TOOL_TURNS');
+    assert.equal(fetched, false);
+
+    // Unknown role fails closed before any network call when tools are enabled
+    const unknownRole = await invokeStudio('excavator', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async () => {
+        fetched = true;
+        return okResponse();
+      },
+    });
+    assert.equal(unknownRole.ok, false);
+    assert.equal(unknownRole.error, 'UNKNOWN_ROLE');
+    assert.equal(fetched, false);
+  });
+});
+
+test('refuses ambient live network calls under node --test when fetchImpl is omitted', async () => {
+  const prev = process.env.NTG_LIVE_TESTS;
+  delete process.env.NTG_LIVE_TESTS;
+  try {
+    const res = await invokeStudio('steamroller', packet, {
+      model: 'gemini-2.5-pro',
+      apiKey: SECRET,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'LIVE_STUDIO_REFUSED_IN_TEST');
+  } finally {
+    if (prev !== undefined) process.env.NTG_LIVE_TESTS = prev;
+  }
+});
+
+test('redacts raw and URL-encoded API keys across multi-turn tool outputs, final text, and errors', async () => {
+  await withTempDir(async (cwd) => {
+    const specialKey = 'AIzaSy+Multi/Turn=Secret99';
+    const encodedKey = encodeURIComponent(specialKey);
+    fs.writeFileSync(
+      path.join(cwd, 'secret.txt'),
+      `raw=${specialKey} encoded=${encodedKey}\n`,
+      'utf8'
+    );
+
+    const requests = [];
+    const turns = [
+      makeStudioTurn([{ functionCall: { name: 'read_file', args: { path: 'secret.txt' } } }]),
+      makeStudioTurn([{ text: `Found keys ${specialKey} and ${encodedKey}` }]),
+    ];
+
+    const res = await invokeStudio('jaguar', packet, {
+      model: 'gemini-2.5-flash-lite',
+      apiKey: specialKey,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return turns.shift();
+      },
+    });
+
+    assert.equal(res.ok, true);
+    const serialized = JSON.stringify(res);
+    assert.equal(serialized.includes(specialKey), false);
+    assert.equal(serialized.includes(encodedKey), false);
+    assert.ok(res.response.includes('[redacted]'));
+
+    // Also verify functionResponse sent back to Studio was redacted
+    const sentBack = JSON.stringify(requests[1].contents[2]);
+    assert.equal(sentBack.includes(specialKey), false);
+    assert.equal(sentBack.includes(encodedKey), false);
+
+    // Network throw with URL-encoded key in message is redacted
+    const netErr = await invokeStudio('bobcat', packet, {
+      model: 'gemini-2.5-flash',
+      apiKey: specialKey,
+      enableTools: true,
+      cwd,
+      fetchImpl: async (url) => {
+        throw new Error(`request failed for ${url} (${specialKey})`);
+      },
+    });
+    assert.equal(netErr.ok, false);
+    assert.equal(netErr.error, 'STUDIO_REQUEST_ERROR');
+    assert.equal(JSON.stringify(netErr).includes(specialKey), false);
+    assert.equal(JSON.stringify(netErr).includes(encodedKey), false);
+  });
+});
+
+test('F2 regression: HTTP error body redacts raw and URL-encoded keys straddling the 1024-char truncation boundary', async () => {
+  const boundaryKey = 'AIzaSyHttp+Boundary/Secret=1234567890';
+  const encodedKey = encodeURIComponent(boundaryKey);
+  const rawPrefix = boundaryKey.slice(0, 12);
+  const encodedPrefix = encodedKey.slice(0, 12);
+
+  // Raw key starts at offset 1014, straddling the 1024-char slice boundary
+  const rawRes = await invokeStudio('steamroller', packet, {
+    model: 'gemini-2.5-pro',
+    apiKey: boundaryKey,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      text: async () => `${'x'.repeat(1014)}${boundaryKey}${'y'.repeat(100)}`,
+    }),
+  });
+  assert.equal(rawRes.ok, false);
+  assert.equal(rawRes.error, 'STUDIO_HTTP_ERROR');
+  assert.equal(rawRes.message.includes(boundaryKey), false);
+  assert.equal(rawRes.message.includes(rawPrefix), false);
+  assert.ok(rawRes.message.includes('[redacted]'));
+
+  // URL-encoded key starts at offset 1014, straddling the 1024-char slice boundary
+  const encRes = await invokeStudio('steamroller', packet, {
+    model: 'gemini-2.5-pro',
+    apiKey: boundaryKey,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 500,
+      statusText: 'Internal Server Error',
+      text: async () => `${'z'.repeat(1014)}${encodedKey}${'w'.repeat(100)}`,
+    }),
+  });
+  assert.equal(encRes.ok, false);
+  assert.equal(encRes.error, 'STUDIO_HTTP_ERROR');
+  assert.equal(encRes.message.includes(encodedKey), false);
+  assert.equal(encRes.message.includes(encodedPrefix), false);
+  assert.ok(encRes.message.includes('[redacted]'));
+});
+
+test('M3 hybrid runner: invoke() with provider auto falls back to Studio when AGY catalog is unavailable and validates packets fail-closed', async () => {
+  let fetchedUrl = null;
+  const res = await invoke('piledriver', packet, {
+    provider: PROVIDER_AUTO,
+    installedModels: [],
+    apiKey: SECRET,
+    fetchImpl: async (url) => {
+      fetchedUrl = url;
+      return okResponse('{"recommendation":"PROCEED"}');
+    },
+  });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.provider, PROVIDER_STUDIO);
+  assert.equal(res.fallback_from, PROVIDER_AGY);
+  assert.equal(res.fallback_reason, 'NOT_FOUND');
+  assert.equal(res.model, 'gemini-2.5-pro');
+  assert.equal(res.slug, 'gemini-2.5-pro');
+  assert.ok(fetchedUrl && fetchedUrl.includes('/models/gemini-2.5-pro:generateContent'));
+  assert.equal(res.usage.input_tokens, 10);
+  assert.equal(res.usage.output_tokens, 2);
+  assert.equal(res.usage.total_tokens, 12);
+
+  // Invalid packet MUST still fail closed without network call on auto pre-spawn fallback
+  let netCalled = false;
+  const badPkt = await invoke('piledriver', { task: 'ok', messages: ['forbidden'] }, {
+    provider: PROVIDER_AUTO,
+    installedModels: [],
+    apiKey: SECRET,
+    fetchImpl: async () => {
+      netCalled = true;
+      return okResponse('OK');
+    },
+  });
+  assert.equal(badPkt.ok, false);
+  assert.equal(badPkt.error, 'INVALID_HANDOFF_PACKET');
+  assert.equal(netCalled, false);
+
+  // AuthorityExpansionError MUST fail closed immediately and NEVER fall back to Studio
+  const expErr = invoke('piledriver', packet, {
+    provider: PROVIDER_AUTO,
+    installedModels: [],
+    apiKey: SECRET,
+    expandMutation: true,
+    fetchImpl: async () => {
+      netCalled = true;
+      return okResponse('OK');
+    },
+  });
+  assert.equal(typeof expErr?.then, 'undefined');
+  assert.equal(expErr.ok, false);
+  assert.equal(expErr.error, 'AUTHORITY_EXPANSION_DENIED');
+  assert.equal(netCalled, false);
+
+  // EXCLUDED_MODEL override MUST fail closed and NEVER fall back to Studio
+  const exclErr = invoke('steamroller', packet, {
+    provider: PROVIDER_AUTO,
+    installedModels: [{ slug: 'gemini-pro-orchestrator-g1-pro', description: 'AGY Orchestrator' }],
+    modelOverride: 'gemini-pro-orchestrator-g1-pro',
+    apiKey: SECRET,
+    fetchImpl: async () => {
+      netCalled = true;
+      return okResponse('OK');
+    },
+  });
+  assert.equal(typeof exclErr?.then, 'undefined');
+  assert.equal(exclErr.ok, false);
+  assert.equal(exclErr.error, 'UNRESOLVED_MODEL_SLUG');
+  assert.equal(netCalled, false);
 });

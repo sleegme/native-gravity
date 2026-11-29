@@ -9,21 +9,36 @@ import {
   AuthorityExpansionError,
   EXCLUDED_DEFAULT_MODELS,
   ModelRouter,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
   ROLE_AUTHORITY_TABLE,
   ROLE_POLICY_TABLE,
+  StudioConfigError,
+  UnknownProviderError,
   UnresolvedModelSlugError,
+  VALID_PROVIDERS,
   clearModelCatalogCache,
   getRoleAuthority,
+  getStudioCredentialStatus,
+  hasStudioApiKey,
   listInstalledModels,
   matchesPolicy,
+  normalizeProvider,
   normalizeRoleName,
   parseInstalledModels,
   realAgyRefusalUnderNodeTest,
+  redactStudioKey,
   resolveNextPriorityCandidate,
   resolvePriorityCandidateSlugs,
+  resolveProvider,
+  resolveRouteForProvider,
   resolveSlug as resolveRouterSlug,
+  resolveStudioModel,
+  resolveStudioRoute,
   validateDynamicOverride,
 } from "../src/core/model-router.mjs";
+import { invokeStudio } from "./studio-runner.mjs";
 
 // Explicitly bounded to the runner roles; native specialists stay native.
 const ROLE_BODY_ROLES = Object.freeze(["steamroller", "piledriver", "bulldozer", "instinct", "navi"]);
@@ -39,17 +54,86 @@ export {
   AuthorityExpansionError,
   EXCLUDED_DEFAULT_MODELS,
   ModelRouter,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
   ROLE_AUTHORITY_TABLE,
   ROLE_POLICY_TABLE,
+  StudioConfigError,
+  UnknownProviderError,
   UnresolvedModelSlugError,
+  VALID_PROVIDERS,
   clearModelCatalogCache,
   getRoleAuthority,
+  getStudioCredentialStatus,
+  hasStudioApiKey,
   listInstalledModels,
   matchesPolicy,
+  normalizeProvider,
   parseInstalledModels,
   realAgyRefusalUnderNodeTest,
+  redactStudioKey,
+  resolveProvider,
+  resolveRouteForProvider,
+  resolveStudioModel,
+  resolveStudioRoute,
   validateDynamicOverride,
 };
+
+/**
+ * Returns true ONLY for strictly read-only, side-effect-free, non-shell,
+ * non-ledger-writing, undelegating, non-desktop-leaf roles (`piledriver`,
+ * `strix-halo`, `jaguar`, `instinct`). Only these roles are eligible for
+ * transparent runtime quota failover; effectful or delegating roles
+ * (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) must never
+ * be blindly replayed across providers.
+ */
+export function isStrictlyReadOnlyRole(role) {
+  const normalized = normalizeRoleName(role);
+  const authority = ROLE_AUTHORITY_TABLE[normalized];
+  return Boolean(
+    authority &&
+    authority.readOnly === true &&
+    !authority.canMutateProjectFiles &&
+    !authority.canRunCommand &&
+    !authority.canWriteLedger &&
+    Array.isArray(authority.allowedDelegations) &&
+    authority.allowedDelegations.length === 0 &&
+    authority.harnessTier !== "desktop-leaf"
+  );
+}
+
+/**
+ * Normalizes Google AI Studio `usageMetadata` to preserve Gemini fields
+ * (`promptTokenCount`, `candidatesTokenCount`, `totalTokenCount`) while adding
+ * canonical ledger rollup fields (`input_tokens`, `output_tokens`, `total_tokens`).
+ */
+export function normalizeStudioUsage(usage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const normalized = { ...usage };
+  if (
+    typeof usage.promptTokenCount === "number" &&
+    Number.isFinite(usage.promptTokenCount) &&
+    normalized.input_tokens === undefined
+  ) {
+    normalized.input_tokens = usage.promptTokenCount;
+  }
+  if (
+    typeof usage.candidatesTokenCount === "number" &&
+    Number.isFinite(usage.candidatesTokenCount) &&
+    normalized.output_tokens === undefined
+  ) {
+    normalized.output_tokens = usage.candidatesTokenCount;
+  }
+  if (
+    typeof usage.totalTokenCount === "number" &&
+    Number.isFinite(usage.totalTokenCount) &&
+    normalized.total_tokens === undefined
+  ) {
+    normalized.total_tokens = usage.totalTokenCount;
+  }
+  return normalized;
+}
 
 /**
  * @deprecated Hard-coded slug lookup table is removed as the primary lookup.
@@ -1014,15 +1098,167 @@ function invokeAgyTransport(opts, prefix = []) {
   };
 }
 
+function safeResolveStudioModel(role, routeOpts) {
+  try {
+    return resolveStudioRoute(role, routeOpts).model;
+  } catch {
+    return null;
+  }
+}
+
+function redactStructured(value, redact, seen = new WeakSet()) {
+  if (typeof value === "string") {
+    return redact(value);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactStructured(item, redact, seen));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactStructured(v, redact, seen);
+  }
+  return out;
+}
+
+async function executeStudioInvocation({
+  role,
+  packet,
+  options,
+  effectiveEnv,
+  redactOpts,
+  startTime,
+  timeout,
+  fallbackMeta = null,
+  priorAttempts = 0,
+}) {
+  const redact = (text) => redactStudioKey(text, redactOpts);
+  let studioRoute;
+  try {
+    studioRoute = resolveStudioRoute(role, {
+      ...options,
+      env: effectiveEnv,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.error || "UNRESOLVED_MODEL_SLUG",
+      role,
+      provider: PROVIDER_STUDIO,
+      message: redact(err?.message ?? String(err)),
+      ...(err?.matches ? { matches: redactStructured(err.matches, redact) } : {}),
+      ...(err?.reason ? { reason: redactStructured(err.reason, redact) } : {}),
+      ...(fallbackMeta || {}),
+      ...(priorAttempts > 0 ? { attempts: priorAttempts } : {}),
+      duration_ms: Math.max(0, Date.now() - startTime),
+      usage: undefined,
+    };
+  }
+
+  let studioRes;
+  try {
+    studioRes = await invokeStudio(role, packet, {
+      model: studioRoute.model,
+      enableTools: options.enableTools ?? true,
+      timeout,
+      cwd: options.cwd,
+      env: effectiveEnv,
+      apiKey: options.apiKey,
+      fetchImpl: options.fetchImpl,
+      roleBodyDir: options.roleBodyDir,
+      maxToolTurns: options.maxToolTurns,
+      commandTimeoutMs: options.commandTimeoutMs,
+      guardTimeoutMs: options.guardTimeoutMs,
+      shellSafetyGuardPath: options.shellSafetyGuardPath,
+      zenShellGuardPath: options.zenShellGuardPath,
+      pythonBin: options.pythonBin,
+      maxReadBytes: options.maxReadBytes,
+      maxOutputChars: options.maxOutputChars,
+      maxDirEntries: options.maxDirEntries,
+      generationConfig: options.generationConfig,
+      thinkingConfig: options.thinkingConfig,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.error || "STUDIO_REQUEST_ERROR",
+      role,
+      provider: PROVIDER_STUDIO,
+      model: studioRoute.model,
+      slug: studioRoute.model,
+      message: redact(err?.message ?? String(err)),
+      ...(err?.details !== undefined ? { details: redactStructured(err.details, redact) } : {}),
+      ...(fallbackMeta || {}),
+      attempts: priorAttempts + 1,
+      duration_ms: Math.max(0, Date.now() - startTime),
+      usage: undefined,
+    };
+  }
+
+  const normalizedUsage = normalizeStudioUsage(studioRes?.usage);
+  const sanitizedStudioRes =
+    studioRes && typeof studioRes === "object"
+      ? {
+          ...studioRes,
+          ...(studioRes.message !== undefined
+            ? { message: redactStructured(studioRes.message, redact) }
+            : {}),
+          ...(studioRes.response !== undefined
+            ? { response: redactStructured(studioRes.response, redact) }
+            : {}),
+          ...(studioRes.stderr !== undefined
+            ? { stderr: redactStructured(studioRes.stderr, redact) }
+            : {}),
+          ...(studioRes.stdout !== undefined
+            ? { stdout: redactStructured(studioRes.stdout, redact) }
+            : {}),
+          ...(studioRes.raw !== undefined ? { raw: redactStructured(studioRes.raw, redact) } : {}),
+          ...(studioRes.details !== undefined
+            ? { details: redactStructured(studioRes.details, redact) }
+            : {}),
+          ...(studioRes.denied_actions !== undefined
+            ? { denied_actions: redactStructured(studioRes.denied_actions, redact) }
+            : {}),
+          ...(studioRes.line !== undefined
+            ? { line: redactStructured(studioRes.line, redact) }
+            : {}),
+          ...(studioRes.body !== undefined
+            ? { body: redactStructured(studioRes.body, redact) }
+            : {}),
+          ...(studioRes.toolCalls !== undefined
+            ? { toolCalls: redactStructured(studioRes.toolCalls, redact) }
+            : {}),
+        }
+      : studioRes;
+  return {
+    ...sanitizedStudioRes,
+    role,
+    provider: PROVIDER_STUDIO,
+    model: studioRoute.model,
+    slug: studioRoute.model,
+    ...(fallbackMeta || {}),
+    attempts: priorAttempts + (typeof studioRes?.attempts === "number" ? studioRes.attempts : 1),
+    duration_ms: Math.max(0, Date.now() - startTime),
+    usage: normalizedUsage,
+  };
+}
+
 /**
- * Contract-level runner that validates and resolves slug via role policy,
+ * Contract-level runner that validates and resolves provider/slug via role policy,
  * validates the handoff packet, loads the role body, composes a bounded prompt,
- * and executes via invokeTransport.
+ * and executes via AGY (`invokeTransport`, synchronous) or Google AI Studio
+ * (`invokeStudio`, Promise).
  *
  * @param {string} role - Target role (e.g. 'piledriver', 'bulldozer', 'steamroller')
  * @param {object} packet - Structured handoff packet ({ task, ... })
- * @param {object} [opts] - Invocation options, including roleBodyDir / env overrides
- * @returns {object} Structured result
+ * @param {object} [opts] - Invocation options, including provider / roleBodyDir / env overrides
+ * @returns {object|Promise<object>} Structured result (sync for AGY, Promise when Studio executes)
  */
 export function invoke(role, packet, opts = {}) {
   const startTime = Date.now();
@@ -1039,8 +1275,29 @@ export function invoke(role, packet, opts = {}) {
     };
   }
 
+  const effectiveEnv =
+    options.env && typeof options.env === "object"
+      ? { ...process.env, ...options.env }
+      : process.env;
+  const redactOpts = { apiKey: options.apiKey, env: effectiveEnv };
+  const redact = (text) => redactStudioKey(text, redactOpts);
+
+  let provider;
+  try {
+    provider = resolveProvider({ provider: options.provider, env: effectiveEnv });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.error || "UNKNOWN_PROVIDER",
+      role,
+      message: redact(err?.message ?? String(err)),
+      duration_ms: Math.max(0, Date.now() - startTime),
+      usage: undefined,
+    };
+  }
+
   // Recursion protection early check
-  const normalizedRole = typeof role === "string" ? role.trim().toLowerCase() : String(role);
+  const normalizedRole = normalizeRoleName(role);
   const chainRaw = process.env.NTG_RUNNER_CHAIN;
   if (chainRaw) {
     const parts = chainRaw.split(":").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -1056,16 +1313,70 @@ export function invoke(role, packet, opts = {}) {
     }
   }
 
-  // Slug resolution
+  // One wall-clock budget (the original timeout) is shared by all attempts.
+  const totalTimeout = typeof options.timeout === "number" ? options.timeout : 90000;
+  const deadline = Date.now() + totalTimeout;
+
+  // Explicit Google AI Studio provider path (returns Promise via invokeStudio).
+  if (provider === PROVIDER_STUDIO) {
+    return executeStudioInvocation({
+      role,
+      packet,
+      options,
+      effectiveEnv,
+      redactOpts,
+      startTime,
+      timeout: totalTimeout,
+    });
+  }
+
+  const studioFallbackEnabled = provider === PROVIDER_AUTO || options.studioFallback === true;
+  const agyRouteOpts = options.env ? { ...options, env: effectiveEnv } : options;
+
+  // Slug resolution (AGY primary)
   let slug;
   try {
-    slug = resolveSlug(role, options);
+    slug = resolveSlug(role, agyRouteOpts);
   } catch (err) {
+    if (err instanceof AuthorityExpansionError) {
+      return {
+        ok: false,
+        error: err.error || "AUTHORITY_EXPANSION_DENIED",
+        role,
+        provider: PROVIDER_AGY,
+        message: redact(err.message),
+        duration_ms: Math.max(0, Date.now() - startTime),
+        usage: undefined,
+      };
+    }
+    if (
+      provider === PROVIDER_AUTO &&
+      err instanceof UnresolvedModelSlugError &&
+      err.reason !== "EXCLUDED_MODEL" &&
+      err.reason !== "INVALID_OVERRIDE" &&
+      Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole) &&
+      hasStudioApiKey(redactOpts)
+    ) {
+      return executeStudioInvocation({
+        role,
+        packet,
+        options,
+        effectiveEnv,
+        redactOpts,
+        startTime,
+        timeout: totalTimeout,
+        fallbackMeta: {
+          fallback_from: PROVIDER_AGY,
+          fallback_reason: err.reason || err.error || "UNRESOLVED_MODEL_SLUG",
+        },
+      });
+    }
     return {
       ok: false,
       error: err.error || "UNRESOLVED_MODEL_SLUG",
       role,
-      message: err.message,
+      provider: PROVIDER_AGY,
+      message: redact(err.message),
       ...(err.matches ? { matches: err.matches } : {}),
       duration_ms: Math.max(0, Date.now() - startTime),
       usage: undefined,
@@ -1081,15 +1392,13 @@ export function invoke(role, packet, opts = {}) {
       ok: false,
       error: err.error || "INVALID_HANDOFF_PACKET",
       role,
-      message: err.message,
+      provider: PROVIDER_AGY,
+      message: redact(err.message),
       duration_ms: Math.max(0, Date.now() - startTime),
       usage: undefined,
     };
   }
 
-  // One wall-clock budget (the original timeout) is shared by all attempts.
-  const totalTimeout = typeof options.timeout === "number" ? options.timeout : 90000;
-  const deadline = Date.now() + totalTimeout;
   const run = (targetSlug) => invokeTransport({
     ...options,
     timeout: Math.max(1, deadline - Date.now()),
@@ -1100,25 +1409,14 @@ export function invoke(role, packet, opts = {}) {
   });
 
   // Transparent runtime quota failover is restricted strictly to truly READ_ONLY,
-  // non-mutating, non-ledger-writing, undelegating roles with priorityCandidates
-  // (e.g. Piledriver Carbon High -> Argon High). Roles with ledger-write or
-  // delegation authority (such as Steamroller) can produce side effects before a
-  // transport quota failure and are NEVER transparently replayed; instead they
-  // fail closed with a state-aware handoff hint (`fallback_candidate`) so the
-  // supervisor can explicitly resume from durable state.
-  // Lower-priority candidates are resolved lazily ONLY after a preceding attempt
-  // reports quota exhaustion, so a duplicate/ambiguous fallback never breaks a
-  // healthy primary.
-  const authority = ROLE_AUTHORITY_TABLE[normalizedRole];
-  const isStrictlyReadOnlySideEffectFree = Boolean(
-    authority &&
-    authority.readOnly === true &&
-    !authority.canMutateProjectFiles &&
-    !authority.canRunCommand &&
-    !authority.canWriteLedger &&
-    Array.isArray(authority.allowedDelegations) &&
-    authority.allowedDelegations.length === 0
-  );
+  // non-mutating, non-ledger-writing, undelegating, non-desktop-leaf roles
+  // (`piledriver`, `strix-halo`, `jaguar`, `instinct`). Roles with mutation,
+  // shell, ledger-write, desktop, or delegation authority (`bulldozer`, `steamroller`,
+  // `bobcat`, `puma`, `zen`, `navi`) can produce side effects before a transport
+  // quota failure and are NEVER transparently replayed; instead they fail closed
+  // with a state-aware handoff hint so the supervisor can explicitly resume from
+  // durable state.
+  const isStrictlyReadOnlySideEffectFree = isStrictlyReadOnlyRole(normalizedRole);
   const hasPriorityPolicy = Boolean(
     Array.isArray(ROLE_POLICY_TABLE[normalizedRole]?.priorityCandidates) &&
     ROLE_POLICY_TABLE[normalizedRole].priorityCandidates.length > 1
@@ -1133,7 +1431,13 @@ export function invoke(role, packet, opts = {}) {
   const isQuotaFailure = (res) => {
     if (!res || res.ok) return false;
     if (res.error === "ARGON_QUOTA_EXHAUSTED") return true;
-    const combined = `${res.stderr ?? ""}\n${res.message ?? ""}\n${res.stdout ?? ""}`;
+    let detailsText = "";
+    if (res.details !== undefined) {
+      try {
+        detailsText = JSON.stringify(res.details);
+      } catch {}
+    }
+    const combined = `${res.stderr ?? ""}\n${res.message ?? ""}\n${res.stdout ?? ""}\n${detailsText}`;
     return QUOTA_EXHAUSTED_RE.test(combined);
   };
 
@@ -1149,7 +1453,7 @@ export function invoke(role, packet, opts = {}) {
       let next;
       try {
         next = resolveNextPriorityCandidate(role, triedSlugs, {
-          ...options,
+          ...agyRouteOpts,
           shouldSkipSlug: (candidateSlug) => argonBreakerBlocksSlug(candidateSlug),
         });
       } catch {
@@ -1163,29 +1467,80 @@ export function invoke(role, packet, opts = {}) {
       attempts++;
       if (!isQuotaFailure(attempt)) break;
     }
-  } else if (
-    !isStrictlyReadOnlySideEffectFree &&
-    hasPriorityPolicy &&
-    options.modelOverride == null &&
-    !options.escalate &&
-    !options.quotaFallback &&
-    isQuotaFailure(attempt)
-  ) {
-    // Do NOT replay an effectful/delegating role (e.g. Steamroller); surface the
-    // next unblocked candidate for state-aware supervisor handoff/recovery.
-    let next = null;
-    try {
-      next = resolveNextPriorityCandidate(role, triedSlugs, {
-        ...options,
-        shouldSkipSlug: (candidateSlug) => argonBreakerBlocksSlug(candidateSlug),
+  }
+
+  // Safe AGY -> Google AI Studio quota failover (when provider === 'auto' or studioFallback === true).
+  if (isQuotaFailure(attempt)) {
+    if (
+      studioFallbackEnabled &&
+      isStrictlyReadOnlySideEffectFree &&
+      options.modelOverride == null &&
+      hasStudioApiKey(redactOpts) &&
+      Date.now() < deadline
+    ) {
+      return executeStudioInvocation({
+        role,
+        packet,
+        options,
+        effectiveEnv,
+        redactOpts,
+        startTime,
+        timeout: Math.max(1, deadline - Date.now()),
+        priorAttempts: attempts,
+        fallbackMeta: {
+          fallback_from: PROVIDER_AGY,
+          fallback_from_slug: activeSlug,
+          fallback_reason: attempt.error || "RESOURCE_EXHAUSTED",
+        },
       });
-    } catch {
-      next = null;
     }
-    stateAwareHandoff = {
-      requires_state_aware_handoff: true,
-      fallback_candidate: next?.slug ?? null,
-    };
+
+    if (!isStrictlyReadOnlySideEffectFree) {
+      let next = null;
+      if (
+        hasPriorityPolicy &&
+        options.modelOverride == null &&
+        !options.escalate &&
+        !options.quotaFallback
+      ) {
+        try {
+          next = resolveNextPriorityCandidate(role, triedSlugs, {
+            ...agyRouteOpts,
+            shouldSkipSlug: (candidateSlug) => argonBreakerBlocksSlug(candidateSlug),
+          });
+        } catch {
+          next = null;
+        }
+      }
+
+      if (studioFallbackEnabled) {
+        const hasStudioKey = hasStudioApiKey(redactOpts);
+        const studioModelCandidate = hasStudioKey
+          ? safeResolveStudioModel(role, { ...options, env: effectiveEnv })
+          : null;
+        stateAwareHandoff = {
+          requires_state_aware_handoff: true,
+          fallback_candidate: next?.slug ?? studioModelCandidate ?? null,
+          fallback_provider: hasStudioKey ? PROVIDER_STUDIO : null,
+          ...(studioModelCandidate ? { fallback_studio_model: studioModelCandidate } : {}),
+          handoff_hint: hasStudioKey
+            ? `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed on ${PROVIDER_STUDIO} after AGY quota exhaustion. Inspect workspace/ledger state and explicitly resume with --provider ${PROVIDER_STUDIO}${studioModelCandidate ? ` (model: ${studioModelCandidate})` : ""} if safe.`
+            : `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed after AGY quota exhaustion. Inspect workspace/ledger state and configure GOOGLE_AI_STUDIO_API_KEY (or wait for AGY quota reset) before resuming.`,
+        };
+      } else if (
+        hasPriorityPolicy &&
+        options.modelOverride == null &&
+        !options.escalate &&
+        !options.quotaFallback
+      ) {
+        // Do NOT replay an effectful/delegating role (e.g. Steamroller); surface the
+        // next unblocked candidate for state-aware supervisor handoff/recovery.
+        stateAwareHandoff = {
+          requires_state_aware_handoff: true,
+          fallback_candidate: next?.slug ?? null,
+        };
+      }
+    }
   }
 
   // Retry boundedly only when SUCCESS has an empty response and no explicit
@@ -1206,6 +1561,7 @@ export function invoke(role, packet, opts = {}) {
       ok: false,
       error: "EMPTY_RESPONSE",
       role,
+      provider: PROVIDER_AGY,
       slug: activeSlug,
       ...(failoverFrom ? { fallback_from: failoverFrom } : {}),
       attempts,
@@ -1213,8 +1569,22 @@ export function invoke(role, packet, opts = {}) {
       usage: attempt.usage,
     };
   }
-  return {
+  const sanitizedAttempt = {
     ...attempt,
+    ...(attempt.message !== undefined ? { message: redactStructured(attempt.message, redact) } : {}),
+    ...(attempt.stderr !== undefined ? { stderr: redactStructured(attempt.stderr, redact) } : {}),
+    ...(attempt.stdout !== undefined ? { stdout: redactStructured(attempt.stdout, redact) } : {}),
+    ...(attempt.response !== undefined ? { response: redactStructured(attempt.response, redact) } : {}),
+    ...(attempt.raw !== undefined ? { raw: redactStructured(attempt.raw, redact) } : {}),
+    ...(attempt.details !== undefined ? { details: redactStructured(attempt.details, redact) } : {}),
+    ...(attempt.denied_actions !== undefined
+      ? { denied_actions: redactStructured(attempt.denied_actions, redact) }
+      : {}),
+    ...(attempt.line !== undefined ? { line: redactStructured(attempt.line, redact) } : {}),
+  };
+  return {
+    ...sanitizedAttempt,
+    provider: PROVIDER_AGY,
     ...(failoverFrom ? { fallback_from: failoverFrom } : {}),
     ...(stateAwareHandoff ? stateAwareHandoff : {}),
     attempts,
@@ -1225,14 +1595,32 @@ export function invoke(role, packet, opts = {}) {
 
 // CLI execution support
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , role, ...promptParts] = process.argv;
+  const cliArgs = process.argv.slice(2);
+  let provider;
+  const positional = [];
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (arg === "--provider") {
+      if (i + 1 >= cliArgs.length) {
+        console.error(`Error: --provider requires a value (${VALID_PROVIDERS.join(", ")})`);
+        process.exit(1);
+      }
+      provider = cliArgs[i + 1];
+      i += 1;
+    } else if (arg.startsWith("--provider=")) {
+      provider = arg.slice("--provider=".length);
+    } else {
+      positional.push(arg);
+    }
+  }
+  const [role, ...promptParts] = positional;
   if (!role || promptParts.length === 0) {
-    console.error("Usage: node scripts/runner.mjs <role> <prompt>");
+    console.error("Usage: node scripts/runner.mjs [--provider <agy|google-ai-studio|auto>] <role> <prompt>");
     process.exit(1);
   }
 
   const prompt = promptParts.join(" ");
-  const res = invoke(role, { task: prompt });
+  const res = await invoke(role, { task: prompt }, provider !== undefined ? { provider } : {});
   if (res.ok) {
     if (typeof res.response === "string") {
       process.stdout.write(res.response);
