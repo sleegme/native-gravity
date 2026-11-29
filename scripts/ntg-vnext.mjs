@@ -282,9 +282,20 @@ export function parseZenEnvelope(stdout, redactOpts = undefined) {
  * Resolves Zen's exact slug from the frozen ROLE_POLICY_TABLE against the
  * installed agy surface. NTG_ZEN_MODEL pins a slug explicitly instead.
  */
-export function resolveZenModel({ agyPath = process.env.AGY_PATH || 'agy', installedModels, ...rest } = {}) {
+export function resolveZenModel({ agyPath: explicitAgyPath, installedModels, ...rest } = {}) {
   if (process.env.NTG_ZEN_MODEL) return process.env.NTG_ZEN_MODEL;
-  return resolveSlug(ZEN_ROLE, { ...rest, agyPath, installedModels });
+  return resolveSlug(ZEN_ROLE, {
+    ...rest,
+    ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+    installedModels,
+  });
+}
+
+function createDeadlineTimeoutError(label) {
+  const err = new Error(`${label} timed out: wall-clock deadline exceeded`);
+  err.code = 'ETIMEDOUT';
+  err.error = 'TIMEOUT';
+  return err;
 }
 
 /**
@@ -352,7 +363,7 @@ function attachStateAwareHandoff(err, role, { hasStudioKey, studioModel }) {
  */
 export function nativeZen(request, opts = {}) {
   const {
-    agyPath = process.env.AGY_PATH || 'agy',
+    agyPath: explicitAgyPath,
     cwd = process.cwd(),
     timeout = 600000,
     installedModels,
@@ -449,15 +460,35 @@ export function nativeZen(request, opts = {}) {
     return invokeZenViaStudio();
   }
 
+  const remainingMs = () => deadlineMs - Date.now();
+  if (installedModels === undefined) {
+    const refusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
+    if (refusal) {
+      throw new Error(refusal.message);
+    }
+  }
+
   let slug;
   try {
-    slug = resolveZenModel({ ...opts, agyPath, installedModels });
+    const discoveryRem = remainingMs();
+    if (discoveryRem <= 0) {
+      throw createDeadlineTimeoutError(ZEN_ROLE);
+    }
+    slug = resolveZenModel({
+      ...opts,
+      ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+      installedModels,
+      timeout: Math.max(1, discoveryRem),
+    });
   } catch (err) {
     if (
       resolvedProvider === PROVIDER_AUTO &&
       isEligiblePreSpawnStudioFallbackError(err, ZEN_ROLE) &&
       hasStudioApiKey(redactOpts)
     ) {
+      if (remainingMs() <= 0) {
+        throw createDeadlineTimeoutError(ZEN_ROLE);
+      }
       return invokeZenViaStudio({
         fallback_from: PROVIDER_AGY,
         fallback_reason: err.reason || err.error || 'UNRESOLVED_MODEL_SLUG',
@@ -465,6 +496,11 @@ export function nativeZen(request, opts = {}) {
     }
     throw err;
   }
+  const spawnRefusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
+  if (spawnRefusal) {
+    throw new Error(spawnRefusal.message);
+  }
+  const agyBin = explicitAgyPath || process.env.AGY_PATH || 'agy';
   const prompt = `${loadNativeRoleBody(ZEN_ROLE, { roleBodyDir, env: effectiveEnv })}\n\n${instruction}`;
   const args = [
     '--model', slug,
@@ -475,7 +511,20 @@ export function nativeZen(request, opts = {}) {
   const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: 'zen' };
   // Stage 0: Zen's verification test runs never launch live models either.
   if (process.env.NTG_LIVE_TESTS !== '1') env.SKIP_LIVE_TESTS = '1';
-  const spawnZen = () => spawnSync(agyPath, args, { cwd, env, encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 20 * 1024 * 1024 });
+  const spawnZen = () => {
+    const rem = remainingMs();
+    if (rem <= 0) {
+      return { error: createDeadlineTimeoutError(ZEN_ROLE), status: null, stdout: '', stderr: '' };
+    }
+    return spawnSync(agyBin, args, {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: Math.max(1, rem),
+      killSignal: 'SIGKILL',
+      maxBuffer: 20 * 1024 * 1024,
+    });
+  };
   const buildZenPendingError = () => {
     const err = new ZenReviewPendingError();
     if (studioFallbackEnabled) {
@@ -497,7 +546,16 @@ export function nativeZen(request, opts = {}) {
         throw buildZenPendingError();
       }
     } else {
-      const fallback = resolveSlug(ZEN_ROLE, { agyPath, installedModels, quotaFallback: true });
+      const fallbackRem = remainingMs();
+      if (fallbackRem <= 0) {
+        throw createDeadlineTimeoutError(ZEN_ROLE);
+      }
+      const fallback = resolveSlug(ZEN_ROLE, {
+        ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+        installedModels,
+        quotaFallback: true,
+        timeout: Math.max(1, fallbackRem),
+      });
       // Breaker already tripped by an earlier Argon seat: no extra failing call.
       if (argonBreakerBlocksSlug(fallback)) throw buildZenPendingError();
       process.stderr.write(`ntg-vnext: zen model ${slug} is out of quota; retrying on ${fallback}\n`);
@@ -683,16 +741,36 @@ export function nativeSpecialist(role, slice, opts = {}) {
     return invokeSpecialistViaStudio();
   }
 
-  const agyPath = explicitAgyPath || process.env.AGY_PATH || 'agy';
+  const remainingMs = () => deadlineMs - Date.now();
+  if (installedModels === undefined) {
+    const refusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
+    if (refusal) {
+      throw new Error(refusal.message);
+    }
+  }
+
   let slug;
   try {
-    slug = resolveSlug(normalizedRole, { ...opts, agyPath, installedModels, ...(shouldEscalate ? { escalate: true } : {}) });
+    const discoveryRem = remainingMs();
+    if (discoveryRem <= 0) {
+      throw createDeadlineTimeoutError(normalizedRole);
+    }
+    slug = resolveSlug(normalizedRole, {
+      ...opts,
+      ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+      installedModels,
+      timeout: Math.max(1, discoveryRem),
+      ...(shouldEscalate ? { escalate: true } : {}),
+    });
   } catch (err) {
     if (
       resolvedProvider === PROVIDER_AUTO &&
       isEligiblePreSpawnStudioFallbackError(err, normalizedRole) &&
       hasStudioApiKey(redactOpts)
     ) {
+      if (remainingMs() <= 0) {
+        throw createDeadlineTimeoutError(normalizedRole);
+      }
       return invokeSpecialistViaStudio({
         fallback_from: PROVIDER_AGY,
         fallback_reason: err.reason || err.error || 'UNRESOLVED_MODEL_SLUG',
@@ -704,6 +782,7 @@ export function nativeSpecialist(role, slice, opts = {}) {
   if (refusal) {
     throw new Error(refusal.message);
   }
+  const agyBin = explicitAgyPath || process.env.AGY_PATH || 'agy';
   const prompt = `${loadNativeRoleBody(normalizedRole, { roleBodyDir, env: effectiveEnv })}\n\n${instruction}`;
   const args = [
     '--model', slug,
@@ -711,11 +790,15 @@ export function nativeSpecialist(role, slice, opts = {}) {
   ];
   const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: normalizedRole };
   if (process.env.NTG_LIVE_TESTS !== '1') env.SKIP_LIVE_TESTS = '1';
-  const r = spawnSync(agyPath, args, {
+  const spawnRem = remainingMs();
+  if (spawnRem <= 0) {
+    throw createDeadlineTimeoutError(normalizedRole);
+  }
+  const r = spawnSync(agyBin, args, {
     cwd,
     env,
     encoding: 'utf8',
-    timeout,
+    timeout: Math.max(1, spawnRem),
     killSignal: 'SIGKILL',
     maxBuffer: 20 * 1024 * 1024,
   });
@@ -726,6 +809,9 @@ export function nativeSpecialist(role, slice, opts = {}) {
     if (studioFallbackEnabled && QUOTA_EXHAUSTED_RE.test(combinedOutput)) {
       const hasStudioKey = hasStudioApiKey(redactOpts);
       if (isStrictlyReadOnlyRole(normalizedRole) && modelOverride == null && hasStudioKey) {
+        if (remainingMs() <= 0) {
+          throw createDeadlineTimeoutError(normalizedRole);
+        }
         return invokeSpecialistViaStudio({
           fallback_from: PROVIDER_AGY,
           fallback_from_slug: slug,
@@ -757,6 +843,9 @@ export function nativeSpecialist(role, slice, opts = {}) {
     if (studioFallbackEnabled && QUOTA_EXHAUSTED_RE.test(r.stdout || '')) {
       const hasStudioKey = hasStudioApiKey(redactOpts);
       if (isStrictlyReadOnlyRole(normalizedRole) && modelOverride == null && hasStudioKey) {
+        if (remainingMs() <= 0) {
+          throw createDeadlineTimeoutError(normalizedRole);
+        }
         return invokeSpecialistViaStudio({
           fallback_from: PROVIDER_AGY,
           fallback_from_slug: slug,

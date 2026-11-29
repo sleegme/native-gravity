@@ -12,7 +12,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { symlinkSync } from 'node:fs';
 
 const CLI = new URL('../scripts/ntg-vnext.mjs', import.meta.url).pathname;
-import { parseResponseEnvelope, parseResponsePacket, resetArgonQuotaBreaker } from '../scripts/runner.mjs';
+import { clearModelCatalogCache, parseResponseEnvelope, parseResponsePacket, resetArgonQuotaBreaker } from '../scripts/runner.mjs';
 import { LightweightLog, computeAcceptanceDigest } from '../src/core/lightweight-log.mjs';
 import { AuthorityExpansionError } from '../src/core/model-router.mjs';
 import { SteamrollerController } from '../src/runtime/steamroller-controller.mjs';
@@ -4096,6 +4096,12 @@ test('PR #247 fixes: nativeSpecialist and nativeZen support --provider auto pre-
         ),
       /cannot expand tool, mutation, delegation, or verification authority/
     );
+    clearModelCatalogCache();
+    let studioCalledOnAmbientRefusal = false;
+    const ambientRefusalFetch = async () => {
+      studioCalledOnAmbientRefusal = true;
+      return okFetch('{}')();
+    };
     assert.throws(
       () =>
         nativeSpecialist(
@@ -4105,11 +4111,221 @@ test('PR #247 fixes: nativeSpecialist and nativeZen support --provider auto pre-
             provider: 'auto',
             apiKey: 'AIzaTestNoFallback123',
             cwd: dir,
+            fetchImpl: ambientRefusalFetch,
           }
         ),
       /refusing to spawn the ambient agy binary under `node --test`/
     );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+            fetchImpl: ambientRefusalFetch,
+          }
+        ),
+      /refusing to spawn the ambient agy binary under `node --test`/
+    );
+    assert.equal(studioCalledOnAmbientRefusal, false, 'Ambient AGY refusal must not fall back to Studio');
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 P2: nativeZen and nativeSpecialist enforce single wall-clock deadline across discovery, AGY retries, and Studio fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-native-deadline-'));
+  try {
+    // 1. Expired deadlineMs fails fast before spawning mock AGY or calling Studio
+    const expiredAgy = join(dir, 'mock-agy-expired.mjs');
+    const expiredLog = join(dir, 'expired-spawns.log');
+    writeFileSync(
+      expiredAgy,
+      `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(expiredLog)}, process.argv.slice(2).join(' ') + '\\n');\n`,
+      'utf8'
+    );
+    chmodSync(expiredAgy, 0o755);
+
+    let expiredStudioCalls = 0;
+    const expiredFetch = async () => {
+      expiredStudioCalls += 1;
+      return { ok: true, status: 200, statusText: 'OK', json: async () => ({}) };
+    };
+
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+          {
+            agyPath: expiredAgy,
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            deadlineMs: Date.now() - 10,
+            cwd: dir,
+            fetchImpl: expiredFetch,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: expiredAgy,
+            installedModels: ['gemini-4-neon-medium'],
+            deadlineMs: Date.now() - 10,
+            cwd: dir,
+            fetchImpl: expiredFetch,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.equal(existsSync(expiredLog), false, 'Expired deadline must not spawn agy');
+    assert.equal(expiredStudioCalls, 0, 'Expired deadline must not call Studio');
+
+    // 2. nativeZen AGY quota fallback retry caps remaining budget instead of resetting timeout
+    const zenAgy = join(dir, 'mock-agy-zen-retry.mjs');
+    const zenCallsLog = join(dir, 'zen-calls.log');
+    writeFileSync(
+      zenAgy,
+      `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const logPath = ${JSON.stringify(zenCallsLog)};
+appendFileSync(logPath, 'call\\n');
+const count = readFileSync(logPath, 'utf8').trim().split('\\n').length;
+const sleepMs = count === 1 ? 200 : 800;
+setTimeout(() => {
+  if (count === 1) {
+    process.stderr.write('RESOURCE_EXHAUSTED: Individual quota reached\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify({ verdict: 'GO' }) }));
+}, sleepMs);
+`,
+      'utf8'
+    );
+    chmodSync(zenAgy, 0o755);
+
+    const zenStart = Date.now();
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+          {
+            agyPath: zenAgy,
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            timeout: 360,
+            cwd: dir,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT'
+    );
+    const zenElapsed = Date.now() - zenStart;
+    assert.ok(zenElapsed < 650, `Expected shared deadline ~360ms to cap retry; elapsed=${zenElapsed}ms`);
+    assert.equal(readFileSync(zenCallsLog, 'utf8').trim().split('\n').length, 2);
+
+    // 3. nativeSpecialist catalog discovery respects remaining budget
+    clearModelCatalogCache();
+    const slowDiscoveryAgy = join(dir, 'mock-agy-slow-discovery.mjs');
+    writeFileSync(
+      slowDiscoveryAgy,
+      `#!/usr/bin/env node
+setTimeout(() => {
+  process.stdout.write('gemini-4-neon-medium Gemini 4 Neon (Medium)\\n');
+}, 600);
+`,
+      'utf8'
+    );
+    chmodSync(slowDiscoveryAgy, 0o755);
+
+    const discStart = Date.now();
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: slowDiscoveryAgy,
+            provider: 'agy',
+            timeout: 90,
+            cwd: dir,
+          }
+        ),
+      /Failed to discover installed models/
+    );
+    const discElapsed = Date.now() - discStart;
+    assert.ok(discElapsed < 400, `Expected discovery to honor 90ms budget; elapsed=${discElapsed}ms`);
+
+    // 4. nativeSpecialist post-launch Studio quota failover respects remaining deadline
+    const specFailoverAgy = join(dir, 'mock-agy-spec-quota.mjs');
+    writeFileSync(
+      specFailoverAgy,
+      `#!/usr/bin/env node
+setTimeout(() => {
+  process.stderr.write('RESOURCE_EXHAUSTED: quota reached\\n');
+  process.exit(1);
+}, 140);
+`,
+      'utf8'
+    );
+    chmodSync(specFailoverAgy, 0o755);
+
+    const specStart = Date.now();
+    await assert.rejects(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1', caller: 'bulldozer' },
+          {
+            agyPath: specFailoverAgy,
+            installedModels: ['gemini-4-neon-medium'],
+            provider: 'auto',
+            apiKey: 'AIzaTestDeadlineFailover123',
+            timeout: 240,
+            cwd: dir,
+            fetchImpl: async (_url, init) =>
+              new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                  resolve({
+                    ok: true,
+                    status: 200,
+                    statusText: 'OK',
+                    json: async () => ({
+                      candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+                    }),
+                  });
+                }, 500);
+                if (init?.signal) {
+                  if (init.signal.aborted) {
+                    clearTimeout(timer);
+                    const abortErr = new Error('The operation was aborted due to timeout');
+                    abortErr.name = 'TimeoutError';
+                    reject(abortErr);
+                    return;
+                  }
+                  init.signal.addEventListener(
+                    'abort',
+                    () => {
+                      clearTimeout(timer);
+                      const abortErr = new Error('The operation was aborted due to timeout');
+                      abortErr.name = 'TimeoutError';
+                      reject(abortErr);
+                    },
+                    { once: true }
+                  );
+                }
+              }),
+          }
+        ),
+      (err) => err?.error === 'TIMEOUT'
+    );
+    const specElapsed = Date.now() - specStart;
+    assert.ok(specElapsed < 480, `Expected Studio failover to honor remaining budget; elapsed=${specElapsed}ms`);
+  } finally {
+    clearModelCatalogCache();
     rmSync(dir, { recursive: true, force: true });
   }
 });
