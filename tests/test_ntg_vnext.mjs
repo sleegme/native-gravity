@@ -4505,3 +4505,334 @@ test('PR #247 re-review: resolveZenModel authority check, un-clamped deadlineMs,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor auto pre-spawn Studio fallback, ambient refusal, and shared deadlineMs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-ctrl-native-'));
+  const origAgyPath = process.env.AGY_PATH;
+  delete process.env.AGY_PATH;
+  try {
+    writeFileSync(join(dir, 'a.txt'), 'hello\n', 'utf8');
+    let studioCalls = 0;
+    const makeTrackLFetch = () => async (_url, init) => {
+      studioCalls += 1;
+      const body = JSON.parse(init.body);
+      const promptText = body?.contents?.[0]?.parts?.[0]?.text || '';
+      if (/Halo review packet/i.test(promptText)) {
+        const match = promptText.match(/Request:\n(\{[\s\S]*\})\s*$/);
+        const req = match ? JSON.parse(match[1]) : {};
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        caller: req.caller || 'steamroller',
+                        candidate_id_or_run_id: req.candidate_id_or_run_id,
+                        reviewed_diff_digest: req.reviewed_diff_digest,
+                        acceptance_criteria_digest: req.acceptance_criteria_digest,
+                        plan_version: req.plan_version,
+                        evidence_basis: req.evidence_basis,
+                        verdict: 'ACCEPT',
+                        findings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ status: 'READY', facts: ['read a.txt'] }) }],
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const makeActiveLedger = () => {
+      const l = new AuthoritativeLedger({
+        goal: 'Test',
+        constraints: [],
+        decision_invariants: [],
+        plan_version: 'v1',
+        milestones: [
+          {
+            id: 'M1',
+            title: 'M1',
+            objective: 'Test',
+            bounded_scope: ['a.txt'],
+            acceptance_criteria: ['ok'],
+          },
+        ],
+      });
+      l.delegate('M1');
+      return l;
+    };
+
+    // 1. Controller-native Specialist + Halo under provider: 'auto' with installedModels: [] -> pre-spawn Studio fallback
+    const ctrlEmptyCatalog = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-empty.jsonl'),
+      runnerOptions: {
+        installedModels: [],
+        apiKey: 'AIzaTestCtrlPreSpawn123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    const specPreSpawn = await ctrlEmptyCatalog.invokeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1', candidate_id_or_run_id: 'c-ctrl-1' },
+      { caller: 'bulldozer' }
+    );
+    assert.equal(specPreSpawn.provider, 'google-ai-studio');
+    assert.equal(specPreSpawn.fallback_from, 'agy');
+    assert.ok(specPreSpawn.fallback_reason);
+    assert.equal(specPreSpawn.verdict, 'ACCEPT');
+
+    const trackLEmpty = await ctrlEmptyCatalog.runTrackL({
+      runId: 'run-empty',
+      task: 'Find facts in a.txt',
+      workerRole: 'jaguar',
+      boundedScope: ['a.txt'],
+      piledriverMode: 'never',
+    });
+    assert.equal(trackLEmpty.halo_review.verdict, 'ACCEPT');
+    assert.equal(trackLEmpty.halo_review.provider, 'google-ai-studio');
+    assert.equal(trackLEmpty.halo_review.fallback_from, 'agy');
+    assert.ok(studioCalls >= 3);
+
+    // 2. Controller-native Specialist + Halo under provider: 'auto' with nonexistent agyPath -> pre-spawn Studio fallback
+    clearModelCatalogCache();
+    studioCalls = 0;
+    const ctrlMissingBin = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-missing.jsonl'),
+      runnerOptions: {
+        agyPath: join(dir, 'no-such-agy-binary'),
+        apiKey: 'AIzaTestCtrlMissingBin123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    const specMissingBin = await ctrlMissingBin.invokeSpecialist(
+      'jaguar',
+      { task: 'Find facts' },
+      { caller: 'bulldozer' }
+    );
+    assert.equal(specMissingBin.provider, 'google-ai-studio');
+    assert.equal(specMissingBin.fallback_from, 'agy');
+
+    const trackLMissingBin = await ctrlMissingBin.runTrackL({
+      runId: 'run-missing',
+      task: 'Find facts in a.txt',
+      workerRole: 'jaguar',
+      boundedScope: ['a.txt'],
+      piledriverMode: 'never',
+    });
+    assert.equal(trackLMissingBin.halo_review.verdict, 'ACCEPT');
+    assert.equal(trackLMissingBin.halo_review.provider, 'google-ai-studio');
+    assert.equal(trackLMissingBin.halo_review.fallback_from, 'agy');
+
+    // 3. Ambient node --test AGY refusal still blocks when neither installedModels nor agyPath is set
+    clearModelCatalogCache();
+    studioCalls = 0;
+    const ctrlAmbient = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-ambient.jsonl'),
+      runnerOptions: {
+        apiKey: 'AIzaTestCtrlAmbient123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    await assert.rejects(
+      () =>
+        ctrlAmbient.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer' }
+        ),
+      /refusing to spawn/i
+    );
+    await assert.rejects(
+      () =>
+        ctrlAmbient.runTrackL({
+          runId: 'run-ambient',
+          task: 'Find facts in a.txt',
+          workerRole: 'jaguar',
+          boundedScope: ['a.txt'],
+          piledriverMode: 'never',
+        }),
+      /refusing to spawn|UNRESOLVED_MODEL_SLUG/i
+    );
+    assert.equal(studioCalls, 0, 'Ambient test refusal must not invoke Studio');
+
+    // 4. Expired deadlineMs fails fast before spawning mock AGY or calling Studio
+    const expiredAgy = join(dir, 'mock-agy-ctrl-expired.sh');
+    const expiredLog = join(dir, 'ctrl-expired.log');
+    writeFileSync(expiredAgy, `#!/bin/sh\necho "spawned" >> ${JSON.stringify(expiredLog)}\n`, 'utf8');
+    chmodSync(expiredAgy, 0o755);
+    let expiredStudioCalls = 0;
+    const ctrlExpired = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      runnerOptions: {
+        agyPath: expiredAgy,
+        installedModels: ['gemini-4-neon-medium'],
+        apiKey: 'AIzaTestCtrlExpired123',
+        enableTools: false,
+        fetchImpl: async () => {
+          expiredStudioCalls += 1;
+          return { ok: true, status: 200, statusText: 'OK', json: async () => ({}) };
+        },
+      },
+    });
+    await assert.rejects(
+      () =>
+        ctrlExpired.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer', deadlineMs: Date.now() - 10 }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.equal(existsSync(expiredLog), false);
+    assert.equal(expiredStudioCalls, 0);
+
+    // 5. Shared wall-clock deadlineMs caps AGY RESOURCE_EXHAUSTED -> slow Studio failover on both Specialist and Halo gates
+    const quotaAgy = join(dir, 'mock-agy-ctrl-quota.sh');
+    writeFileSync(
+      quotaAgy,
+      `#!/bin/sh
+case "$*" in
+  *"Halo review packet"*)
+    sleep 0.12
+    echo "RESOURCE_EXHAUSTED: quota reached" >&2
+    exit 1
+    ;;
+  *)
+    echo '{"status":"SUCCESS","response":"{\\"status\\":\\"READY\\",\\"facts\\":[\\"ok\\"]}"}'
+    exit 0
+    ;;
+esac
+`,
+      'utf8'
+    );
+    chmodSync(quotaAgy, 0o755);
+
+    const slowAbortFetch = (_url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const promptText = body?.contents?.[0]?.parts?.[0]?.text || '';
+      if (!/Halo review packet/i.test(promptText)) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ status: 'READY', facts: ['ok'] }) }],
+                },
+              },
+            ],
+          }),
+        });
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            json: async () => ({
+              candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+            }),
+          });
+        }, 1000);
+        if (init?.signal) {
+          init.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              const abortErr = new Error('Aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            },
+            { once: true }
+          );
+        }
+      });
+    };
+
+    const ctrlDeadline = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-deadline.jsonl'),
+      runnerOptions: {
+        agyPath: quotaAgy,
+        installedModels: ['gemini-4-neon-medium'],
+        apiKey: 'AIzaTestCtrlDeadline123',
+        enableTools: false,
+        timeout: 350,
+        fetchImpl: slowAbortFetch,
+      },
+    });
+
+    const specStart = Date.now();
+    await assert.rejects(
+      () =>
+        ctrlDeadline.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer' }
+        ),
+      (err) => err?.error === 'TIMEOUT' || /TIMEOUT|wall-clock deadline/i.test(String(err?.message))
+    );
+    const specElapsed = Date.now() - specStart;
+    assert.ok(specElapsed < 850, `Expected controller specialist failover within ~350ms; elapsed=${specElapsed}ms`);
+
+    const haloStart = Date.now();
+    await assert.rejects(
+      () =>
+        ctrlDeadline.runTrackL({
+          runId: 'run-deadline',
+          task: 'Find facts in a.txt',
+          workerRole: 'jaguar',
+          boundedScope: ['a.txt'],
+          piledriverMode: 'never',
+        }),
+      (err) => err?.error === 'TIMEOUT' || /TIMEOUT|wall-clock deadline/i.test(String(err?.message))
+    );
+    const haloElapsed = Date.now() - haloStart;
+    assert.ok(haloElapsed < 850, `Expected controller Halo gate failover within ~350ms; elapsed=${haloElapsed}ms`);
+  } finally {
+    if (origAgyPath !== undefined) process.env.AGY_PATH = origAgyPath;
+    clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

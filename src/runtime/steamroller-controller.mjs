@@ -25,15 +25,12 @@ import {
   PROVIDER_STUDIO,
   UnresolvedModelSlugError,
   getRoleAuthority,
-  hasStudioApiKey,
   normalizeProvider,
   normalizeRoleName,
   realAgyRefusalUnderNodeTest,
   redactStudioKey,
   resolveProvider,
   resolveRouteForProvider,
-  resolveSlug,
-  resolveStudioRoute,
 } from "../core/model-router.mjs";
 import {
   analyzeWorkSemantics,
@@ -56,20 +53,15 @@ import {
 import {
   InvalidHandoffPacketError,
   InvalidResponseFormatError,
-  QUOTA_EXHAUSTED_RE,
   invoke,
-  isStrictlyReadOnlyRole,
-  loadNativeRoleBody,
-  normalizeStudioUsage,
-  parseResponseEnvelope,
   parseResponsePacket,
 } from "../../scripts/runner.mjs";
-import { invokeStudio } from "../../scripts/studio-runner.mjs";
 import {
   projectFailureRecord,
   projectFailureTelemetry,
   redactTelemetryValue,
 } from "../../scripts/telemetry.mjs";
+import { invokeNativeSpecialist } from "./native-specialist.mjs";
 import {
   InitialPlanningRequiredError,
   PILEDRIVER_MODES,
@@ -746,19 +738,28 @@ export class SteamrollerController {
     const pick = (role, extra = {}) => {
       const shouldEscalate = Boolean(extra.escalated);
       let slug = null;
+      let routeProvider = effectiveProvider;
+      let fallbackFrom = null;
+      let fallbackReason = null;
       if (resolveModel) {
         try {
           if (effectiveProvider === PROVIDER_STUDIO || effectiveProvider === PROVIDER_AUTO) {
-            slug = this.resolveRouteForProvider(role, {
+            const route = this.resolveRouteForProvider(role, {
               provider: effectiveProvider,
               modelOverride: modelOverrides?.[role],
               ...(shouldEscalate ? { escalate: true } : {}),
-            }).slug;
+            });
+            slug = route.slug;
+            routeProvider = route.provider;
+            fallbackFrom = route.fallback_from ?? null;
+            fallbackReason = route.fallback_reason ?? null;
           } else {
-            slug = this.resolveRoleModel(role, {
+            const route = this.resolveRoleModel(role, {
               modelOverride: modelOverrides?.[role],
               ...(shouldEscalate ? { escalate: true } : {}),
-            }).slug;
+            });
+            slug = route.slug;
+            routeProvider = route.provider ?? PROVIDER_AGY;
           }
         } catch (error) {
           if (
@@ -778,6 +779,9 @@ export class SteamrollerController {
       return {
         role,
         slug,
+        provider: routeProvider,
+        ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
+        ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
         authority: getRoleAuthority(role),
         reroutedFrom: null,
         signal: null,
@@ -1424,401 +1428,43 @@ export class SteamrollerController {
     };
   }
 
-  async #invokeNativeViaStudio(targetRole, instruction, options, startTime, fallbackMeta = null) {
+  #mergeNativeSpecialistOptions(options = {}) {
     const effectiveEnv = this.#effectiveNativeEnv(options);
-    const apiKey = options.apiKey ?? this.#runnerOptions.apiKey;
-    const redactOpts = { apiKey, env: effectiveEnv };
-    const redact = (text) => redactStudioKey(text, redactOpts);
-    const studioRoute = resolveStudioRoute(targetRole, {
+    const merged = {
       ...this.#runnerOptions,
       ...options,
+      cwd: options.cwd ?? this.cwd,
       env: effectiveEnv,
-      apiKey,
-    });
-    const res = await invokeStudio(
-      targetRole,
-      { task: instruction },
-      {
-        model: studioRoute.model,
-        enableTools: options.enableTools ?? this.#runnerOptions.enableTools ?? true,
-        cwd: options.cwd ?? this.cwd,
-        timeout: options.timeout ?? this.#runnerOptions.timeout ?? 600000,
-        env: effectiveEnv,
-        apiKey,
-        fetchImpl: options.fetchImpl ?? this.#runnerOptions.fetchImpl,
-        maxToolTurns: options.maxToolTurns ?? this.#runnerOptions.maxToolTurns,
-        roleBodyDir: options.roleBodyDir ?? this.#runnerOptions.roleBodyDir,
-        commandTimeoutMs: options.commandTimeoutMs ?? this.#runnerOptions.commandTimeoutMs,
-        guardTimeoutMs: options.guardTimeoutMs ?? this.#runnerOptions.guardTimeoutMs,
-        shellSafetyGuardPath:
-          options.shellSafetyGuardPath ?? this.#runnerOptions.shellSafetyGuardPath,
-        zenShellGuardPath: options.zenShellGuardPath ?? this.#runnerOptions.zenShellGuardPath,
-        pythonBin: options.pythonBin ?? this.#runnerOptions.pythonBin,
-      }
-    );
-    if (!res.ok) {
-      const err = new Error(
-        redact(
-          `${targetRole} studio invocation failed: ${res.error}${res.message ? `: ${res.message}` : ""}`
-        )
-      );
-      err.error = res.error;
-      err.provider = PROVIDER_STUDIO;
-      err.invocationOutput = {
-        ...res,
-        slug: studioRoute.model,
-        provider: PROVIDER_STUDIO,
-        ...(res.message ? { message: redact(res.message) } : {}),
-      };
-      throw err;
+    };
+    if (options.deadlineMs !== undefined && options.timeout === undefined) {
+      delete merged.timeout;
     }
-    const parsed = parseResponsePacket({ ok: true, response: res.response });
-    if (!parsed.ok) {
-      throw new InvalidResponseFormatError(targetRole, parsed.error);
+    const effectiveProvider = options.provider ?? this.#provider ?? this.#runnerOptions.provider;
+    if (effectiveProvider !== undefined) {
+      merged.provider = effectiveProvider;
     }
-    const packet = { ...parsed.packet };
-    delete packet.usage;
-    const normalizedUsage = normalizeStudioUsage(res.usage);
-    if (normalizedUsage !== undefined) packet.usage = normalizedUsage;
-    packet.duration_ms = Math.max(0, Date.now() - startTime);
-    packet.slug = studioRoute.model;
-    packet.provider = PROVIDER_STUDIO;
-    if (fallbackMeta) {
-      Object.assign(packet, fallbackMeta);
-    }
-    return packet;
+    return merged;
   }
 
   #nativeHaloGate(req, options = {}) {
-    const startTime = Date.now();
-    const effectiveEnv = this.#effectiveNativeEnv(options);
-    const apiKey = options.apiKey ?? this.#runnerOptions.apiKey;
-    const redactOpts = { apiKey, env: effectiveEnv };
-    const effectiveProvider = resolveProvider({
-      provider: options.provider ?? this.#provider ?? this.#runnerOptions.provider,
-      env: effectiveEnv,
-    });
-    const studioFallbackEnabled =
-      effectiveProvider === PROVIDER_AUTO ||
-      options.studioFallback === true ||
-      this.#runnerOptions.studioFallback === true;
     const escalate = this.#shouldEscalateHalo(req, options);
-    const instruction =
-      "Review the candidate deliverable against the acceptance criteria and return only a bare JSON " +
-      "Halo review packet with caller, candidate_id_or_run_id, reviewed_diff_digest, " +
-      "acceptance_criteria_digest, plan_version, evidence_basis, verdict (ACCEPT, REVISE, or ESCALATE), and findings. Request:\n" +
-      JSON.stringify(req);
-
-    if (effectiveProvider === PROVIDER_STUDIO) {
-      return this.#invokeNativeViaStudio(
-        "strix-halo",
-        instruction,
-        { ...options, escalate },
-        startTime
-      );
-    }
-
-    const agyPath = this.#runnerOptions.agyPath || process.env.AGY_PATH || "agy";
-    const refusal = realAgyRefusalUnderNodeTest(this.#runnerOptions.agyPath);
-    if (refusal) {
-      throw new Error(refusal.message);
-    }
-    const slug = resolveSlug("strix-halo", {
-      agyPath,
-      installedModels: this.#runnerOptions.installedModels,
-      escalate,
-    });
-    const prompt = `${loadNativeRoleBody("strix-halo")}\n\n${instruction}`;
-    const args = [
-      "--model",
-      slug,
-      "--output-format",
-      "json",
-      "--dangerously-skip-permissions",
-      "-p",
-      prompt,
-    ];
-    const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: "strix-halo" };
-    if (process.env.NTG_LIVE_TESTS !== "1") env.SKIP_LIVE_TESTS = "1";
-    const r = spawnSync(agyPath, args, {
-      cwd: this.cwd,
-      env,
-      encoding: "utf8",
-      timeout: this.#runnerOptions.timeout ?? 600000,
-      killSignal: "SIGKILL",
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    if (r.error) throw r.error;
-    if (r.status !== 0) {
-      const combinedOutput = `${r.stderr || ""}\n${r.stdout || ""}`;
-      if (
-        studioFallbackEnabled &&
-        QUOTA_EXHAUSTED_RE.test(combinedOutput) &&
-        options.modelOverride == null &&
-        this.#runnerOptions.modelOverride == null &&
-        hasStudioApiKey(redactOpts)
-      ) {
-        return this.#invokeNativeViaStudio(
-          "strix-halo",
-          instruction,
-          { ...options, escalate },
-          startTime,
-          {
-            fallback_from: PROVIDER_AGY,
-            fallback_from_slug: slug,
-            fallback_reason: "RESOURCE_EXHAUSTED",
-          }
-        );
-      }
-      throw new Error(
-        `strix-halo invocation exited ${r.status}: ${redactStudioKey(r.stderr || "", redactOpts).slice(-500)}`
-      );
-    }
-    const envelope = parseResponseEnvelope(r.stdout, { role: "strix-halo", slug });
-    if (!envelope.ok) {
-      if (
-        studioFallbackEnabled &&
-        QUOTA_EXHAUSTED_RE.test(r.stdout || "") &&
-        options.modelOverride == null &&
-        this.#runnerOptions.modelOverride == null &&
-        hasStudioApiKey(redactOpts)
-      ) {
-        return this.#invokeNativeViaStudio(
-          "strix-halo",
-          instruction,
-          { ...options, escalate },
-          startTime,
-          {
-            fallback_from: PROVIDER_AGY,
-            fallback_from_slug: slug,
-            fallback_reason: "RESOURCE_EXHAUSTED",
-          }
-        );
-      }
-      throw new Error(
-        redactStudioKey(
-          `strix-halo envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ""}`,
-          redactOpts
-        )
-      );
-    }
-    const parsed = parseResponsePacket(envelope);
-    if (!parsed.ok) {
-      throw new Error(
-        redactStudioKey(`strix-halo response is not a JSON packet: ${parsed.error}`, redactOpts)
-      );
-    }
-    return parsed.packet;
+    return invokeNativeSpecialist(
+      "strix-halo",
+      req,
+      this.#mergeNativeSpecialistOptions({ ...options, escalate })
+    );
   }
 
   #nativeSpecialistGate(targetRole, slice, options = {}) {
-    const startTime = Date.now();
-    const effectiveEnv = this.#effectiveNativeEnv(options);
-    const apiKey = options.apiKey ?? this.#runnerOptions.apiKey;
-    const redactOpts = { apiKey, env: effectiveEnv };
-    const effectiveProvider = resolveProvider({
-      provider: options.provider ?? this.#provider ?? this.#runnerOptions.provider,
-      env: effectiveEnv,
-    });
-    const studioFallbackEnabled =
-      effectiveProvider === PROVIDER_AUTO ||
-      options.studioFallback === true ||
-      this.#runnerOptions.studioFallback === true;
     const escalate =
-      targetRole === "strix-halo" ? this.#shouldEscalateHalo(slice, options) : Boolean(options.escalate);
-    const instruction =
       targetRole === "strix-halo"
-        ? "Review the candidate deliverable against the acceptance criteria and return only a bare JSON " +
-          "Halo review packet with caller, candidate_id_or_run_id, reviewed_diff_digest, " +
-          "acceptance_criteria_digest, plan_version, evidence_basis, verdict (ACCEPT, REVISE, or ESCALATE), and findings. Request:\n" +
-          JSON.stringify(slice)
-        : ["jaguar", "puma"].includes(targetRole)
-          ? `Execute only the bounded ${targetRole} assignment and return only a bare JSON ` +
-            `result packet (status: READY|BLOCKED|REROUTE_REQUIRED, ${targetRole === "jaguar" ? "facts" : "changes_made"}). Assignment:\n` +
-            JSON.stringify(slice)
-          : `Execute only the bounded ${targetRole} assignment and return only a bare JSON ` +
-            "result packet (including status, changes_made or facts, and verification_evidence). Assignment:\n" +
-            JSON.stringify(slice);
-
-    if (effectiveProvider === PROVIDER_STUDIO) {
-      return this.#invokeNativeViaStudio(
-        targetRole,
-        instruction,
-        { ...options, escalate },
-        startTime
-      );
-    }
-
-    const agyPath = this.#runnerOptions.agyPath || options.agyPath || process.env.AGY_PATH || "agy";
-    const refusal = realAgyRefusalUnderNodeTest(this.#runnerOptions.agyPath || options.agyPath);
-    if (refusal) {
-      throw new Error(refusal.message);
-    }
-    const slug =
-      options.slug ??
-      resolveSlug(targetRole, {
-        agyPath,
-        installedModels: this.#runnerOptions.installedModels ?? options.installedModels,
-        ...(escalate ? { escalate: true } : {}),
-      });
-    const prompt = `${loadNativeRoleBody(targetRole)}\n\n${instruction}`;
-    const args = [
-      "--model",
-      slug,
-      "--output-format",
-      "json",
-      "--dangerously-skip-permissions",
-      "-p",
-      prompt,
-    ];
-    const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: targetRole };
-    if (process.env.NTG_LIVE_TESTS !== "1") env.SKIP_LIVE_TESTS = "1";
-    const r = spawnSync(agyPath, args, {
-      cwd: this.cwd,
-      env,
-      encoding: "utf8",
-      timeout: options.timeout ?? this.#runnerOptions.timeout ?? 600000,
-      killSignal: "SIGKILL",
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    const duration_ms = Math.max(0, Date.now() - startTime);
-    if (r.error) throw r.error;
-    if (r.status !== 0) {
-      const combinedOutput = `${r.stderr || ""}\n${r.stdout || ""}`;
-      if (studioFallbackEnabled && QUOTA_EXHAUSTED_RE.test(combinedOutput)) {
-        const hasStudioKey = hasStudioApiKey(redactOpts);
-        if (
-          isStrictlyReadOnlyRole(targetRole) &&
-          options.modelOverride == null &&
-          this.#runnerOptions.modelOverride == null &&
-          hasStudioKey
-        ) {
-          return this.#invokeNativeViaStudio(
-            targetRole,
-            instruction,
-            { ...options, escalate },
-            startTime,
-            {
-              fallback_from: PROVIDER_AGY,
-              fallback_from_slug: slug,
-              fallback_reason: "RESOURCE_EXHAUSTED",
-            }
-          );
-        }
-        if (!isStrictlyReadOnlyRole(targetRole)) {
-          let studioModelCandidate = null;
-          if (hasStudioKey) {
-            try {
-              studioModelCandidate = resolveStudioRoute(targetRole, {
-                ...this.#runnerOptions,
-                ...options,
-                env: effectiveEnv,
-                apiKey,
-              }).model;
-            } catch {
-              studioModelCandidate = null;
-            }
-          }
-          const err = new Error(
-            `${targetRole} invocation exited ${r.status}: ${redactStudioKey(r.stderr || "", redactOpts).slice(-500)}`
-          );
-          err.requires_state_aware_handoff = true;
-          err.fallback_provider = hasStudioKey ? PROVIDER_STUDIO : null;
-          if (studioModelCandidate) err.fallback_studio_model = studioModelCandidate;
-          err.handoff_hint = hasStudioKey
-            ? `Role "${targetRole}" is effectful and cannot be blindly replayed on ${PROVIDER_STUDIO} after AGY quota exhaustion. Inspect workspace state and explicitly resume with --provider ${PROVIDER_STUDIO}${studioModelCandidate ? ` (model: ${studioModelCandidate})` : ""} if safe.`
-            : `Role "${targetRole}" is effectful and cannot be blindly replayed after AGY quota exhaustion. Inspect workspace state and configure GOOGLE_AI_STUDIO_API_KEY (or wait for AGY quota reset) before resuming.`;
-          throw err;
-        }
-      }
-      throw new Error(
-        `${targetRole} invocation exited ${r.status}: ${redactStudioKey(r.stderr || "", redactOpts).slice(-500)}`
-      );
-    }
-    const envelope = parseResponseEnvelope(r.stdout, { role: targetRole, slug });
-    if (!envelope.ok) {
-      if (studioFallbackEnabled && QUOTA_EXHAUSTED_RE.test(r.stdout || "")) {
-        const hasStudioKey = hasStudioApiKey(redactOpts);
-        if (
-          isStrictlyReadOnlyRole(targetRole) &&
-          options.modelOverride == null &&
-          this.#runnerOptions.modelOverride == null &&
-          hasStudioKey
-        ) {
-          return this.#invokeNativeViaStudio(
-            targetRole,
-            instruction,
-            { ...options, escalate },
-            startTime,
-            {
-              fallback_from: PROVIDER_AGY,
-              fallback_from_slug: slug,
-              fallback_reason: "RESOURCE_EXHAUSTED",
-            }
-          );
-        }
-        if (!isStrictlyReadOnlyRole(targetRole)) {
-          let studioModelCandidate = null;
-          if (hasStudioKey) {
-            try {
-              studioModelCandidate = resolveStudioRoute(targetRole, {
-                ...this.#runnerOptions,
-                ...options,
-                env: effectiveEnv,
-                apiKey,
-              }).model;
-            } catch {
-              studioModelCandidate = null;
-            }
-          }
-          const error = new Error(
-            redactStudioKey(
-              `${targetRole} envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ""}`,
-              redactOpts
-            )
-          );
-          error.invocationOutput = {
-            ok: false,
-            error: envelope.error,
-            slug,
-            finished_reason: envelope.finished_reason,
-          };
-          error.requires_state_aware_handoff = true;
-          error.fallback_provider = hasStudioKey ? PROVIDER_STUDIO : null;
-          if (studioModelCandidate) error.fallback_studio_model = studioModelCandidate;
-          error.handoff_hint = hasStudioKey
-            ? `Role "${targetRole}" is effectful and cannot be blindly replayed on ${PROVIDER_STUDIO} after AGY quota exhaustion. Inspect workspace state and explicitly resume with --provider ${PROVIDER_STUDIO}${studioModelCandidate ? ` (model: ${studioModelCandidate})` : ""} if safe.`
-            : `Role "${targetRole}" is effectful and cannot be blindly replayed after AGY quota exhaustion. Inspect workspace state and configure GOOGLE_AI_STUDIO_API_KEY (or wait for AGY quota reset) before resuming.`;
-          throw error;
-        }
-      }
-      const error = new Error(
-        redactStudioKey(
-          `${targetRole} envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ""}`,
-          redactOpts
-        )
-      );
-      error.invocationOutput = {
-        ok: false,
-        error: envelope.error,
-        slug,
-        finished_reason: envelope.finished_reason,
-      };
-      throw error;
-    }
-    const parsed = parseResponsePacket(envelope);
-    if (!parsed.ok) {
-      throw new InvalidResponseFormatError(
-        targetRole,
-        redactStudioKey(parsed.error, redactOpts)
-      );
-    }
-    const packet = { ...parsed.packet };
-    delete packet.usage;
-    if (envelope.usage !== undefined) packet.usage = envelope.usage;
-    packet.duration_ms = duration_ms;
-    packet.slug = slug;
-    return packet;
+        ? this.#shouldEscalateHalo(slice, options)
+        : Boolean(options.escalate);
+    return invokeNativeSpecialist(
+      targetRole,
+      slice,
+      this.#mergeNativeSpecialistOptions({ ...options, escalate })
+    );
   }
 
   async invokeJaguar(slice, options = {}) {
@@ -2677,7 +2323,7 @@ export class SteamrollerController {
           ? { ...activeContract, invalid_handoff: activeInvalidHandoff }
           : activeContract;
 
-        const callWorker = async (role, slug, pktContract) => {
+        const callWorker = async (role, slug, pktContract, routeProvider = currentRoute.provider) => {
           const prefix = buildDirectWorkerPrefix(role, activeInvalidHandoff);
           const workerSlice = {
             ...pktContract,
@@ -2694,7 +2340,7 @@ export class SteamrollerController {
           return await this.invokeSpecialist(role, workerSlice, {
             caller: "steamroller",
             directMilestoneExecution: true,
-            ...(slug ? { slug } : {}),
+            ...(slug && routeProvider === PROVIDER_AGY ? { slug } : {}),
           });
         };
 
@@ -2732,7 +2378,12 @@ export class SteamrollerController {
             resolveModel: currentRoute.slug ? "best_effort" : false,
           });
           targetSlug = rerouteInfo.slug ?? null;
-          workerResult = await callWorker(targetRole, targetSlug, reroutedContract);
+          workerResult = await callWorker(
+            targetRole,
+            targetSlug,
+            reroutedContract,
+            rerouteInfo.provider
+          );
         }
 
         return {
