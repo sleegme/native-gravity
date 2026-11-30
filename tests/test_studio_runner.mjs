@@ -707,3 +707,89 @@ test('invokeStudio executes authorized invoke_subagent delegations with isolated
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test('PR #247 re-review: structured packet fields, body-read TIMEOUT, cwd-local Studio routing, and runner deadlineMs', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ntg-studio-rereview-'));
+  try {
+    fs.mkdirSync(path.join(cwd, '.ntg'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cwd, '.ntg', 'studio-models.json'),
+      JSON.stringify({ 'strix-halo': 'gemini-2.5-pro-custom-local' }),
+      'utf8'
+    );
+
+    // 1. P1-1 + P2-2: invoke_subagent preserves structured packet fields & respects cwd .ntg/studio-models.json
+    let childModelUrl = null;
+    let childPrompt = '';
+    let turn = 0;
+    const delRes = await invokeStudio('bobcat', { task: 'Implement feature' }, {
+      model: 'gemini-2.5-flash',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      timeout: 5000,
+      fetchImpl: async (url, init) => {
+        const body = JSON.parse(init.body);
+        const promptText = body.contents?.[0]?.parts?.[0]?.text ?? '';
+        if (promptText.includes('## Role\nstrix-halo')) {
+          childModelUrl = url;
+          childPrompt = promptText;
+          return okResponse('{"verdict":"ACCEPT","findings":[]}');
+        }
+        turn += 1;
+        if (turn === 1) {
+          return okToolCallResponse('invoke_subagent', {
+            target_role: 'strix-halo',
+            task: 'Review candidate',
+            packet: {
+              bounded_scope: ['src/a.mjs'],
+              acceptance_criteria: ['AC1'],
+              reviewed_diff_digest: 'sha256:abc',
+              plan_version: 2,
+            },
+          });
+        }
+        return okResponse('{"status":"READY"}');
+      },
+    });
+    assert.equal(delRes.ok, true, JSON.stringify(delRes));
+    assert.ok(childModelUrl.includes('gemini-2.5-pro-custom-local'), childModelUrl);
+    assert.ok(childPrompt.includes('"caller": "bobcat"'));
+    assert.ok(childPrompt.includes('"reviewed_diff_digest": "sha256:abc"'));
+    assert.ok(childPrompt.includes('"bounded_scope"'));
+    assert.ok(childPrompt.includes('"acceptance_criteria"'));
+
+    // 2. P1-5: timeout during res.json() body read returns TIMEOUT (not INVALID_RESPONSE_FORMAT)
+    const bodyTimeoutRes = await invokeStudio('steamroller', packet, {
+      model: 'gemini-2.5-pro',
+      apiKey: SECRET,
+      timeout: 50,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: () => new Promise((resolve) => setTimeout(() => resolve({}), 300)),
+      }),
+    });
+    assert.equal(bodyTimeoutRes.ok, false);
+    assert.equal(bodyTimeoutRes.error, 'TIMEOUT');
+
+    // 3. P1-2: runner.invoke() honors expired deadlineMs without spawning agy or falling back to Studio
+    let fetchedOnExpired = false;
+    const expiredInvoke = await invoke('piledriver', packet, {
+      provider: PROVIDER_AUTO,
+      installedModels: [],
+      deadlineMs: Date.now() - 10,
+      apiKey: SECRET,
+      fetchImpl: async () => {
+        fetchedOnExpired = true;
+        return okResponse('OK');
+      },
+    });
+    assert.equal(expiredInvoke.ok, false);
+    assert.equal(expiredInvoke.error, 'TIMEOUT');
+    assert.equal(fetchedOnExpired, false);
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

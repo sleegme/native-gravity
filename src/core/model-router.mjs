@@ -472,7 +472,7 @@ export function getRoleAuthority(role) {
  * Ensures callers cannot expand tool, mutation, delegation, or verification permissions
  * alongside a dynamic model override.
  */
-function assertNoAuthorityExpansion(role, opts = {}) {
+export function assertNoAuthorityExpansion(role, opts = {}) {
   const override = opts.modelOverride;
   const expansionRequested =
     Boolean(opts.expandTools) ||

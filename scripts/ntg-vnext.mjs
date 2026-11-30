@@ -45,7 +45,7 @@ import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
   AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
   ROLE_POLICY_TABLE, UnresolvedModelSlugError, VALID_PROVIDERS,
-  invoke, isStrictlyReadOnlyRole, loadNativeRoleBody, ModelRouter,
+  assertNoAuthorityExpansion, invoke, isStrictlyReadOnlyRole, loadNativeRoleBody, ModelRouter,
   normalizeProvider, normalizeStudioUsage, parseResponseEnvelope, parseResponsePacket,
   realAgyRefusalUnderNodeTest, redactStudioKey, resolveProvider, resolveSlug,
   resolveStudioRoute, hasStudioApiKey, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
@@ -283,7 +283,21 @@ export function parseZenEnvelope(stdout, redactOpts = undefined) {
  * installed agy surface. NTG_ZEN_MODEL pins a slug explicitly instead.
  */
 export function resolveZenModel({ agyPath: explicitAgyPath, installedModels, ...rest } = {}) {
-  if (process.env.NTG_ZEN_MODEL) return process.env.NTG_ZEN_MODEL;
+  assertNoAuthorityExpansion(ZEN_ROLE, rest);
+  const pinned =
+    rest.env && Object.prototype.hasOwnProperty.call(rest.env, 'NTG_ZEN_MODEL')
+      ? rest.env.NTG_ZEN_MODEL
+      : process.env.NTG_ZEN_MODEL;
+  if (pinned !== undefined && pinned !== '') {
+    if (typeof pinned !== 'string' || !pinned.trim()) {
+      throw new UnresolvedModelSlugError(
+        ZEN_ROLE,
+        'NTG_ZEN_MODEL cannot be whitespace-only',
+        { reason: 'INVALID_OVERRIDE' }
+      );
+    }
+    return pinned.trim();
+  }
   return resolveSlug(ZEN_ROLE, {
     ...rest,
     ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
@@ -365,7 +379,6 @@ export function nativeZen(request, opts = {}) {
   const {
     agyPath: explicitAgyPath,
     cwd = process.cwd(),
-    timeout = 600000,
     installedModels,
     provider,
     studioFallback = false,
@@ -387,8 +400,17 @@ export function nativeZen(request, opts = {}) {
     maxDelegationDepth,
   } = opts;
   const startTime = Date.now();
-  const deadlineMs = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs)
-    ? opts.deadlineMs
+  const hasExplicitTimeout = typeof opts.timeout === 'number' && Number.isFinite(opts.timeout);
+  const hasExplicitDeadline = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs);
+  const timeout = hasExplicitTimeout
+    ? opts.timeout
+    : hasExplicitDeadline
+      ? Math.max(0, opts.deadlineMs - startTime)
+      : 600000;
+  const deadlineMs = hasExplicitDeadline
+    ? hasExplicitTimeout
+      ? Math.min(opts.deadlineMs, startTime + opts.timeout)
+      : opts.deadlineMs
     : startTime + timeout;
   const effectiveEnv =
     customEnv && typeof customEnv === 'object' ? { ...process.env, ...customEnv } : process.env;
@@ -421,7 +443,7 @@ export function nativeZen(request, opts = {}) {
         model: studioRoute.model,
         enableTools: enableTools ?? true,
         cwd,
-        timeout,
+        ...(hasExplicitTimeout ? { timeout: opts.timeout } : {}),
         deadlineMs,
         env: effectiveEnv,
         apiKey,
@@ -538,7 +560,7 @@ export function nativeZen(request, opts = {}) {
   };
   let r = spawnZen();
   if (!r.error && r.status !== 0 && QUOTA_EXHAUSTED_RE.test(`${r.stderr}\n${r.stdout}`)) {
-    if (process.env.NTG_ZEN_MODEL) {
+    if (effectiveEnv.NTG_ZEN_MODEL) {
       // Pinned slug: never falls back. A pinned Argon slug still trips the
       // breaker so later Argon seats in this run fail fast (§4).
       if (isArgonSlug(slug)) {
@@ -618,7 +640,6 @@ export function nativeSpecialist(role, slice, opts = {}) {
   const {
     agyPath: explicitAgyPath,
     cwd = process.cwd(),
-    timeout = 600000,
     installedModels,
     escalate = false,
     provider,
@@ -644,8 +665,17 @@ export function nativeSpecialist(role, slice, opts = {}) {
     ? 'strix-halo'
     : String(role || '').trim().toLowerCase();
   const startTime = Date.now();
-  const deadlineMs = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs)
-    ? opts.deadlineMs
+  const hasExplicitTimeout = typeof opts.timeout === 'number' && Number.isFinite(opts.timeout);
+  const hasExplicitDeadline = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs);
+  const timeout = hasExplicitTimeout
+    ? opts.timeout
+    : hasExplicitDeadline
+      ? Math.max(0, opts.deadlineMs - startTime)
+      : 600000;
+  const deadlineMs = hasExplicitDeadline
+    ? hasExplicitTimeout
+      ? Math.min(opts.deadlineMs, startTime + opts.timeout)
+      : opts.deadlineMs
     : startTime + timeout;
   const effectiveEnv =
     customEnv && typeof customEnv === 'object' ? { ...process.env, ...customEnv } : process.env;
@@ -693,7 +723,7 @@ export function nativeSpecialist(role, slice, opts = {}) {
         model: studioRoute.model,
         enableTools: enableTools ?? true,
         cwd,
-        timeout,
+        ...(hasExplicitTimeout ? { timeout: opts.timeout } : {}),
         deadlineMs,
         env: effectiveEnv,
         apiKey,
@@ -1086,19 +1116,32 @@ export async function main(argv, deps = {}) {
       provider: mergedOptions.provider ?? resolvedProvider,
       env: callEnv,
     });
+    const discoveryRem = typeof mergedOptions.deadlineMs === 'number' && Number.isFinite(mergedOptions.deadlineMs)
+      ? mergedOptions.deadlineMs - Date.now()
+      : null;
     let slug = null;
     try {
-      slug = callProvider === PROVIDER_STUDIO
-        ? resolveStudioRoute(role, { ...mergedOptions, env: callEnv }).model
-        : resolveSlug(role, mergedOptions);
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(role, { ...mergedOptions, env: callEnv }).model;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug = resolveSlug(role, {
+          ...mergedOptions,
+          ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+        });
+      }
     } catch {}
 
     await emitEvent({ role, milestone: milestoneId, event: 'start' });
 
     const baseInvokeRole = deps.invokeRole ?? invoke;
-    const effectiveRunnerOptions = mergedOptions.timeout === undefined
-      ? { ...mergedOptions, timeout: roleTimeoutMs(role) }
-      : mergedOptions;
+    const hasCallerDeadlineOnly =
+      runnerOptions?.deadlineMs !== undefined &&
+      runnerOptions?.timeout === undefined &&
+      opts.timeoutMs === undefined;
+    const effectiveRunnerOptions =
+      mergedOptions.timeout === undefined && !hasCallerDeadlineOnly
+        ? { ...mergedOptions, timeout: roleTimeoutMs(role) }
+        : mergedOptions;
     let result;
     try {
       result = await baseInvokeRole(role, packet, effectiveRunnerOptions);
@@ -1203,20 +1246,42 @@ export async function main(argv, deps = {}) {
   const wrappedInvokeZen = async (request, zenOpts = {}) => {
     const startTime = Date.now();
     const milestoneId = request?.milestone_id ?? request?.run_id ?? (ledgerOpen ? controller?.state?.current_milestone : null) ?? null;
+    const zenCallOpts = zenOpts && typeof zenOpts === 'object' && !Array.isArray(zenOpts) ? zenOpts : {};
+    const hasCallerDeadlineOnly =
+      zenCallOpts.deadlineMs !== undefined &&
+      zenCallOpts.timeout === undefined &&
+      opts.timeoutMs === undefined;
+    const mergedZenOpts = {
+      ...(hasCallerDeadlineOnly ? {} : { timeout: roleTimeoutMs(ZEN_ROLE) }),
+      ...spineRunnerOptions,
+      ...zenCallOpts,
+    };
+    const callEnv = mergedZenOpts.env ?? effectiveEnv;
+    const callProvider = resolveProvider({
+      provider: mergedZenOpts.provider ?? resolvedProvider,
+      env: callEnv,
+    });
+    const discoveryRem = typeof mergedZenOpts.deadlineMs === 'number' && Number.isFinite(mergedZenOpts.deadlineMs)
+      ? mergedZenOpts.deadlineMs - Date.now()
+      : null;
     let slug = null;
     try {
-      slug = resolvedProvider === PROVIDER_STUDIO
-        ? resolveStudioRoute(ZEN_ROLE, { ...spineRunnerOptions, env: spineRunnerOptions.env ?? effectiveEnv }).model
-        : resolveZenModel();
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(ZEN_ROLE, { ...mergedZenOpts, env: callEnv }).model;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug = resolveZenModel({
+          ...mergedZenOpts,
+          env: callEnv,
+          ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+        });
+      }
     } catch {}
 
     await emitEvent({ role: 'zen', milestone: milestoneId, event: 'start' });
 
-    const baseInvokeZen = deps.invokeZen ?? (req => nativeZen(req, {
-      ...spineRunnerOptions,
-      timeout: roleTimeoutMs(ZEN_ROLE),
-      ...zenOpts,
-    }));
+    const baseInvokeZen = deps.invokeZen
+      ? (req) => deps.invokeZen(req, zenCallOpts)
+      : (req) => nativeZen(req, mergedZenOpts);
     let verdict;
     try {
       verdict = await baseInvokeZen(request);
@@ -1299,11 +1364,21 @@ export async function main(argv, deps = {}) {
       provider: specialistOptions.provider ?? spineRunnerOptions.provider ?? resolvedProvider,
       env: callEnv,
     });
+    const mergedSpecialistOpts = { ...spineRunnerOptions, ...specialistOptions };
+    const discoveryRem = typeof mergedSpecialistOpts.deadlineMs === 'number' && Number.isFinite(mergedSpecialistOpts.deadlineMs)
+      ? mergedSpecialistOpts.deadlineMs - Date.now()
+      : null;
     let slug = specialistOptions.slug ?? slice?.slug ?? null;
     try {
-      slug = (callProvider === PROVIDER_STUDIO
-        ? resolveStudioRoute(role, { ...spineRunnerOptions, ...specialistOptions, env: callEnv }).model
-        : resolveSlug(role, specialistOptions)) ?? slug;
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(role, { ...mergedSpecialistOpts, env: callEnv }).model ?? slug;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug =
+          resolveSlug(role, {
+            ...mergedSpecialistOpts,
+            ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+          }) ?? slug;
+      }
     } catch {}
 
     await emitEvent({ role, milestone: milestoneId, event: 'start' });

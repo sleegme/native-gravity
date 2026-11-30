@@ -42,7 +42,7 @@ export const DELEGATION_TOOLS = Object.freeze(["invoke_subagent"]);
 
 export const DEFAULT_GUARD_TIMEOUT_MS = 10_000;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
-export const DEFAULT_MAX_DELEGATION_DEPTH = 3;
+export const DEFAULT_MAX_DELEGATION_DEPTH = 4;
 export const DEFAULT_MAX_READ_BYTES = 128 * 1024;
 export const DEFAULT_REDACTION_OVERLAP_BYTES = 1024;
 export const DEFAULT_MAX_OUTPUT_CHARS = 32 * 1024;
@@ -247,17 +247,21 @@ function redactText(text, opts = {}) {
  * Recursively redacts any API keys (raw or URL-encoded) from strings inside an
  * arbitrary JSON-compatible value.
  */
-export function redactStructuredValue(value, opts = {}) {
+export function redactStructuredValue(value, opts = {}, seen = new WeakSet()) {
   if (typeof value === "string") {
     return redactText(value, opts);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactStructuredValue(item, opts));
-  }
   if (value && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[circular]";
+    }
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.map((item) => redactStructuredValue(item, opts, seen));
+    }
     const out = {};
     for (const [key, val] of Object.entries(value)) {
-      out[key] = redactStructuredValue(val, opts);
+      out[key] = redactStructuredValue(val, opts, seen);
     }
     return out;
   }
@@ -498,7 +502,7 @@ function invokeSinglePythonGuard(guardPath, guardLabel, payload, normalizedRole,
     return {
       allowed: false,
       decision: "deny",
-      error: "GUARD_EXECUTION_FAILED",
+      error: proc.error.code === "ETIMEDOUT" ? "GUARD_TIMEOUT" : "GUARD_EXECUTION_FAILED",
       guard: guardLabel,
       reason: redactText(
         `Guard ${guardLabel} execution error: ${proc.error.message || proc.error.code || String(proc.error)}`,
@@ -1707,6 +1711,9 @@ async function execInvokeSubagent(normalizedRole, args, cwd, opts) {
       env: opts?.env,
     });
   } catch (err) {
+    if (err?.code === "LEDGER_INTEGRITY" || err?.name === "LedgerIntegrityError") {
+      throw err;
+    }
     return {
       ok: false,
       error: err?.error || err?.code || "DELEGATION_FAILED",

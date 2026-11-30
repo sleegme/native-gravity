@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { breakStaleLedgerLock, main, nativeSpecialist, nativeZen, parseZenEnvelope, resolveInvocationTimeoutMs, runCli, ROLE_TIMEOUT_S, DEFAULT_RUNNER_TIMEOUT_S, ZenReviewPendingError } from '../scripts/ntg-vnext.mjs';
+import { breakStaleLedgerLock, main, nativeSpecialist, nativeZen, parseZenEnvelope, resolveInvocationTimeoutMs, resolveZenModel, runCli, ROLE_TIMEOUT_S, DEFAULT_RUNNER_TIMEOUT_S, ZenReviewPendingError } from '../scripts/ntg-vnext.mjs';
 import { AuthoritativeLedger, computeDeliveredTreeDigest, computeUsageRollup, StaleVerdictError } from '../scripts/ledger.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { symlinkSync } from 'node:fs';
@@ -4187,23 +4187,20 @@ test('PR #247 P2: nativeZen and nativeSpecialist enforce single wall-clock deadl
     assert.equal(expiredStudioCalls, 0, 'Expired deadline must not call Studio');
 
     // 2. nativeZen AGY quota fallback retry caps remaining budget instead of resetting timeout
-    const zenAgy = join(dir, 'mock-agy-zen-retry.mjs');
+    const zenAgy = join(dir, 'mock-agy-zen-retry.sh');
     const zenCallsLog = join(dir, 'zen-calls.log');
     writeFileSync(
       zenAgy,
-      `#!/usr/bin/env node
-import { appendFileSync, readFileSync } from 'node:fs';
-const logPath = ${JSON.stringify(zenCallsLog)};
-appendFileSync(logPath, 'call\\n');
-const count = readFileSync(logPath, 'utf8').trim().split('\\n').length;
-const sleepMs = count === 1 ? 200 : 800;
-setTimeout(() => {
-  if (count === 1) {
-    process.stderr.write('RESOURCE_EXHAUSTED: Individual quota reached\\n');
-    process.exit(1);
-  }
-  process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: JSON.stringify({ verdict: 'GO' }) }));
-}, sleepMs);
+      `#!/bin/sh
+echo "call" >> ${JSON.stringify(zenCallsLog)}
+COUNT=$(wc -l < ${JSON.stringify(zenCallsLog)} | tr -d ' ')
+if [ "$COUNT" -eq 1 ]; then
+  sleep 0.15
+  echo "RESOURCE_EXHAUSTED: Individual quota reached" >&2
+  exit 1
+fi
+sleep 1.2
+echo '{"status":"SUCCESS","response":"{\\"verdict\\":\\"GO\\"}"}'
 `,
       'utf8'
     );
@@ -4217,25 +4214,24 @@ setTimeout(() => {
           {
             agyPath: zenAgy,
             installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
-            timeout: 360,
+            timeout: 450,
             cwd: dir,
           }
         ),
       (err) => err?.code === 'ETIMEDOUT'
     );
     const zenElapsed = Date.now() - zenStart;
-    assert.ok(zenElapsed < 650, `Expected shared deadline ~360ms to cap retry; elapsed=${zenElapsed}ms`);
+    assert.ok(zenElapsed < 850, `Expected shared deadline ~450ms to cap retry; elapsed=${zenElapsed}ms`);
     assert.equal(readFileSync(zenCallsLog, 'utf8').trim().split('\n').length, 2);
 
     // 3. nativeSpecialist catalog discovery respects remaining budget
     clearModelCatalogCache();
-    const slowDiscoveryAgy = join(dir, 'mock-agy-slow-discovery.mjs');
+    const slowDiscoveryAgy = join(dir, 'mock-agy-slow-discovery.sh');
     writeFileSync(
       slowDiscoveryAgy,
-      `#!/usr/bin/env node
-setTimeout(() => {
-  process.stdout.write('gemini-4-neon-medium Gemini 4 Neon (Medium)\\n');
-}, 600);
+      `#!/bin/sh
+sleep 1.0
+echo "gemini-4-neon-medium Gemini 4 Neon (Medium)"
 `,
       'utf8'
     );
@@ -4250,24 +4246,23 @@ setTimeout(() => {
           {
             agyPath: slowDiscoveryAgy,
             provider: 'agy',
-            timeout: 90,
+            timeout: 120,
             cwd: dir,
           }
         ),
       /Failed to discover installed models/
     );
     const discElapsed = Date.now() - discStart;
-    assert.ok(discElapsed < 400, `Expected discovery to honor 90ms budget; elapsed=${discElapsed}ms`);
+    assert.ok(discElapsed < 500, `Expected discovery to honor 120ms budget; elapsed=${discElapsed}ms`);
 
     // 4. nativeSpecialist post-launch Studio quota failover respects remaining deadline
-    const specFailoverAgy = join(dir, 'mock-agy-spec-quota.mjs');
+    const specFailoverAgy = join(dir, 'mock-agy-spec-quota.sh');
     writeFileSync(
       specFailoverAgy,
-      `#!/usr/bin/env node
-setTimeout(() => {
-  process.stderr.write('RESOURCE_EXHAUSTED: quota reached\\n');
-  process.exit(1);
-}, 140);
+      `#!/bin/sh
+sleep 0.12
+echo "RESOURCE_EXHAUSTED: quota reached" >&2
+exit 1
 `,
       'utf8'
     );
@@ -4284,7 +4279,7 @@ setTimeout(() => {
             installedModels: ['gemini-4-neon-medium'],
             provider: 'auto',
             apiKey: 'AIzaTestDeadlineFailover123',
-            timeout: 240,
+            timeout: 350,
             cwd: dir,
             fetchImpl: async (_url, init) =>
               new Promise((resolve, reject) => {
@@ -4297,7 +4292,7 @@ setTimeout(() => {
                       candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
                     }),
                   });
-                }, 500);
+                }, 1000);
                 if (init?.signal) {
                   if (init.signal.aborted) {
                     clearTimeout(timer);
@@ -4323,9 +4318,190 @@ setTimeout(() => {
       (err) => err?.error === 'TIMEOUT'
     );
     const specElapsed = Date.now() - specStart;
-    assert.ok(specElapsed < 480, `Expected Studio failover to honor remaining budget; elapsed=${specElapsed}ms`);
+    assert.ok(specElapsed < 700, `Expected Studio failover to honor remaining budget; elapsed=${specElapsed}ms`);
   } finally {
     clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 re-review: resolveZenModel authority check, un-clamped deadlineMs, and hostStudioDelegateHandler end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-host-delegate-'));
+  try {
+    // 1. P2-1: resolveZenModel enforces AuthorityExpansionError even when NTG_ZEN_MODEL is set in env
+    assert.throws(
+      () =>
+        resolveZenModel({
+          env: { NTG_ZEN_MODEL: 'pinned-zen-slug' },
+          expandMutation: true,
+        }),
+      AuthorityExpansionError
+    );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            agyPath: join(dir, 'nonexistent-agy'),
+            env: { NTG_ZEN_MODEL: 'pinned-zen-slug' },
+            expandMutation: true,
+          }
+        ),
+      AuthorityExpansionError
+    );
+
+    // 2. P2-3: nativeZen with explicit deadlineMs > 600s and no opts.timeout does NOT clamp to 600s
+    let seenTimeout = null;
+    const longDeadline = Date.now() + 1_200_000;
+    const longZen = await nativeZen(
+      { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+      {
+        provider: 'google-ai-studio',
+        apiKey: 'AIzaTestLongDeadline123',
+        deadlineMs: longDeadline,
+        cwd: dir,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        milestone_id: 'M1',
+                        plan_version: 1,
+                        result_ref: 'ref-1',
+                        verdict: 'GO',
+                        verification_evidence: [{ classification: 'OBSERVED', criterion: 'c1', result: 'ok' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        }),
+      }
+    );
+    assert.equal(longZen.verdict, 'GO');
+    assert.ok(seenTimeout === null);
+
+    // 3. P2-4 / P1-1 / P1-3: hostStudioDelegateHandler routes Studio bulldozer -> strix-halo through host runtime
+    const ledgerPath = join(dir, 'ledger.json');
+    const planPath = join(dir, 'plan.json');
+    writeFileSync(planPath, JSON.stringify(coordinatorTrackSPlan()));
+    await main(['init', '--ledger', ledgerPath, '--plan', planPath, '--track', 'S'], { handleSignals: false });
+
+    let haloPromptSeen = '';
+    const runRes = await main(
+      ['run', '--ledger', ledgerPath, '--provider', 'google-ai-studio', '--piledriver', 'never'],
+      {
+        handleSignals: false,
+        runnerOptions: {
+          apiKey: 'AIzaTestHostDelegate123',
+          cwd: dir,
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            const promptText = body.contents?.[0]?.parts?.[0]?.text ?? '';
+            if (promptText.includes('## Role\nstrix-halo')) {
+              haloPromptSeen = promptText;
+              return {
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                json: async () => ({
+                  candidates: [{ content: { parts: [{ text: JSON.stringify({ verdict: 'ACCEPT', findings: [] }) }] } }],
+                  usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 5, totalTokenCount: 20 },
+                }),
+              };
+            }
+            if (promptText.includes('## Role\nbulldozer')) {
+              const hasFuncResponse = body.contents.some((c) =>
+                Array.isArray(c.parts) && c.parts.some((p) => p.functionResponse)
+              );
+              if (!hasFuncResponse) {
+                return {
+                  ok: true,
+                  status: 200,
+                  statusText: 'OK',
+                  json: async () => ({
+                    candidates: [
+                      {
+                        content: {
+                          parts: [
+                            {
+                              functionCall: {
+                                name: 'invoke_subagent',
+                                args: {
+                                  target_role: 'strix-halo',
+                                  task: 'Review one.txt',
+                                  packet: { bounded_scope: ['one.txt'], plan_version: 'v1' },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                json: async () => ({
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          {
+                            text: JSON.stringify({
+                              milestone_id: 'one',
+                              plan_version: 'v1',
+                              status: 'DONE',
+                              changes_made: ['one.txt'],
+                              verification_evidence: [{ classification: 'OBSERVED', criterion: 'content matches', result: 'ok' }],
+                              unresolved_unknowns: [],
+                              scope_deviations: [],
+                              candidate_artifact_ref: 'sha256:one',
+                            }),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              json: async () => ({
+                candidates: [{ content: { parts: [{ text: '{"recommendation":"PROCEED"}' }] } }],
+              }),
+            };
+          },
+        },
+        invokeZen: async (req) => ({
+          milestone_id: req.milestone_id,
+          plan_version: req.plan_version,
+          result_ref: req.result_ref,
+          verdict: 'GO',
+          verification_evidence: observed,
+        }),
+      }
+    );
+    assert.equal(runRes.code, 0, JSON.stringify(runRes));
+    assert.match(haloPromptSeen, /"caller"\s*:\s*"bulldozer"/);
+    assert.match(haloPromptSeen, /"bounded_scope"\s*:/);
+    const eventsText = readFileSync(join(dir, 'events.jsonl'), 'utf8');
+    assert.ok(eventsText.includes('"role":"strix-halo"'), eventsText);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

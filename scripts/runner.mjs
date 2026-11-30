@@ -18,6 +18,7 @@ import {
   UnknownProviderError,
   UnresolvedModelSlugError,
   VALID_PROVIDERS,
+  assertNoAuthorityExpansion,
   clearModelCatalogCache,
   getRoleAuthority,
   getStudioCredentialStatus,
@@ -63,6 +64,7 @@ export {
   UnknownProviderError,
   UnresolvedModelSlugError,
   VALID_PROVIDERS,
+  assertNoAuthorityExpansion,
   clearModelCatalogCache,
   getRoleAuthority,
   getStudioCredentialStatus,
@@ -422,6 +424,23 @@ export function composeBoundedPrompt(role, packet, opts = {}) {
     } else if (typeof expectedOutput === "string" && expectedOutput.trim()) {
       sections.push(`## Expected Output\n${expectedOutput.trim()}`);
     }
+  }
+
+  const HANDLED_PACKET_KEYS = new Set([
+    "task",
+    "objective",
+    "contextFiles",
+    "context_files",
+    "evidence",
+    "constraints",
+    "expectedOutput",
+    "expected_output",
+  ]);
+  const extraEntries = Object.entries(packet).filter(
+    ([key, val]) => !HANDLED_PACKET_KEYS.has(key) && val !== undefined
+  );
+  if (extraEntries.length > 0) {
+    sections.push(`## Handoff Packet\n${JSON.stringify(Object.fromEntries(extraEntries), null, 2)}`);
   }
 
   return sections.join("\n\n");
@@ -1190,6 +1209,9 @@ async function executeStudioInvocation({
       thinkingConfig: options.thinkingConfig,
     });
   } catch (err) {
+    if (err?.code === "LEDGER_INTEGRITY" || err?.name === "LedgerIntegrityError") {
+      throw err;
+    }
     return {
       ok: false,
       error: err?.error || "STUDIO_REQUEST_ERROR",
@@ -1318,9 +1340,32 @@ export function invoke(role, packet, opts = {}) {
     }
   }
 
-  // One wall-clock budget (the original timeout) is shared by all attempts.
-  const totalTimeout = typeof options.timeout === "number" ? options.timeout : 90000;
-  const deadline = Date.now() + totalTimeout;
+  // One wall-clock budget (the original timeout / deadlineMs) is shared by all attempts.
+  const hasExplicitTimeout = typeof options.timeout === "number" && Number.isFinite(options.timeout);
+  const hasExplicitDeadline = typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs);
+  const totalTimeout = hasExplicitTimeout
+    ? options.timeout
+    : hasExplicitDeadline
+      ? Math.max(0, options.deadlineMs - startTime)
+      : 90000;
+  const deadline = hasExplicitDeadline
+    ? hasExplicitTimeout
+      ? Math.min(options.deadlineMs, startTime + options.timeout)
+      : options.deadlineMs
+    : startTime + totalTimeout;
+  const remainingMs = () => deadline - Date.now();
+  const makeDeadlineTimeout = (targetProvider, targetSlug = null, attemptsCount = 0) => ({
+    ok: false,
+    error: "TIMEOUT",
+    role,
+    provider: targetProvider,
+    ...(targetSlug ? { slug: targetSlug } : {}),
+    timeout: totalTimeout,
+    attempts: attemptsCount,
+    duration_ms: Math.max(0, Date.now() - startTime),
+    usage: undefined,
+    message: "Wall-clock timeout budget exceeded.",
+  });
 
   // Explicit Google AI Studio provider path (returns Promise via invokeStudio).
   if (provider === PROVIDER_STUDIO) {
@@ -1342,7 +1387,11 @@ export function invoke(role, packet, opts = {}) {
   // Slug resolution (AGY primary)
   let slug;
   try {
-    slug = resolveSlug(role, agyRouteOpts);
+    const discoveryRem = remainingMs();
+    if (discoveryRem <= 0) {
+      return makeDeadlineTimeout(PROVIDER_AGY, null, 0);
+    }
+    slug = resolveSlug(role, { ...agyRouteOpts, timeout: Math.max(1, discoveryRem) });
   } catch (err) {
     if (err instanceof AuthorityExpansionError) {
       return {
@@ -1356,13 +1405,23 @@ export function invoke(role, packet, opts = {}) {
       };
     }
     if (
+      remainingMs() <= 0 &&
+      err instanceof UnresolvedModelSlugError &&
+      err.reason !== "EXCLUDED_MODEL" &&
+      err.reason !== "INVALID_OVERRIDE" &&
+      err.reason !== "AGY_REFUSED_UNDER_NODE_TEST"
+    ) {
+      return makeDeadlineTimeout(PROVIDER_AGY, null, 0);
+    }
+    if (
       provider === PROVIDER_AUTO &&
       err instanceof UnresolvedModelSlugError &&
       err.reason !== "EXCLUDED_MODEL" &&
       err.reason !== "INVALID_OVERRIDE" &&
       err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
       Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole) &&
-      hasStudioApiKey(redactOpts)
+      hasStudioApiKey(redactOpts) &&
+      remainingMs() > 0
     ) {
       return executeStudioInvocation({
         role,
@@ -1371,7 +1430,7 @@ export function invoke(role, packet, opts = {}) {
         effectiveEnv,
         redactOpts,
         startTime,
-        timeout: totalTimeout,
+        timeout: Math.max(1, remainingMs()),
         deadlineMs: deadline,
         fallbackMeta: {
           fallback_from: PROVIDER_AGY,
@@ -1407,14 +1466,20 @@ export function invoke(role, packet, opts = {}) {
     };
   }
 
-  const run = (targetSlug) => invokeTransport({
-    ...options,
-    timeout: Math.max(1, deadline - Date.now()),
-    slug: targetSlug,
-    prompt,
-    role,
-    outputFormat: "json",
-  });
+  const run = (targetSlug) => {
+    const rem = remainingMs();
+    if (rem <= 0) {
+      return makeDeadlineTimeout(PROVIDER_AGY, targetSlug, 0);
+    }
+    return invokeTransport({
+      ...options,
+      timeout: Math.max(1, rem),
+      slug: targetSlug,
+      prompt,
+      role,
+      outputFormat: "json",
+    });
+  };
 
   // Transparent runtime quota failover is restricted strictly to truly READ_ONLY,
   // non-mutating, non-ledger-writing, undelegating, non-desktop-leaf roles
@@ -1457,17 +1522,19 @@ export function invoke(role, packet, opts = {}) {
   let attempts = 1;
 
   if (canTransparentQuotaFailover && isQuotaFailure(attempt)) {
-    while (Date.now() < deadline) {
+    while (remainingMs() > 0) {
       let next;
       try {
         next = resolveNextPriorityCandidate(role, triedSlugs, {
           ...agyRouteOpts,
+          timeout: Math.max(1, remainingMs()),
           shouldSkipSlug: (candidateSlug) => argonBreakerBlocksSlug(candidateSlug),
         });
       } catch {
         break;
       }
       if (!next?.slug) break;
+      if (remainingMs() <= 0) break;
       if (!failoverFrom) failoverFrom = activeSlug;
       activeSlug = next.slug;
       triedSlugs.push(activeSlug);
@@ -1510,11 +1577,13 @@ export function invoke(role, packet, opts = {}) {
         hasPriorityPolicy &&
         options.modelOverride == null &&
         !options.escalate &&
-        !options.quotaFallback
+        !options.quotaFallback &&
+        remainingMs() > 0
       ) {
         try {
           next = resolveNextPriorityCandidate(role, triedSlugs, {
             ...agyRouteOpts,
+            timeout: Math.max(1, remainingMs()),
             shouldSkipSlug: (candidateSlug) => argonBreakerBlocksSlug(candidateSlug),
           });
         } catch {

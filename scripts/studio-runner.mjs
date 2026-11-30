@@ -37,6 +37,16 @@ export const DEFAULT_MAX_TOOL_TURNS = 8;
 
 const NATIVE_STUDIO_ROLES = new Set(["zen", "strix-halo", "bobcat", "jaguar", "puma"]);
 const FORBIDDEN_PACKET_KEYS = ["messages", "conversation", "history", "transcript"];
+const HANDLED_PACKET_KEYS = new Set([
+  "task",
+  "objective",
+  "contextFiles",
+  "context_files",
+  "evidence",
+  "constraints",
+  "expectedOutput",
+  "expected_output",
+]);
 
 function composeStudioPrompt(role, packet, opts = {}) {
   const normalized = normalizeRoleName(role);
@@ -116,6 +126,13 @@ function composeStudioPrompt(role, packet, opts = {}) {
     }
   }
 
+  const extraEntries = Object.entries(packet).filter(
+    ([key, val]) => !HANDLED_PACKET_KEYS.has(key) && val !== undefined
+  );
+  if (extraEntries.length > 0) {
+    sections.push(`## Handoff Packet\n${JSON.stringify(Object.fromEntries(extraEntries), null, 2)}`);
+  }
+
   return sections.join("\n\n");
 }
 
@@ -160,6 +177,30 @@ function extractFunctionCalls(payload) {
   return parts
     .filter((part) => part && part.functionCall && typeof part.functionCall === "object")
     .map((part) => part.functionCall);
+}
+
+async function raceWithRemainingBudget(promise, remainingMsFn, label) {
+  const rem = remainingMsFn();
+  if (rem <= 0) {
+    const err = new Error(`Wall-clock timeout budget exceeded ${label}.`);
+    err.name = "TimeoutError";
+    throw err;
+  }
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Wall-clock timeout budget exceeded ${label}.`);
+          err.name = "TimeoutError";
+          reject(err);
+        }, Math.max(1, rem));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sumOptionalTokenField(prev, next) {
@@ -361,6 +402,7 @@ export async function invokeStudio(role, packet, opts = {}) {
     }) => {
       const childRoute = resolveStudioRoute(targetRole, {
         env: childEnv ?? opts.env,
+        cwd: childCwd ?? opts.cwd,
         apiKey,
         escalate,
       });
@@ -463,8 +505,30 @@ export async function invokeStudio(role, packet, opts = {}) {
     if (!res.ok) {
       let detail = "";
       try {
-        detail = redactText(String(await res.text()), redactOpts).slice(0, 1024);
-      } catch {
+        detail = redactText(
+          String(
+            await raceWithRemainingBudget(
+              res.text(),
+              remainingMs,
+              "reading HTTP error response"
+            )
+          ),
+          redactOpts
+        ).slice(0, 1024);
+      } catch (err) {
+        if (err?.name === "TimeoutError" || err?.name === "AbortError" || remainingMs() <= 0) {
+          return {
+            ok: false,
+            error: "TIMEOUT",
+            ...meta,
+            timeout,
+            ...(usage ? { usage } : {}),
+            message: redactText(
+              String(err?.message ?? "Wall-clock timeout budget exceeded reading HTTP error response."),
+              redactOpts
+            ),
+          };
+        }
         /* unreadable body */
       }
       return {
@@ -482,8 +546,25 @@ export async function invokeStudio(role, packet, opts = {}) {
 
     let payload;
     try {
-      payload = await res.json();
-    } catch {
+      payload = await raceWithRemainingBudget(
+        res.json(),
+        remainingMs,
+        "reading JSON response body"
+      );
+    } catch (err) {
+      if (err?.name === "TimeoutError" || err?.name === "AbortError" || remainingMs() <= 0) {
+        return {
+          ok: false,
+          error: "TIMEOUT",
+          ...meta,
+          timeout,
+          ...(usage ? { usage } : {}),
+          message: redactText(
+            String(err?.message ?? "Wall-clock timeout budget exceeded reading response body."),
+            redactOpts
+          ),
+        };
+      }
       return {
         ok: false,
         error: "INVALID_RESPONSE_FORMAT",

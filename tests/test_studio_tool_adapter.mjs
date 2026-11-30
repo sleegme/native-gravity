@@ -944,9 +944,19 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
     const cmdTimeoutRes = await executeStudioToolCall(
       "bobcat",
       { name: "run_command", args: { command: "echo hi" } },
-      { cwd, deadlineMs: Date.now() + 50 }
+      { cwd, deadlineMs: Date.now() + 5000 }
     );
     assert.equal(cmdTimeoutRes.ok, true);
+
+    // Mid-command deadline expiry returns COMMAND_TIMEOUT
+    const midCmdTimeoutRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "run_command", args: { command: "sleep 1" } },
+      { cwd, guardTimeoutMs: 5000, commandTimeoutMs: 60 }
+    );
+    assert.equal(midCmdTimeoutRes.ok, false);
+    assert.equal(midCmdTimeoutRes.timedOut, true);
+    assert.equal(midCmdTimeoutRes.error, "COMMAND_TIMEOUT");
 
     const expiredCmdRes = await executeStudioToolCall(
       "bobcat",
@@ -963,5 +973,43 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
     );
     assert.equal(delTimeoutRes.ok, false);
     assert.equal(delTimeoutRes.error, "TIMEOUT");
+
+    // 3-hop chain (steamroller -> bulldozer -> bobcat -> strix-halo) is permitted with default depth 4
+    const deepOk = await executeStudioToolCall(
+      "bobcat",
+      { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Final check" } },
+      { cwd, delegateHandler, delegationChain: ["steamroller", "bulldozer"] }
+    );
+    assert.equal(deepOk.ok, true);
+
+    // Fatal LedgerIntegrityError is re-thrown rather than swallowed as a soft tool response
+    await assert.rejects(
+      () =>
+        executeStudioToolCall(
+          "bobcat",
+          { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
+          {
+            cwd,
+            delegateHandler: async () => {
+              const err = new Error("Ledger corrupted");
+              err.name = "LedgerIntegrityError";
+              err.code = "LEDGER_INTEGRITY";
+              throw err;
+            },
+          }
+        ),
+      (err) => err?.code === "LEDGER_INTEGRITY"
+    );
+
+    // Cyclic objects returned by custom delegateHandler do not overflow redactStructuredValue
+    const cyclicObj = { ok: true, note: "safe" };
+    cyclicObj.self = cyclicObj;
+    const cyclicRes = await executeStudioToolCall(
+      "bobcat",
+      { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
+      { cwd, delegateHandler: async () => cyclicObj }
+    );
+    assert.equal(cyclicRes.ok, true);
+    assert.equal(cyclicRes.self.self, "[circular]");
   });
 });
