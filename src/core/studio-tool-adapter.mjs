@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   ROLE_AUTHORITY_TABLE,
   getRoleAuthority,
+  isStudioSupportedRole,
   normalizeRoleName,
 } from "./model-router.mjs";
 import {
@@ -62,11 +63,11 @@ function computeRemainingBudgetMs(opts = {}) {
 }
 
 export class StudioToolRoleError extends Error {
-  constructor(role, message) {
+  constructor(role, message, code = "UNKNOWN_ROLE") {
     super(message || `Unknown NTG role: "${String(role)}". Cannot derive tool authority.`);
     this.name = "StudioToolRoleError";
-    this.code = "UNKNOWN_ROLE";
-    this.error = "UNKNOWN_ROLE";
+    this.code = code;
+    this.error = code;
     this.ok = false;
     this.role = role;
   }
@@ -279,6 +280,13 @@ export function getAllowedDelegationTargets(role) {
     throw new StudioToolRoleError(role);
   }
   const { role: callerRole, authority } = resolved;
+  if (!isStudioSupportedRole(callerRole)) {
+    throw new StudioToolRoleError(
+      role,
+      `Role "${callerRole}" requires isolated desktop/MCP execution and is not supported on the google-ai-studio tool adapter.`,
+      "STUDIO_ROLE_UNSUPPORTED"
+    );
+  }
   const rawTargets = Array.isArray(authority.allowedDelegations)
     ? authority.allowedDelegations
     : [];
@@ -286,6 +294,9 @@ export function getAllowedDelegationTargets(role) {
   for (const rawTarget of rawTargets) {
     const target = normalizeRoleName(rawTarget);
     if (!target || !Object.prototype.hasOwnProperty.call(ROLE_AUTHORITY_TABLE, target)) {
+      continue;
+    }
+    if (!isStudioSupportedRole(target)) {
       continue;
     }
     if (target === callerRole) {
@@ -334,6 +345,13 @@ export function getAllowedStudioTools(role) {
     throw new StudioToolRoleError(role);
   }
   const { role: normalizedRole, authority } = resolved;
+  if (!isStudioSupportedRole(normalizedRole)) {
+    throw new StudioToolRoleError(
+      role,
+      `Role "${normalizedRole}" requires isolated desktop/MCP execution and is not supported on the google-ai-studio tool adapter.`,
+      "STUDIO_ROLE_UNSUPPORTED"
+    );
+  }
   const allowed = ["read_file", "list_dir"];
   if (authority.canMutateProjectFiles === true && authority.readOnly !== true) {
     allowed.push("write_file", "edit_file");
@@ -360,6 +378,9 @@ export function isToolAllowedForRole(role, toolName) {
     return false;
   }
   const { role: normalizedRole, authority } = resolved;
+  if (!isStudioSupportedRole(normalizedRole)) {
+    return false;
+  }
   if (toolName === "read_file" || toolName === "list_dir") {
     return true;
   }
@@ -1769,6 +1790,19 @@ export async function executeStudioToolCall(role, functionCall, opts = {}) {
   }
 
   const normalizedRole = resolved.role;
+  if (!isStudioSupportedRole(normalizedRole)) {
+    return redactStructuredValue(
+      {
+        ok: false,
+        denied: true,
+        error: "STUDIO_ROLE_UNSUPPORTED",
+        tool: rawToolName || "unknown",
+        role: normalizedRole,
+        reason: `Role "${normalizedRole}" requires isolated desktop/MCP execution and is not supported on the google-ai-studio provider.`,
+      },
+      opts
+    );
+  }
   if (!rawToolName || !STUDIO_TOOL_NAMES.includes(rawToolName)) {
     return redactStructuredValue(
       {

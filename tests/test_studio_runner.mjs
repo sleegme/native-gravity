@@ -793,3 +793,77 @@ test('PR #247 re-review: structured packet fields, body-read TIMEOUT, cwd-local 
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test('PR #247 re-review: navi fails closed on google-ai-studio, auto pre-spawn fallback, and steamroller->navi Studio delegation', async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ntg-studio-navi-failclosed-'));
+  try {
+    let netCalls = 0;
+    const countingFetch = async () => {
+      netCalls += 1;
+      return okResponse('OK');
+    };
+
+    // 1. Direct invokeStudio('navi', ...) fails closed with 0 network calls (both enableTools false and true)
+    for (const enableTools of [false, true]) {
+      const res = await invokeStudio('navi', { task: 'Inspect desktop' }, {
+        model: 'gemini-2.5-flash',
+        apiKey: SECRET,
+        enableTools,
+        cwd,
+        fetchImpl: countingFetch,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, 'STUDIO_ROLE_UNSUPPORTED');
+    }
+
+    // 2. runner.invoke('navi', ..., { provider: 'google-ai-studio' }) fails closed with 0 network calls
+    const explicitRes = await invoke('navi', { task: 'Inspect desktop' }, {
+      provider: PROVIDER_STUDIO,
+      apiKey: SECRET,
+      cwd,
+      fetchImpl: countingFetch,
+    });
+    assert.equal(explicitRes.ok, false);
+    assert.equal(explicitRes.error, 'STUDIO_ROLE_UNSUPPORTED');
+
+    // 3. runner.invoke('navi', ..., { provider: 'auto', installedModels: [] }) fails closed without Studio fallback
+    const autoRes = await invoke('navi', { task: 'Inspect desktop' }, {
+      provider: PROVIDER_AUTO,
+      installedModels: [],
+      apiKey: SECRET,
+      cwd,
+      fetchImpl: countingFetch,
+    });
+    assert.equal(autoRes.ok, false);
+    assert.equal(autoRes.error, 'UNRESOLVED_MODEL_SLUG');
+    assert.equal(netCalls, 0, 'navi must never invoke Studio REST endpoint');
+
+    // 4. Studio steamroller attempting invoke_subagent -> navi is denied fail-closed
+    let turn = 0;
+    const steamRes = await invokeStudio('steamroller', { task: 'Orchestrate' }, {
+      model: 'gemini-2.5-pro',
+      apiKey: SECRET,
+      enableTools: true,
+      cwd,
+      fetchImpl: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return okToolCallResponse('invoke_subagent', {
+            target_role: 'navi',
+            task: 'Inspect desktop',
+          });
+        }
+        return okResponse('{"status":"DONE"}');
+      },
+    });
+    assert.equal(steamRes.ok, true);
+    assert.equal(steamRes.toolCalls.length, 1);
+    assert.equal(steamRes.toolCalls[0].name, 'invoke_subagent');
+    assert.equal(steamRes.toolCalls[0].target_role, 'navi');
+    assert.equal(steamRes.toolCalls[0].ok, false);
+    assert.equal(steamRes.toolCalls[0].denied, true);
+    assert.equal(steamRes.toolCalls[0].error, 'DELEGATION_TARGET_DENIED');
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

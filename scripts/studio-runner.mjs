@@ -1,6 +1,11 @@
 import process from "node:process";
 import { composeBoundedPrompt, loadNativeRoleBody } from "./runner.mjs";
-import { normalizeRoleName, resolveStudioRoute } from "../src/core/model-router.mjs";
+import {
+  STUDIO_UNSUPPORTED_ROLES,
+  isStudioSupportedRole,
+  normalizeRoleName,
+  resolveStudioRoute,
+} from "../src/core/model-router.mjs";
 import {
   redactStudioKey,
   resolveStudioApiKey,
@@ -262,6 +267,18 @@ export async function invokeStudio(role, packet, opts = {}) {
   const apiKey = resolveStudioApiKey({ apiKey: opts.apiKey, env: opts.env });
   const model = opts.model;
   const redactOpts = { apiKey, env: opts.env };
+
+  const normalizedRoleEarly = normalizeRoleName(role);
+  if (STUDIO_UNSUPPORTED_ROLES.includes(normalizedRoleEarly) && !isStudioSupportedRole(normalizedRoleEarly)) {
+    return {
+      ok: false,
+      error: "STUDIO_ROLE_UNSUPPORTED",
+      role,
+      model,
+      provider: STUDIO_PROVIDER,
+      message: `Role "${normalizedRoleEarly}" requires isolated desktop/MCP execution (private HOME + cu MCP) and is not supported on the google-ai-studio provider.`,
+    };
+  }
 
   if (!apiKey) {
     return {

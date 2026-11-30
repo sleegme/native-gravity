@@ -14,6 +14,7 @@ import {
   PROVIDER_STUDIO,
   ROLE_AUTHORITY_TABLE,
   ROLE_POLICY_TABLE,
+  STUDIO_UNSUPPORTED_ROLES,
   StudioConfigError,
   UnknownProviderError,
   UnresolvedModelSlugError,
@@ -23,6 +24,7 @@ import {
   getRoleAuthority,
   getStudioCredentialStatus,
   hasStudioApiKey,
+  isStudioSupportedRole,
   listInstalledModels,
   matchesPolicy,
   normalizeProvider,
@@ -60,6 +62,7 @@ export {
   PROVIDER_STUDIO,
   ROLE_AUTHORITY_TABLE,
   ROLE_POLICY_TABLE,
+  STUDIO_UNSUPPORTED_ROLES,
   StudioConfigError,
   UnknownProviderError,
   UnresolvedModelSlugError,
@@ -69,6 +72,7 @@ export {
   getRoleAuthority,
   getStudioCredentialStatus,
   hasStudioApiKey,
+  isStudioSupportedRole,
   listInstalledModels,
   matchesPolicy,
   normalizeProvider,
@@ -1420,6 +1424,7 @@ export function invoke(role, packet, opts = {}) {
       err.reason !== "INVALID_OVERRIDE" &&
       err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
       Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole) &&
+      isStudioSupportedRole(normalizedRole) &&
       hasStudioApiKey(redactOpts) &&
       remainingMs() > 0
     ) {
@@ -1592,7 +1597,8 @@ export function invoke(role, packet, opts = {}) {
       }
 
       if (studioFallbackEnabled) {
-        const hasStudioKey = hasStudioApiKey(redactOpts);
+        const studioSupported = isStudioSupportedRole(normalizedRole);
+        const hasStudioKey = studioSupported && hasStudioApiKey(redactOpts);
         const studioModelCandidate = hasStudioKey
           ? safeResolveStudioModel(role, { ...options, env: effectiveEnv })
           : null;
@@ -1601,9 +1607,11 @@ export function invoke(role, packet, opts = {}) {
           fallback_candidate: next?.slug ?? studioModelCandidate ?? null,
           fallback_provider: hasStudioKey ? PROVIDER_STUDIO : null,
           ...(studioModelCandidate ? { fallback_studio_model: studioModelCandidate } : {}),
-          handoff_hint: hasStudioKey
-            ? `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed on ${PROVIDER_STUDIO} after AGY quota exhaustion. Inspect workspace/ledger state and explicitly resume with --provider ${PROVIDER_STUDIO}${studioModelCandidate ? ` (model: ${studioModelCandidate})` : ""} if safe.`
-            : `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed after AGY quota exhaustion. Inspect workspace/ledger state and configure GOOGLE_AI_STUDIO_API_KEY (or wait for AGY quota reset) before resuming.`,
+          handoff_hint: !studioSupported
+            ? `Role "${normalizedRole}" requires isolated desktop/MCP execution and is not supported on ${PROVIDER_STUDIO}. Wait for AGY quota reset or use AGY legacy fallback before resuming.`
+            : hasStudioKey
+              ? `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed on ${PROVIDER_STUDIO} after AGY quota exhaustion. Inspect workspace/ledger state and explicitly resume with --provider ${PROVIDER_STUDIO}${studioModelCandidate ? ` (model: ${studioModelCandidate})` : ""} if safe.`
+              : `Role "${normalizedRole}" is effectful or delegating and cannot be blindly replayed after AGY quota exhaustion. Inspect workspace/ledger state and configure GOOGLE_AI_STUDIO_API_KEY (or wait for AGY quota reset) before resuming.`,
         };
       } else if (
         hasPriorityPolicy &&

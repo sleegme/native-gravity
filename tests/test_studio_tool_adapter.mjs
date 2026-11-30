@@ -42,7 +42,6 @@ test("role-filtered Gemini functionDeclarations derive strictly from ROLE_AUTHOR
     strix_halo: ["read_file", "list_dir"],
     jaguar: ["read_file", "list_dir"],
     instinct: ["read_file", "list_dir"],
-    navi: ["read_file", "list_dir"],
     puma: ["read_file", "list_dir", "write_file", "edit_file"],
     zen: ["read_file", "list_dir", "run_command"],
     bobcat: ["read_file", "list_dir", "write_file", "edit_file", "run_command", "invoke_subagent"],
@@ -72,12 +71,27 @@ test("role-filtered Gemini functionDeclarations derive strictly from ROLE_AUTHOR
     }
   }
 
-  // Unknown/invalid roles fail closed
+  // Unknown/invalid roles and Studio-unsupported desktop roles (navi) fail closed
   for (const badRole of ["unknown", "", null, undefined, "excavator"]) {
     assert.throws(() => getAllowedStudioTools(badRole), StudioToolRoleError);
     assert.throws(() => getRoleFunctionDeclarations(badRole), StudioToolRoleError);
     assert.throws(() => getGeminiToolsForRole(badRole), StudioToolRoleError);
     assert.equal(isToolAllowedForRole(badRole, "read_file"), false);
+  }
+  assert.throws(
+    () => getAllowedStudioTools("navi"),
+    (err) => err instanceof StudioToolRoleError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () => getRoleFunctionDeclarations("navi"),
+    (err) => err instanceof StudioToolRoleError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () => getGeminiToolsForRole("navi"),
+    (err) => err instanceof StudioToolRoleError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  for (const toolName of STUDIO_TOOL_NAMES) {
+    assert.equal(isToolAllowedForRole("navi", toolName), false);
   }
 });
 
@@ -90,7 +104,6 @@ test("READ_ONLY and non-shell roles are denied mutation and shell tools fail-clo
       "strix-halo",
       "piledriver",
       "instinct",
-      "navi",
       "zen",
       "steamroller",
     ];
@@ -126,7 +139,6 @@ test("READ_ONLY and non-shell roles are denied mutation and shell tools fail-clo
       "strix-halo",
       "piledriver",
       "instinct",
-      "navi",
     ];
     for (const role of noShellRoles) {
       const cmdRes = await executeStudioToolCall(
@@ -147,6 +159,15 @@ test("READ_ONLY and non-shell roles are denied mutation and shell tools fail-clo
     assert.equal(unknownRoleRes.ok, false);
     assert.equal(unknownRoleRes.denied, true);
     assert.equal(unknownRoleRes.error, "ROLE_AUTHORITY_DENIED");
+
+    const naviStudioRes = await executeStudioToolCall(
+      "navi",
+      { name: "read_file", args: { path: "existing.txt" } },
+      { cwd }
+    );
+    assert.equal(naviStudioRes.ok, false);
+    assert.equal(naviStudioRes.denied, true);
+    assert.equal(naviStudioRes.error, "STUDIO_ROLE_UNSUPPORTED");
 
     const unknownToolRes = await executeStudioToolCall(
       "bobcat",
@@ -814,6 +835,8 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
   assert.equal(isDelegationAllowed("bobcat", "zen"), false);
   assert.equal(isDelegationAllowed("bulldozer", "zen"), false);
   assert.equal(isDelegationAllowed("bulldozer", "excavator"), false);
+  assert.equal(getAllowedDelegationTargets("steamroller").includes("navi"), false);
+  assert.equal(isDelegationAllowed("steamroller", "navi"), false);
 
   const bobcatDecl = getRoleFunctionDeclarations("bobcat").find((d) => d.name === "invoke_subagent");
   assert.deepEqual([...bobcatDecl.parameters.properties.target_role.enum], ["strix-halo"]);
@@ -849,6 +872,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
       ["bulldozer", "zen"],
       ["bulldozer", "piledriver"],
       ["bulldozer", "excavator"],
+      ["steamroller", "navi"],
       ["bobcat", "bobcat"],
     ]) {
       const denied = await executeStudioToolCall(

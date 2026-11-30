@@ -17,11 +17,13 @@ import {
   STUDIO_ENV_VARS,
   STUDIO_ROLE_DEFAULT_MODELS,
   STUDIO_ROLE_LIST,
+  STUDIO_UNSUPPORTED_ROLES,
   StudioConfigError,
   UnknownProviderError,
   VALID_PROVIDERS,
   getStudioCredentialStatus,
   hasStudioApiKey,
+  isStudioSupportedRole,
   loadStudioModelConfig,
   normalizeProvider,
   parseStudioModelsJson,
@@ -242,13 +244,21 @@ test("Credential resolution precedence, non-leaking status, and raw/URL-encoded 
 
 test("STUDIO_ROLE_DEFAULT_MODELS covers all 10 NTG roles matching ModelRouter tables and excludes excavator", () => {
   const studioRoles = [...STUDIO_ROLE_LIST].sort();
-  const policyRoles = Object.keys(ROLE_POLICY_TABLE).sort();
-  const authorityRoles = Object.keys(ROLE_AUTHORITY_TABLE).sort();
+  const policyRoles = Object.keys(ROLE_POLICY_TABLE)
+    .filter((r) => !STUDIO_UNSUPPORTED_ROLES.includes(r))
+    .sort();
+  const authorityRoles = Object.keys(ROLE_AUTHORITY_TABLE)
+    .filter((r) => !STUDIO_UNSUPPORTED_ROLES.includes(r))
+    .sort();
 
-  assert.equal(STUDIO_ROLE_LIST.length, 10);
+  assert.equal(STUDIO_ROLE_LIST.length, 9);
+  assert.deepEqual(STUDIO_UNSUPPORTED_ROLES, ["navi"]);
   assert.deepEqual(studioRoles, policyRoles);
   assert.deepEqual(studioRoles, authorityRoles);
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.excavator, undefined);
+  assert.equal(STUDIO_ROLE_DEFAULT_MODELS.navi, undefined);
+  assert.equal(isStudioSupportedRole("navi"), false);
+  assert.equal(isStudioSupportedRole("bobcat"), true);
 
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.steamroller, "gemini-2.5-pro");
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.piledriver, "gemini-2.5-pro");
@@ -259,7 +269,16 @@ test("STUDIO_ROLE_DEFAULT_MODELS covers all 10 NTG roles matching ModelRouter ta
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.puma, "gemini-2.5-flash-lite");
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.zen, "gemini-2.5-pro");
   assert.equal(STUDIO_ROLE_DEFAULT_MODELS.instinct, "gemini-2.5-pro");
-  assert.equal(STUDIO_ROLE_DEFAULT_MODELS.navi, "gemini-2.5-flash");
+
+  // Navi requires isolated desktop/MCP execution and fails closed on Studio config
+  assert.throws(
+    () => resolveStudioModel("navi", { env: {}, disableConfigFile: true }),
+    (err) => err instanceof StudioConfigError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () => parseStudioModelsJson(JSON.stringify({ navi: "gemini-2.5-flash" })),
+    (err) => err instanceof StudioConfigError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
 
   // Role normalization & env var conversion
   assert.equal(roleToStudioEnvVar("strix_halo"), "NTG_STUDIO_MODEL_STRIX_HALO");

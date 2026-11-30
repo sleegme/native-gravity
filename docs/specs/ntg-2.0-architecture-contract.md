@@ -98,7 +98,8 @@ NTG 2.2.0 adds a direct **Google AI Studio** execution lane (`src/core/studio-co
 - **Credentials & API key redaction:** Reads `GOOGLE_AI_STUDIO_API_KEY` (primary) or `GOOGLE_API_KEY` (fallback) and sends the credential solely as the `?key=` query parameter to `https://generativelanguage.googleapis.com/v1beta`. `redactStudioKey` and `redactStructuredValue` redact both raw and URL-encoded keys across all results, errors, `stderr` (before truncation), tool outputs, logs, telemetry, and persisted ledger state.
 - **Per-role default model mapping (`STUDIO_ROLE_DEFAULT_MODELS`) & 8-level deterministic precedence:**
   - `gemini-2.5-pro`: `steamroller`, `piledriver`, `bulldozer`, `strix-halo`, `zen`, `instinct`
-  - `gemini-2.5-flash`: `bobcat`, `navi`
+  - `gemini-2.5-flash`: `bobcat`
+  - `navi` (`STUDIO_UNSUPPORTED_ROLES`) requires isolated desktop/MCP execution (`cu` MCP + private HOME) and fails closed (`STUDIO_ROLE_UNSUPPORTED`) on `google-ai-studio`
   - `gemini-2.5-flash-lite`: `jaguar`, `puma`
   - Deterministic resolution order (`src/core/studio-config.mjs`):
     1. Explicit `opts.studioModel` / `opts.model` / `opts.modelOverride`
@@ -110,15 +111,16 @@ NTG 2.2.0 adds a direct **Google AI Studio** execution lane (`src/core/studio-co
     7. `"default"` / `"*"` entry in the config file
     8. Built-in `STUDIO_ROLE_DEFAULT_MODELS[role]`
 - **Guarded tool-adapter function calling (`src/core/studio-tool-adapter.mjs`, `scripts/studio-runner.mjs`):** `studio-runner.mjs` never implements an unguarded standalone file or shell executor. When tool calling is enabled (`enableTools: true`, bounded multi-turn loop with `DEFAULT_MAX_TOOL_TURNS = 8` sharing a single wall-clock `deadlineMs` across turns, guards, commands, and delegations), Gemini `functionDeclarations` are filtered strictly from `ROLE_AUTHORITY_TABLE`:
-  - `piledriver`, `strix-halo`, `jaguar`, `instinct`, `navi`: `read_file`, `list_dir`
-  - `steamroller`: `read_file`, `list_dir`, `invoke_subagent` (`allowedDelegations`)
+  - `piledriver`, `strix-halo`, `jaguar`, `instinct`: `read_file`, `list_dir`
+  - `steamroller`: `read_file`, `list_dir`, `invoke_subagent` (Studio-supported `allowedDelegations`, excluding `navi`)
+  - `navi`: unsupported on Studio (`STUDIO_ROLE_UNSUPPORTED`, fail-closed)
   - `puma`: `read_file`, `list_dir`, `write_file`, `edit_file`
   - `zen`: `read_file`, `list_dir`, `run_command`
   - `bobcat`: `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` (`["strix-halo"]`)
   - `bulldozer`: `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` (`["jaguar", "puma", "bobcat", "strix-halo"]`)
   Every `functionCall` is validated against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file`/`list_dir` and caller/recursion/depth bounds for `invoke_subagent`), and every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) passes through the real Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`) before execution, failing closed on denial, timeout, or malformed/non-zero guard exit.
 - **Pre-invocation AGY catalog fallback vs. post-launch runtime AGY quota failover:**
-  - *Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):* When AGY catalog/slug discovery fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`) and a Studio API key is configured, no AGY subprocess has executed yet (no replay risk), so `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any valid role with `provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason` (no `fallback_from_slug`; `studioFallback: true` alone does not trigger this pre-invocation path).
+  - *Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):* When AGY catalog/slug discovery fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`) and a Studio API key is configured, no AGY subprocess has executed yet (no replay risk), so `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any Studio-supported role (`isStudioSupportedRole`, excluding `navi`) with `provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason` (no `fallback_from_slug`; `studioFallback: true` alone does not trigger this pre-invocation path).
   - *Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):* When an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED` (and a Studio API key is configured):
     - Strictly read-only, side-effect-free roles (`isStrictlyReadOnlyRole`: `piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio`, attaching explicit provenance (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`).
     - Effectful, delegating, shell-verifying, or desktop roles (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) **never** blindly replay on Studio; they fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint`.

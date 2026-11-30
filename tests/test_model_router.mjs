@@ -440,6 +440,46 @@ test("resolveForProvider handles agy, google-ai-studio, and auto fallback fail-c
     () => router.resolveForProvider("bobcat", { provider: "openai", apiKey: SECRET, env: {} }),
     UnknownProviderError
   );
+
+  // 'navi' requires isolated desktop/MCP execution and fails closed on Studio and auto pre-spawn fallback
+  assert.throws(
+    () => resolveStudioRoute("navi", { apiKey: SECRET, env: {}, disableConfigFile: true }),
+    (err) => err instanceof UnresolvedModelSlugError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () => router.resolveStudio("navi", { apiKey: SECRET, env: {}, disableConfigFile: true }),
+    (err) => err instanceof UnresolvedModelSlugError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () =>
+      resolveRouteForProvider("navi", {
+        provider: "google-ai-studio",
+        apiKey: SECRET,
+        env: {},
+        disableConfigFile: true,
+      }),
+    (err) => err instanceof UnresolvedModelSlugError && err.error === "STUDIO_ROLE_UNSUPPORTED"
+  );
+  assert.throws(
+    () =>
+      resolveRouteForProvider("navi", {
+        provider: "auto",
+        installedModels: [],
+        apiKey: SECRET,
+        env: {},
+        disableConfigFile: true,
+      }),
+    (err) => err instanceof UnresolvedModelSlugError && err.reason === "NOT_FOUND"
+  );
+  const naviAgyAuto = resolveRouteForProvider("navi", {
+    provider: "auto",
+    installedModels: NTG2_CATALOG,
+    apiKey: SECRET,
+    env: {},
+    disableConfigFile: true,
+  });
+  assert.equal(naviAgyAuto.provider, "agy");
+  assert.equal(naviAgyAuto.studioFallbackConfigured, false);
 });
 
 test("AuthorityExpansionError is strictly enforced under google-ai-studio and auto providers", () => {

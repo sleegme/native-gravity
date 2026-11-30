@@ -10,11 +10,13 @@ import {
   STUDIO_ENV_VARS,
   STUDIO_ROLE_DEFAULT_MODELS,
   STUDIO_ROLE_LIST,
+  STUDIO_UNSUPPORTED_ROLES,
   StudioConfigError,
   UnknownProviderError,
   VALID_PROVIDERS,
   getStudioCredentialStatus,
   hasStudioApiKey,
+  isStudioSupportedRole,
   loadStudioModelConfig,
   normalizeProvider,
   parseStudioModelsJson,
@@ -36,11 +38,13 @@ export {
   STUDIO_ENV_VARS,
   STUDIO_ROLE_DEFAULT_MODELS,
   STUDIO_ROLE_LIST,
+  STUDIO_UNSUPPORTED_ROLES,
   StudioConfigError,
   UnknownProviderError,
   VALID_PROVIDERS,
   getStudioCredentialStatus,
   hasStudioApiKey,
+  isStudioSupportedRole,
   loadStudioModelConfig,
   normalizeProvider,
   parseStudioModelsJson,
@@ -844,6 +848,17 @@ export function resolveStudioRoute(role, opts = {}) {
 
   assertNoAuthorityExpansion(normalized, opts);
 
+  if (!isStudioSupportedRole(normalized)) {
+    throw new UnresolvedModelSlugError(
+      safeRole,
+      redactStudioKey(
+        `Role "${normalized}" requires isolated desktop/MCP execution and is not supported on provider "${PROVIDER_STUDIO}".`,
+        opts
+      ),
+      { error: "STUDIO_ROLE_UNSUPPORTED", reason: "STUDIO_ROLE_UNSUPPORTED" }
+    );
+  }
+
   let studioOpts = opts;
   if (opts?.modelOverride !== undefined && opts?.modelOverride !== null) {
     const ov = opts.modelOverride;
@@ -908,7 +923,7 @@ function buildAgyProviderRoute(normalized, policy, opts, requestedProvider) {
     provenance: policy.provenance,
     authority,
     ...(requestedProvider === PROVIDER_AUTO
-      ? { studioFallbackConfigured: hasStudioApiKey(opts) }
+      ? { studioFallbackConfigured: isStudioSupportedRole(normalized) && hasStudioApiKey(opts) }
       : {}),
   });
 }
@@ -954,6 +969,7 @@ export function resolveRouteForProvider(role, opts = {}) {
       err.reason !== "EXCLUDED_MODEL" &&
       err.reason !== "INVALID_OVERRIDE" &&
       err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
+      isStudioSupportedRole(normalized) &&
       hasStudioApiKey(opts);
     if (!canFallback) {
       throw err;

@@ -59,11 +59,29 @@ export const STUDIO_ROLE_DEFAULT_MODELS = Object.freeze({
   puma: "gemini-2.5-flash-lite",
   zen: "gemini-2.5-pro",
   instinct: "gemini-2.5-pro",
-  navi: "gemini-2.5-flash",
 });
 
 /**
- * Ordered list of all 10 valid NTG roles for Google AI Studio model routing.
+ * NTG roles that require isolated desktop/MCP execution (`cu` MCP + private HOME)
+ * and therefore fail closed on the `google-ai-studio` provider until parity exists.
+ */
+export const STUDIO_UNSUPPORTED_ROLES = Object.freeze(["navi"]);
+
+/**
+ * Returns true iff `role` is supported on the `google-ai-studio` provider.
+ */
+export function isStudioSupportedRole(role) {
+  if (typeof role !== "string") return false;
+  const trimmed = role.trim().toLowerCase();
+  const normalized = trimmed === "strix_halo" ? "strix-halo" : trimmed;
+  if (!normalized || STUDIO_UNSUPPORTED_ROLES.includes(normalized)) {
+    return false;
+  }
+  return Object.prototype.hasOwnProperty.call(STUDIO_ROLE_DEFAULT_MODELS, normalized);
+}
+
+/**
+ * Ordered list of all valid NTG roles for Google AI Studio model routing.
  */
 export const STUDIO_ROLE_LIST = Object.freeze(Object.keys(STUDIO_ROLE_DEFAULT_MODELS));
 
@@ -90,7 +108,7 @@ export class StudioConfigError extends Error {
     }
     this.name = "StudioConfigError";
     this.ok = false;
-    this.error = "INVALID_STUDIO_CONFIG";
+    this.error = typeof details?.error === "string" ? details.error : "INVALID_STUDIO_CONFIG";
     this.reason = typeof details?.reason === "string" ? details.reason : "INVALID_CONFIG";
     this.source = details?.source ?? null;
   }
@@ -117,6 +135,19 @@ function normalizeAndValidateRole(role, source = "role", opts = {}) {
   }
   const trimmed = role.trim().toLowerCase();
   const normalized = trimmed === "strix_halo" ? "strix-halo" : trimmed;
+  if (STUDIO_UNSUPPORTED_ROLES.includes(normalized)) {
+    throw new StudioConfigError(
+      redactStudioKey(
+        `Role "${normalized}" requires isolated desktop/MCP execution (private HOME + cu MCP) and is not supported on the google-ai-studio provider.`,
+        opts
+      ),
+      {
+        reason: "STUDIO_ROLE_UNSUPPORTED",
+        error: "STUDIO_ROLE_UNSUPPORTED",
+        source: safeSource,
+      }
+    );
+  }
   if (!Object.prototype.hasOwnProperty.call(STUDIO_ROLE_DEFAULT_MODELS, normalized)) {
     throw new StudioConfigError(
       redactStudioKey(`Unknown NTG role: "${role}".`, opts),

@@ -45,7 +45,7 @@ import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
   AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
   ROLE_POLICY_TABLE, UnresolvedModelSlugError, VALID_PROVIDERS,
-  assertNoAuthorityExpansion, invoke, isStrictlyReadOnlyRole, loadNativeRoleBody, ModelRouter,
+  assertNoAuthorityExpansion, invoke, isStrictlyReadOnlyRole, isStudioSupportedRole, loadNativeRoleBody, ModelRouter,
   normalizeProvider, normalizeStudioUsage, parseResponseEnvelope, parseResponsePacket,
   realAgyRefusalUnderNodeTest, redactStudioKey, resolveProvider, resolveSlug,
   resolveStudioRoute, hasStudioApiKey, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
@@ -347,7 +347,7 @@ function isEligiblePreSpawnStudioFallbackError(err, normalizedRole) {
   ) {
     return false;
   }
-  return Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole);
+  return isStudioSupportedRole(normalizedRole) && Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalizedRole);
 }
 
 function attachStateAwareHandoff(err, role, { hasStudioKey, studioModel }) {
