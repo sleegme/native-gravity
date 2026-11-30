@@ -1,6 +1,6 @@
 {
   "package_name": "native-gravity",
-  "version": "2.1.2",
+  "version": "2.2.0",
   "registry_404_observation": "npm package 'native-gravity' unclaimed (404 Not Found) observed on registry.npmjs.org on 2026-11-05 pre-lane; network_at_test_time=false",
   "npm_pack_dry_run_files": [
     "LICENSE",
@@ -30,6 +30,7 @@
     "scripts/coverage.mjs",
     "scripts/dag-view.mjs",
     "scripts/events.mjs",
+    "scripts/graph-pane.mjs",
     "scripts/hook-snap.mjs",
     "scripts/install.ps1",
     "scripts/install.sh",
@@ -49,6 +50,7 @@
     "scripts/snap-common.mjs",
     "scripts/spine.mjs",
     "scripts/state-snap.mjs",
+    "scripts/studio-runner.mjs",
     "scripts/telemetry.mjs",
     "skills/ntg/SKILL.md",
     "skills/qa-artifact-consistency.md",
@@ -59,6 +61,8 @@
     "src/core/lightweight-log.mjs",
     "src/core/lock-manager.mjs",
     "src/core/model-router.mjs",
+    "src/core/studio-config.mjs",
+    "src/core/studio-tool-adapter.mjs",
     "src/core/v1-compat.mjs",
     "src/harness/context-digest.mjs",
     "src/harness/index.mjs",

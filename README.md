@@ -17,6 +17,7 @@ Simply describe a task with `/ntg <task>`. Steamroller automatically classifies 
 - **Capability vs. authority separation:** Dynamic model routing (`ModelRouter` in `src/core/model-router.mjs`) optimizes model capability without ever granting extra shell, write, delegation, or verification permissions. Tasks unsuitable for `3.8 Flash Low` (`Jaguar`/`Puma`) reroute cleanly to `Bobcat` or `Bulldozer`.
 - **Universal safety guard & observation-first telemetry:** `hooks/shell-safety-guard.py` enforces mutation and privilege boundaries across both `run_command` and file tools, while `hooks/telemetry-guard.py` replaces hard per-turn count blocks with observation-first loop detection.
 - **Durable crash recovery & tactical/material replanning:** `LedgerKernel` tracks owner-token locks, re-validates stale verdicts whenever `plan_version` advances (both Tactical and Material replans), and preserves full 1.x `.ntg/ledger.json`, `plan.json`, and `plugin.json` compatibility (`src/core/v1-compat.mjs`).
+- **Google AI Studio provider & safe quota failover:** Supports Antigravity (`agy`), direct Google AI Studio (`google-ai-studio` via `scripts/studio-runner.mjs`), and hybrid `auto` mode (`--provider <agy|google-ai-studio|auto>` / `NTG_PROVIDER`, default `agy`), with per-role model overrides (`src/core/studio-config.mjs`, `NTG_STUDIO_MODEL_<ROLE>`, `.ntg/studio-models.json`), `GOOGLE_AI_STUDIO_API_KEY` (or `GOOGLE_API_KEY`) redaction, `ROLE_AUTHORITY_TABLE`-filtered guarded tool calls (`src/core/studio-tool-adapter.mjs` + `hooks/shell-safety-guard.py`), and transparent AGY quota failover for read-only roles (`piledriver`, `strix-halo`, `jaguar`, `instinct`) while effectful/delegating roles fail closed with state-aware handoff.
 
 ## Installation
 
@@ -65,11 +66,11 @@ bunx native-gravity
 ```
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.1.2/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.sh | sh
 ```
 
 ```powershell
-irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.1.2/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.ps1 | iex
 ```
 
 `ntg update` upgrades any existing install (npm, Bun, curl, or irm) to the latest release and prints the old -> new version.
@@ -89,5 +90,7 @@ Enter `/ntg` in an `agy` session:
 ```text
 /ntg graph
 ```
+
+To route via direct Google AI Studio or hybrid AGY-with-failover mode, pass `--provider <agy|google-ai-studio|auto>` or set `NTG_PROVIDER` (default `agy`) along with `GOOGLE_AI_STUDIO_API_KEY=...` (see [docs/usage.md](docs/usage.md) for per-role model mapping and failover behavior).
 
 See [docs/usage.md](docs/usage.md) for detailed usage instructions, [docs/architecture.md](docs/architecture.md) for the Season 2 architecture overview, and [docs/status.md](docs/status.md) for current verification records.

@@ -748,3 +748,149 @@ test('run, resume, and --help support and forward --piledriver <auto|always|neve
     'never',
   ]);
 });
+
+test('--help documents --provider and commands forward --provider <agy|google-ai-studio|auto> accurately', () => {
+  const helpOut = [];
+  const helpCode = runNtgCommand(['--help'], {
+    stdout: { write: (chunk) => helpOut.push(chunk) },
+  });
+  assert.equal(helpCode, 0);
+  assert.match(helpOut.join(''), /--provider <agy\|google-ai-studio\|auto>/);
+
+  // init forwards --provider <val>
+  const initCalls = [];
+  const initCode = runNtgCommand(['init', '--plan', 'p.json', '--provider', 'google-ai-studio'], {
+    vnextScript: '/stub/ntg-vnext.mjs',
+    stdio: 'pipe',
+    spawnSync: (_cmd, args, opts) => {
+      initCalls.push({ args, env: opts.env });
+      return { status: 0 };
+    },
+  });
+  assert.equal(initCode, 0);
+  assert.deepEqual(initCalls[0].args.slice(1), [
+    'init',
+    '--ledger',
+    DEFAULT_LEDGER,
+    '--plan',
+    'p.json',
+    '--provider',
+    'google-ai-studio',
+  ]);
+
+  // run forwards --provider=auto
+  const runCalls = [];
+  const runCode = runNtgCommand(['run', '--provider=auto', '--track', 'S'], {
+    vnextScript: '/stub/ntg-vnext.mjs',
+    stdio: 'pipe',
+    spawnSync: (_cmd, args, opts) => {
+      runCalls.push({ args, env: opts.env });
+      return { status: 0 };
+    },
+  });
+  assert.equal(runCode, 0);
+  assert.deepEqual(runCalls[0].args.slice(1), [
+    'run',
+    '--ledger',
+    DEFAULT_LEDGER,
+    '--provider',
+    'auto',
+    '--track',
+    'S',
+  ]);
+
+  // review forwards --provider
+  const reviewCalls = [];
+  const reviewCode = runNtgCommand(['review', '--provider', 'google-ai-studio', '--milestone', 'm1'], {
+    vnextScript: '/stub/ntg-vnext.mjs',
+    stdio: 'pipe',
+    spawnSync: (_cmd, args, opts) => {
+      reviewCalls.push({ args, env: opts.env });
+      return { status: 0 };
+    },
+  });
+  assert.equal(reviewCode, 0);
+  assert.deepEqual(reviewCalls[0].args.slice(1), [
+    'review',
+    '--ledger',
+    DEFAULT_LEDGER,
+    '--provider',
+    'google-ai-studio',
+    '--milestone',
+    'm1',
+  ]);
+
+  // resume forwards --provider on the run step only (status stays unchanged)
+  const resumeCalls = [];
+  const resumeCode = runNtgCommand(['resume', '--provider', 'google-ai-studio'], {
+    vnextScript: '/stub/ntg-vnext.mjs',
+    stdio: 'pipe',
+    spawnSync: (_cmd, args, opts) => {
+      resumeCalls.push({ args, env: opts.env });
+      return { status: 0 };
+    },
+  });
+  assert.equal(resumeCode, 0);
+  assert.equal(resumeCalls.length, 2);
+  assert.deepEqual(resumeCalls[0].args.slice(1), ['status', '--ledger', DEFAULT_LEDGER]);
+  assert.deepEqual(resumeCalls[1].args.slice(1), [
+    'run',
+    '--ledger',
+    DEFAULT_LEDGER,
+    '--all',
+    '--provider',
+    'google-ai-studio',
+  ]);
+
+  // graph does NOT pass --provider to dag-view
+  const graphCalls = [];
+  const graphCode = runNtgCommand(['graph', '--provider', 'google-ai-studio', '--once'], {
+    dagScript: '/stub/dag-view.mjs',
+    stdio: 'pipe',
+    isTTY: false,
+    spawnSync: (_cmd, args) => {
+      graphCalls.push(args);
+      return { status: 0 };
+    },
+  });
+  assert.equal(graphCode, 0);
+  assert.deepEqual(graphCalls[0].slice(1), ['--ledger', DEFAULT_LEDGER]);
+});
+
+test('--provider fails closed on missing or invalid value (redacting API key) and preserves default argv + NTG_PROVIDER env when omitted', () => {
+  const secret = 'AIzaSyCmdSecret+Key=4242';
+  const missingErr = [];
+  const missingCode = runNtgCommand(['run', '--provider'], {
+    stderr: { write: (chunk) => missingErr.push(chunk) },
+    stdio: 'pipe',
+    spawnSync: () => { throw new Error('spawn must not run on missing --provider'); },
+  });
+  assert.equal(missingCode, 1);
+  assert.match(missingErr.join(''), /--provider requires a value/);
+
+  const invalidErr = [];
+  const invalidCode = runNtgCommand(['run', '--provider', `bad-${secret}`], {
+    stderr: { write: (chunk) => invalidErr.push(chunk) },
+    env: { GOOGLE_AI_STUDIO_API_KEY: secret },
+    stdio: 'pipe',
+    spawnSync: () => { throw new Error('spawn must not run on invalid --provider'); },
+  });
+  assert.equal(invalidCode, 1);
+  assert.match(invalidErr.join(''), /Unknown provider/);
+  assert.equal(invalidErr.join('').includes(secret), false, 'API key must be redacted from stderr');
+
+  // Omitting --provider preserves exact argv without injecting --provider and forwards NTG_PROVIDER via env
+  const envCalls = [];
+  const envCode = runNtgCommand(['run', '--track', 'S'], {
+    vnextScript: '/stub/ntg-vnext.mjs',
+    env: { NTG_PROVIDER: 'google-ai-studio' },
+    stdio: 'pipe',
+    spawnSync: (_cmd, args, opts) => {
+      envCalls.push({ args, env: opts.env });
+      return { status: 0 };
+    },
+  });
+  assert.equal(envCode, 0);
+  assert.deepEqual(envCalls[0].args.slice(1), ['run', '--ledger', DEFAULT_LEDGER, '--track', 'S']);
+  assert.equal(envCalls[0].env.NTG_PROVIDER, 'google-ai-studio');
+});

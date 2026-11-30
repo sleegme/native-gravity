@@ -37,14 +37,29 @@ import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { SteamrollerController, recommendNeedsAlt } from '../src/runtime/steamroller-controller.mjs';
+import {
+  attachStateAwareHandoff,
+  createDeadlineTimeoutError,
+  invokeNativeSpecialist,
+  isEligiblePreSpawnStudioFallbackError,
+  safeStudioModelForRole,
+} from '../src/runtime/native-specialist.mjs';
 import { TrackRunner, computePlanningInputDigest, normalizePiledriverMode } from '../src/runtime/track-runner.mjs';
 import { createEventLog, makeEvent } from './events.mjs';
 import { AuthoritativeLedger, computeUsageRollup } from './ledger.mjs';
 import { countProbeHits, MAX_PROBE_HITS } from './coverage.mjs';
 import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
-import { invoke, loadNativeRoleBody, ModelRouter, parseResponseEnvelope, parseResponsePacket,
-  realAgyRefusalUnderNodeTest, resolveSlug, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
-  argonQuotaBreakerState, tripArgonQuotaBreaker, isArgonSlug, formatDurationKo } from './runner.mjs';
+import {
+  AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
+  UnresolvedModelSlugError, VALID_PROVIDERS,
+  assertNoAuthorityExpansion, invoke, isStudioSupportedRole, loadNativeRoleBody, ModelRouter,
+  normalizeProvider, normalizeStudioUsage, parseResponseEnvelope, parseResponsePacket,
+  realAgyRefusalUnderNodeTest, redactStudioKey, resolveProvider, resolveSlug,
+  resolveStudioRoute, hasStudioApiKey, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
+  argonQuotaBreakerState, tripArgonQuotaBreaker, isArgonSlug, formatDurationKo,
+} from './runner.mjs';
+import { isDelegationAllowed } from '../src/core/studio-tool-adapter.mjs';
+import { invokeStudio } from './studio-runner.mjs';
 import { createInterface } from 'node:readline';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
 import { reportIssueCli } from './report-issue.mjs';
@@ -102,13 +117,14 @@ export function resolveInvocationTimeoutMs(role, opts = {}) {
 
 const USAGE = 'usage: ntg-vnext <init|plan|run|replan|tactical-replan|recover|alt|status|review|navi> --ledger PATH [options]';
 
-function parseArgs(argv) {
+function parseArgs(argv, env = process.env) {
   const [command, ...rest] = argv;
   const opts = {
     command,
     all: false,
     escalate: false,
     track: null,
+    provider: null,
     piledriver: null,
     requirePlanningDecision: false,
     planningDecision: null,
@@ -120,6 +136,10 @@ function parseArgs(argv) {
     if (arg === '--all') { opts.all = true; continue; }
     if (arg === '--escalate') { opts.escalate = true; continue; }
     if (arg === '--require-planning-decision') { opts.requirePlanningDecision = true; continue; }
+    if (arg.startsWith('--provider=')) {
+      opts.provider = arg.slice('--provider='.length);
+      continue;
+    }
     const key = {
       '--ledger': 'ledger',
       '--plan': 'plan',
@@ -128,6 +148,7 @@ function parseArgs(argv) {
       '--evidence': 'evidence',
       '--timeout': 'timeout',
       '--track': 'track',
+      '--provider': 'provider',
       '--piledriver': 'piledriver',
       '--planning-decision': 'planningDecision',
       '--planning-decision-digest': 'planningDecisionDigest',
@@ -142,6 +163,15 @@ function parseArgs(argv) {
     const t = String(opts.track).trim().toUpperCase();
     if (!['L', 'S', 'M'].includes(t)) throw new Error(`--track must be L, S, or M\n${USAGE}`);
     opts.track = t;
+  }
+  if (opts.provider !== null) {
+    try {
+      opts.provider = normalizeProvider(opts.provider, { required: true, env });
+    } catch (err) {
+      throw new Error(
+        `--provider must be one of ${VALID_PROVIDERS.join(', ')}: ${redactStudioKey(err.message, { env })}\n${USAGE}`
+      );
+    }
   }
   if (opts.piledriver !== null) {
     try {
@@ -160,20 +190,10 @@ function parseArgs(argv) {
   return opts;
 }
 
-/**
- * Fail closed (#135 B3): a Zen packet is authority only when the AGY envelope
- * passes the runner's authoritative check (SUCCESS, no denied actions, string
- * response) and the inner packet carries an explicit GO or NO-GO verdict.
- */
-export function parseZenEnvelope(stdout) {
-  const envelope = parseResponseEnvelope(stdout, { role: 'zen' });
-  if (!envelope.ok) {
-    throw new Error(`zen envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ''}${envelope.denied_actions ? ` ${JSON.stringify(envelope.denied_actions)}` : ''}`);
-  }
+function parseZenPacketText(response, observedUsage) {
   let packet;
-  try { packet = JSON.parse(envelope.response); } catch (error) {
+  try { packet = JSON.parse(response); } catch (error) {
     const invalidResponse = new Error(`zen response is not a JSON packet: ${error.message}`);
-    const response = envelope.response;
     const start = response.indexOf('{');
     const end = response.lastIndexOf('}');
     if (start === -1 || end < start) throw invalidResponse;
@@ -242,22 +262,54 @@ export function parseZenEnvelope(stdout) {
   if (!packet || typeof packet !== 'object' || (packet.verdict !== 'GO' && packet.verdict !== 'NO-GO')) {
     throw new Error('zen packet has no explicit GO or NO-GO verdict');
   }
-  // Accounting comes only from the AGY envelope; a usage field inside the
+  // Accounting comes only from the provider envelope; a usage field inside the
   // model-authored packet is not observed provider usage.
   delete packet.usage;
-  if (envelope.usage !== undefined) {
-    packet.usage = envelope.usage;
+  if (observedUsage !== undefined) {
+    packet.usage = observedUsage;
   }
   return packet;
+}
+
+/**
+ * Fail closed (#135 B3): a Zen packet is authority only when the AGY envelope
+ * passes the runner's authoritative check (SUCCESS, no denied actions, string
+ * response) and the inner packet carries an explicit GO or NO-GO verdict.
+ */
+export function parseZenEnvelope(stdout, redactOpts = undefined) {
+  const envelope = parseResponseEnvelope(stdout, { role: 'zen' });
+  if (!envelope.ok) {
+    const rawMsg = `zen envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ''}${envelope.denied_actions ? ` ${JSON.stringify(envelope.denied_actions)}` : ''}`;
+    throw new Error(redactOpts ? redactStudioKey(rawMsg, redactOpts) : redactStudioKey(rawMsg));
+  }
+  return parseZenPacketText(envelope.response, envelope.usage);
 }
 
 /**
  * Resolves Zen's exact slug from the frozen ROLE_POLICY_TABLE against the
  * installed agy surface. NTG_ZEN_MODEL pins a slug explicitly instead.
  */
-export function resolveZenModel({ agyPath = process.env.AGY_PATH || 'agy', installedModels } = {}) {
-  if (process.env.NTG_ZEN_MODEL) return process.env.NTG_ZEN_MODEL;
-  return resolveSlug(ZEN_ROLE, { agyPath, installedModels });
+export function resolveZenModel({ agyPath: explicitAgyPath, installedModels, ...rest } = {}) {
+  assertNoAuthorityExpansion(ZEN_ROLE, rest);
+  const pinned =
+    rest.env && Object.prototype.hasOwnProperty.call(rest.env, 'NTG_ZEN_MODEL')
+      ? rest.env.NTG_ZEN_MODEL
+      : process.env.NTG_ZEN_MODEL;
+  if (pinned !== undefined && pinned !== '') {
+    if (typeof pinned !== 'string' || !pinned.trim()) {
+      throw new UnresolvedModelSlugError(
+        ZEN_ROLE,
+        'NTG_ZEN_MODEL cannot be whitespace-only',
+        { reason: 'INVALID_OVERRIDE' }
+      );
+    }
+    return pinned.trim();
+  }
+  return resolveSlug(ZEN_ROLE, {
+    ...rest,
+    ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+    installedModels,
+  });
 }
 
 /**
@@ -287,10 +339,55 @@ export class ZenReviewPendingError extends Error {
  * never falls back. When that Argon fallback pool is also exhausted (or the
  * run-scoped Argon breaker is already tripped), the review stops pending
  * instead of degrading to a cheaper model.
+ *
+ * When provider is 'google-ai-studio', invokes Zen via `invokeStudio` with the
+ * guarded tool adapter (`hooks/shell-safety-guard.py` + `hooks/zen-shell-guard.py`)
+ * and returns a Promise. When provider is 'agy' (default), executes synchronously.
  */
-export function nativeZen(request, { agyPath = process.env.AGY_PATH || 'agy', cwd = process.cwd(), timeout = 600000, installedModels } = {}) {
+export function nativeZen(request, opts = {}) {
+  const {
+    agyPath: explicitAgyPath,
+    cwd = process.cwd(),
+    installedModels,
+    provider,
+    studioFallback = false,
+    apiKey,
+    fetchImpl,
+    env: customEnv,
+    enableTools,
+    maxToolTurns,
+    studioModel,
+    modelOverride,
+    roleBodyDir,
+    commandTimeoutMs,
+    guardTimeoutMs,
+    shellSafetyGuardPath,
+    zenShellGuardPath,
+    pythonBin,
+    delegateHandler,
+    delegationChain,
+    maxDelegationDepth,
+  } = opts;
   const startTime = Date.now();
-  let slug = resolveZenModel({ agyPath, installedModels });
+  const hasExplicitTimeout = typeof opts.timeout === 'number' && Number.isFinite(opts.timeout);
+  const hasExplicitDeadline = typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs);
+  const timeout = hasExplicitTimeout
+    ? opts.timeout
+    : hasExplicitDeadline
+      ? Math.max(0, opts.deadlineMs - startTime)
+      : 600000;
+  const deadlineMs = hasExplicitDeadline
+    ? hasExplicitTimeout
+      ? Math.min(opts.deadlineMs, startTime + opts.timeout)
+      : opts.deadlineMs
+    : startTime + timeout;
+  const effectiveEnv =
+    customEnv && typeof customEnv === 'object' ? { ...process.env, ...customEnv } : process.env;
+  const redactOpts = { apiKey, env: effectiveEnv };
+  const redact = (text) => redactStudioKey(text, redactOpts);
+  const resolvedProvider = resolveProvider({ provider, env: effectiveEnv });
+  const studioFallbackEnabled = resolvedProvider === PROVIDER_AUTO || studioFallback === true;
+
   const instruction = 'Independently verify the candidate against its milestone contract. '
     + 'Return only a bare JSON object with milestone_id, plan_version and result_ref echoed unchanged, '
     + 'verdict (GO or NO-GO), verification_evidence (non-empty array naming each acceptance '
@@ -299,30 +396,159 @@ export function nativeZen(request, { agyPath = process.env.AGY_PATH || 'agy', cw
     + 'repair_needs (non-empty string). When the request contract carries '
     + 'coverage_sites, check the candidate coverage_table rows against them; '
     + 'still search beyond the table. Request:\n' + JSON.stringify(request);
-  const prompt = `${loadNativeRoleBody(ZEN_ROLE)}\n\n${instruction}`;
+
+  const invokeZenViaStudio = async (fallbackMeta = null) => {
+    const studioRoute = resolveStudioRoute(ZEN_ROLE, {
+      ...opts,
+      studioModel,
+      modelOverride,
+      env: effectiveEnv,
+      apiKey,
+    });
+    const res = await invokeStudio(
+      ZEN_ROLE,
+      { task: instruction },
+      {
+        model: studioRoute.model,
+        enableTools: enableTools ?? true,
+        cwd,
+        ...(hasExplicitTimeout ? { timeout: opts.timeout } : {}),
+        deadlineMs,
+        env: effectiveEnv,
+        apiKey,
+        fetchImpl,
+        maxToolTurns,
+        roleBodyDir,
+        commandTimeoutMs,
+        guardTimeoutMs,
+        shellSafetyGuardPath,
+        zenShellGuardPath,
+        pythonBin,
+        delegateHandler,
+        delegationChain,
+        maxDelegationDepth,
+      }
+    );
+    if (!res.ok) {
+      const err = new Error(
+        redact(`zen studio invocation failed: ${res.error}${res.message ? `: ${res.message}` : ''}`)
+      );
+      err.error = res.error;
+      err.provider = PROVIDER_STUDIO;
+      throw err;
+    }
+    const packet = parseZenPacketText(res.response, normalizeStudioUsage(res.usage));
+    packet.duration_ms = Math.max(0, Date.now() - startTime);
+    packet.slug = studioRoute.model;
+    packet.provider = PROVIDER_STUDIO;
+    if (fallbackMeta) {
+      Object.assign(packet, fallbackMeta);
+    }
+    return packet;
+  };
+
+  if (resolvedProvider === PROVIDER_STUDIO) {
+    return invokeZenViaStudio();
+  }
+
+  const remainingMs = () => deadlineMs - Date.now();
+  if (installedModels === undefined) {
+    const refusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
+    if (refusal) {
+      throw new Error(refusal.message);
+    }
+  }
+
+  let slug;
+  try {
+    const discoveryRem = remainingMs();
+    if (discoveryRem <= 0) {
+      throw createDeadlineTimeoutError(ZEN_ROLE);
+    }
+    slug = resolveZenModel({
+      ...opts,
+      ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+      installedModels,
+      timeout: Math.max(1, discoveryRem),
+    });
+  } catch (err) {
+    if (
+      resolvedProvider === PROVIDER_AUTO &&
+      isEligiblePreSpawnStudioFallbackError(err, ZEN_ROLE) &&
+      hasStudioApiKey(redactOpts)
+    ) {
+      if (remainingMs() <= 0) {
+        throw createDeadlineTimeoutError(ZEN_ROLE);
+      }
+      return invokeZenViaStudio({
+        fallback_from: PROVIDER_AGY,
+        fallback_reason: err.reason || err.error || 'UNRESOLVED_MODEL_SLUG',
+      });
+    }
+    throw err;
+  }
+  const spawnRefusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
+  if (spawnRefusal) {
+    throw new Error(spawnRefusal.message);
+  }
+  const agyBin = explicitAgyPath || process.env.AGY_PATH || 'agy';
+  const prompt = `${loadNativeRoleBody(ZEN_ROLE, { roleBodyDir, env: effectiveEnv })}\n\n${instruction}`;
   const args = [
     '--model', slug,
     '--output-format', 'json', '--dangerously-skip-permissions', '-p', prompt,
   ];
   // Zen is independent of the execution tree; inject NTG_ACTIVE_ROLE=zen (#201 A4)
   // so shell-safety-guard and zen-shell-guard enforce non-mutation across all tools.
-  const env = { ...process.env, NTG_ACTIVE_ROLE: 'zen' };
+  const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: 'zen' };
   // Stage 0: Zen's verification test runs never launch live models either.
   if (process.env.NTG_LIVE_TESTS !== '1') env.SKIP_LIVE_TESTS = '1';
-  const spawnZen = () => spawnSync(agyPath, args, { cwd, env, encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 20 * 1024 * 1024 });
+  const spawnZen = () => {
+    const rem = remainingMs();
+    if (rem <= 0) {
+      return { error: createDeadlineTimeoutError(ZEN_ROLE), status: null, stdout: '', stderr: '' };
+    }
+    return spawnSync(agyBin, args, {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: Math.max(1, rem),
+      killSignal: 'SIGKILL',
+      maxBuffer: 20 * 1024 * 1024,
+    });
+  };
+  const buildZenPendingError = () => {
+    const err = new ZenReviewPendingError();
+    if (studioFallbackEnabled) {
+      const hasStudioKey = hasStudioApiKey(redactOpts);
+      const studioModelCandidate = hasStudioKey
+        ? safeStudioModelForRole(ZEN_ROLE, { studioModel, modelOverride, env: effectiveEnv, apiKey })
+        : null;
+      attachStateAwareHandoff(err, ZEN_ROLE, { hasStudioKey, studioModel: studioModelCandidate });
+    }
+    return err;
+  };
   let r = spawnZen();
   if (!r.error && r.status !== 0 && QUOTA_EXHAUSTED_RE.test(`${r.stderr}\n${r.stdout}`)) {
-    if (process.env.NTG_ZEN_MODEL) {
+    if (effectiveEnv.NTG_ZEN_MODEL) {
       // Pinned slug: never falls back. A pinned Argon slug still trips the
       // breaker so later Argon seats in this run fail fast (§4).
       if (isArgonSlug(slug)) {
         tripArgonQuotaBreaker({ seat: ZEN_ROLE, slug, text: `${r.stderr}\n${r.stdout}` });
-        throw new ZenReviewPendingError();
+        throw buildZenPendingError();
       }
     } else {
-      const fallback = resolveSlug(ZEN_ROLE, { agyPath, installedModels, quotaFallback: true });
+      const fallbackRem = remainingMs();
+      if (fallbackRem <= 0) {
+        throw createDeadlineTimeoutError(ZEN_ROLE);
+      }
+      const fallback = resolveSlug(ZEN_ROLE, {
+        ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+        installedModels,
+        quotaFallback: true,
+        timeout: Math.max(1, fallbackRem),
+      });
       // Breaker already tripped by an earlier Argon seat: no extra failing call.
-      if (argonBreakerBlocksSlug(fallback)) throw new ZenReviewPendingError();
+      if (argonBreakerBlocksSlug(fallback)) throw buildZenPendingError();
       process.stderr.write(`ntg-vnext: zen model ${slug} is out of quota; retrying on ${fallback}\n`);
       slug = fallback;
       args[args.indexOf('--model') + 1] = slug;
@@ -331,15 +557,41 @@ export function nativeZen(request, { agyPath = process.env.AGY_PATH || 'agy', cw
         const fallbackOutput = `${r.stderr}\n${r.stdout}`;
         if (isArgonSlug(fallback) && QUOTA_EXHAUSTED_RE.test(fallbackOutput)) {
           tripArgonQuotaBreaker({ seat: ZEN_ROLE, slug: fallback, text: fallbackOutput });
-          throw new ZenReviewPendingError();
+          throw buildZenPendingError();
         }
       }
     }
   }
   const duration_ms = Math.max(0, Date.now() - startTime);
   if (r.error) throw r.error;
-  if (r.status !== 0) throw new Error(`zen invocation exited ${r.status}: ${(r.stderr || '').slice(-500)}`);
-  const packet = parseZenEnvelope(r.stdout);
+  if (r.status !== 0) {
+    const err = new Error(`zen invocation exited ${r.status}: ${redact(r.stderr || '').slice(-500)}`);
+    if (studioFallbackEnabled && QUOTA_EXHAUSTED_RE.test(`${r.stderr || ''}\n${r.stdout || ''}`)) {
+      const hasStudioKey = hasStudioApiKey(redactOpts);
+      const studioModelCandidate = hasStudioKey
+        ? safeStudioModelForRole(ZEN_ROLE, { studioModel, modelOverride, env: effectiveEnv, apiKey })
+        : null;
+      attachStateAwareHandoff(err, ZEN_ROLE, { hasStudioKey, studioModel: studioModelCandidate });
+    }
+    throw err;
+  }
+  let packet;
+  try {
+    packet = parseZenEnvelope(r.stdout, redactOpts);
+  } catch (err) {
+    if (
+      studioFallbackEnabled &&
+      QUOTA_EXHAUSTED_RE.test(r.stdout || '') &&
+      /^zen envelope rejected:/i.test(String(err?.message ?? ''))
+    ) {
+      const hasStudioKey = hasStudioApiKey(redactOpts);
+      const studioModelCandidate = hasStudioKey
+        ? safeStudioModelForRole(ZEN_ROLE, { studioModel, modelOverride, env: effectiveEnv, apiKey })
+        : null;
+      attachStateAwareHandoff(err, ZEN_ROLE, { hasStudioKey, studioModel: studioModelCandidate });
+    }
+    throw err;
+  }
   packet.duration_ms = duration_ms;
   packet.slug = slug;
   return packet;
@@ -348,75 +600,13 @@ export function nativeZen(request, { agyPath = process.env.AGY_PATH || 'agy', cw
 /**
  * Native specialist invocation for direct workers (Bobcat, Jaguar, Puma) and
  * cross-caller Strix Halo review when running live without injected test adapters.
+ *
+ * Executes synchronously on the default 'agy' provider. Returns a Promise when
+ * 'google-ai-studio' is selected explicitly or when a strictly read-only specialist
+ * (`strix-halo`, `jaguar`) transparently fails over on AGY quota exhaustion.
  */
-export function nativeSpecialist(role, slice, { agyPath: explicitAgyPath, cwd = process.cwd(), timeout = 600000, installedModels, escalate = false } = {}) {
-  const normalizedRole = typeof role === 'string' && role.trim().toLowerCase() === 'strix_halo'
-    ? 'strix-halo'
-    : String(role || '').trim().toLowerCase();
-  const refusal = realAgyRefusalUnderNodeTest(explicitAgyPath);
-  if (refusal) {
-    throw new Error(refusal.message);
-  }
-  const agyPath = explicitAgyPath || process.env.AGY_PATH || 'agy';
-  const startTime = Date.now();
-  const shouldEscalate = normalizedRole === 'strix-halo'
-    ? Boolean(
-      escalate
-      || slice?.escalate
-      || slice?.high_risk
-      || (typeof slice?.review_attempt === 'number' && slice.review_attempt >= 2)
-      || slice?.previous_verdict === 'REVISE'
-    )
-    : Boolean(escalate);
-  const slug = resolveSlug(normalizedRole, { agyPath, installedModels, ...(shouldEscalate ? { escalate: true } : {}) });
-  const instruction = normalizedRole === 'strix-halo'
-    ? 'Review the candidate deliverable against the acceptance criteria and return only a bare JSON '
-      + 'Halo review packet with caller, candidate_id_or_run_id, reviewed_diff_digest, '
-      + 'acceptance_criteria_digest, plan_version, evidence_basis, verdict (ACCEPT, REVISE, or ESCALATE), and findings. Request:\n'
-      + JSON.stringify(slice)
-    : ['jaguar', 'puma'].includes(normalizedRole)
-      ? `Execute only the bounded ${normalizedRole} assignment and return only a bare JSON `
-        + `result packet (status: READY|BLOCKED|REROUTE_REQUIRED, ${normalizedRole === 'jaguar' ? 'facts' : 'changes_made'}). Assignment:\n`
-        + JSON.stringify(slice)
-      : `Execute only the bounded ${normalizedRole} assignment and return only a bare JSON `
-        + 'result packet (including status, changes_made or facts, and verification_evidence). Assignment:\n'
-        + JSON.stringify(slice);
-  const prompt = `${loadNativeRoleBody(normalizedRole)}\n\n${instruction}`;
-  const args = [
-    '--model', slug,
-    '--output-format', 'json', '--dangerously-skip-permissions', '-p', prompt,
-  ];
-  const env = { ...process.env, NTG_ACTIVE_ROLE: normalizedRole };
-  if (process.env.NTG_LIVE_TESTS !== '1') env.SKIP_LIVE_TESTS = '1';
-  const r = spawnSync(agyPath, args, {
-    cwd,
-    env,
-    encoding: 'utf8',
-    timeout,
-    killSignal: 'SIGKILL',
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  const duration_ms = Math.max(0, Date.now() - startTime);
-  if (r.error) throw r.error;
-  if (r.status !== 0) {
-    throw new Error(`${normalizedRole} invocation exited ${r.status}: ${(r.stderr || '').slice(-500)}`);
-  }
-  const envelope = parseResponseEnvelope(r.stdout, { role: normalizedRole, slug });
-  if (!envelope.ok) {
-    throw new Error(
-      `${normalizedRole} envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ''}`
-    );
-  }
-  const parsed = parseResponsePacket(envelope);
-  if (!parsed.ok) {
-    throw new Error(`${normalizedRole} response is not a JSON packet: ${parsed.error}`);
-  }
-  const packet = { ...parsed.packet };
-  delete packet.usage;
-  if (envelope.usage !== undefined) packet.usage = envelope.usage;
-  packet.duration_ms = duration_ms;
-  packet.slug = slug;
-  return packet;
+export function nativeSpecialist(role, slice, opts = {}) {
+  return invokeNativeSpecialist(role, slice, opts);
 }
 
 function nextEligible(state) {
@@ -538,7 +728,7 @@ export function terminateOrphanedExecutors(deadPid, ledgerPath) {
 }
 
 export async function main(argv, deps = {}) {
-  const opts = parseArgs(argv);
+  const opts = parseArgs(argv, deps.env ?? process.env);
   if (opts.command !== 'recover') {
     // Mark every executor this supervisor spawns so a later recover can find
     // and terminate it if this process dies (inherited via the runner's env).
@@ -562,13 +752,37 @@ export async function main(argv, deps = {}) {
   }
 
   const getLedger = () => AuthoritativeLedger.getInstance(opts.ledger);
+  const effectiveEnv = deps.env ?? process.env;
+  const redactVnext = (text, extraOpts = {}) =>
+    redactStudioKey(text, {
+      apiKey: extraOpts.apiKey ?? deps.runnerOptions?.apiKey,
+      env: extraOpts.env ?? effectiveEnv,
+    });
+  const explicitProvider =
+    opts.provider ??
+    deps.provider ??
+    deps.runnerOptions?.provider ??
+    (effectiveEnv.NTG_PROVIDER !== undefined && effectiveEnv.NTG_PROVIDER !== ''
+      ? effectiveEnv.NTG_PROVIDER
+      : undefined);
+  const resolvedProvider = resolveProvider({
+    provider: explicitProvider,
+    env: effectiveEnv,
+  });
+
   // Stage 0: without an explicit --timeout / NTG_RUNNER_TIMEOUT_S, each role
   // invocation takes its ROLE_TIMEOUT_S default at the call sites below.
-  const spineRunnerOptions = { ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}), ...deps.runnerOptions };
+  const spineRunnerOptions = {
+    ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
+    ...deps.runnerOptions,
+    ...(explicitProvider !== undefined ? { provider: resolvedProvider } : {}),
+    ...(deps.env && !deps.runnerOptions?.env ? { env: deps.env } : {}),
+  };
   const roleTimeoutMs = role => resolveInvocationTimeoutMs(role, opts);
 
   let ledgerOpen = false;
   let controller;
+  let hostStudioDelegateHandler = deps.runnerOptions?.delegateHandler;
 
   // Display-only GUI event stream (#175): one events.jsonl line beside the
   // ledger per runner-dispatched role invocation start/end. Best-effort: an
@@ -599,17 +813,38 @@ export async function main(argv, deps = {}) {
       milestoneId = controller?.state?.current_milestone ?? null;
     }
 
+    const mergedOptions = { ...spineRunnerOptions, ...(runnerOptions || {}) };
+    const callEnv = mergedOptions.env ?? effectiveEnv;
+    const callProvider = resolveProvider({
+      provider: mergedOptions.provider ?? resolvedProvider,
+      env: callEnv,
+    });
+    const discoveryRem = typeof mergedOptions.deadlineMs === 'number' && Number.isFinite(mergedOptions.deadlineMs)
+      ? mergedOptions.deadlineMs - Date.now()
+      : null;
     let slug = null;
     try {
-      slug = resolveSlug(role, runnerOptions);
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(role, { ...mergedOptions, env: callEnv }).model;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug = resolveSlug(role, {
+          ...mergedOptions,
+          ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+        });
+      }
     } catch {}
 
     await emitEvent({ role, milestone: milestoneId, event: 'start' });
 
     const baseInvokeRole = deps.invokeRole ?? invoke;
-    const effectiveRunnerOptions = runnerOptions.timeout === undefined
-      ? { ...runnerOptions, timeout: roleTimeoutMs(role) }
-      : runnerOptions;
+    const hasCallerDeadlineOnly =
+      runnerOptions?.deadlineMs !== undefined &&
+      runnerOptions?.timeout === undefined &&
+      opts.timeoutMs === undefined;
+    const effectiveRunnerOptions =
+      mergedOptions.timeout === undefined && !hasCallerDeadlineOnly
+        ? { ...mergedOptions, timeout: roleTimeoutMs(role) }
+        : mergedOptions;
     let result;
     try {
       result = await baseInvokeRole(role, packet, effectiveRunnerOptions);
@@ -618,7 +853,7 @@ export async function main(argv, deps = {}) {
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
         verifyLedgerIntegrity(opts.ledger, {
-          role, milestoneId, invocationError: String(error?.message ?? error),
+          role, milestoneId, invocationError: redactVnext(String(error?.message ?? error), mergedOptions),
         });
       }
       const elapsed = Math.max(0, Date.now() - startTime);
@@ -711,17 +946,45 @@ export async function main(argv, deps = {}) {
     return result;
   };
 
-  const wrappedInvokeZen = async (request) => {
+  const wrappedInvokeZen = async (request, zenOpts = {}) => {
     const startTime = Date.now();
     const milestoneId = request?.milestone_id ?? request?.run_id ?? (ledgerOpen ? controller?.state?.current_milestone : null) ?? null;
+    const zenCallOpts = zenOpts && typeof zenOpts === 'object' && !Array.isArray(zenOpts) ? zenOpts : {};
+    const hasCallerDeadlineOnly =
+      zenCallOpts.deadlineMs !== undefined &&
+      zenCallOpts.timeout === undefined &&
+      opts.timeoutMs === undefined;
+    const mergedZenOpts = {
+      ...(hasCallerDeadlineOnly ? {} : { timeout: roleTimeoutMs(ZEN_ROLE) }),
+      ...spineRunnerOptions,
+      ...zenCallOpts,
+    };
+    const callEnv = mergedZenOpts.env ?? effectiveEnv;
+    const callProvider = resolveProvider({
+      provider: mergedZenOpts.provider ?? resolvedProvider,
+      env: callEnv,
+    });
+    const discoveryRem = typeof mergedZenOpts.deadlineMs === 'number' && Number.isFinite(mergedZenOpts.deadlineMs)
+      ? mergedZenOpts.deadlineMs - Date.now()
+      : null;
     let slug = null;
     try {
-      slug = resolveZenModel();
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(ZEN_ROLE, { ...mergedZenOpts, env: callEnv }).model;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug = resolveZenModel({
+          ...mergedZenOpts,
+          env: callEnv,
+          ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+        });
+      }
     } catch {}
 
     await emitEvent({ role: 'zen', milestone: milestoneId, event: 'start' });
 
-    const baseInvokeZen = deps.invokeZen ?? (req => nativeZen(req, { timeout: roleTimeoutMs(ZEN_ROLE) }));
+    const baseInvokeZen = deps.invokeZen
+      ? (req) => deps.invokeZen(req, zenCallOpts)
+      : (req) => nativeZen(req, mergedZenOpts);
     let verdict;
     try {
       verdict = await baseInvokeZen(request);
@@ -730,7 +993,7 @@ export async function main(argv, deps = {}) {
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
         verifyLedgerIntegrity(opts.ledger, {
-          role: 'zen', milestoneId, invocationError: String(error?.message ?? error),
+          role: 'zen', milestoneId, invocationError: redactVnext(String(error?.message ?? error)),
         });
       }
       const elapsed = Math.max(0, Date.now() - startTime);
@@ -799,9 +1062,26 @@ export async function main(argv, deps = {}) {
     const startTime = Date.now();
     const milestoneId = slice?.milestone_id ?? slice?.milestoneId ?? (ledgerOpen ? controller?.state?.current_milestone : null) ?? null;
     const specialistOptions = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const callEnv = specialistOptions.env ?? spineRunnerOptions.env ?? effectiveEnv;
+    const callProvider = resolveProvider({
+      provider: specialistOptions.provider ?? spineRunnerOptions.provider ?? resolvedProvider,
+      env: callEnv,
+    });
+    const mergedSpecialistOpts = { ...spineRunnerOptions, ...specialistOptions };
+    const discoveryRem = typeof mergedSpecialistOpts.deadlineMs === 'number' && Number.isFinite(mergedSpecialistOpts.deadlineMs)
+      ? mergedSpecialistOpts.deadlineMs - Date.now()
+      : null;
     let slug = specialistOptions.slug ?? slice?.slug ?? null;
     try {
-      slug = resolveSlug(role, specialistOptions) ?? slug;
+      if (callProvider === PROVIDER_STUDIO) {
+        slug = resolveStudioRoute(role, { ...mergedSpecialistOpts, env: callEnv }).model ?? slug;
+      } else if (discoveryRem === null || discoveryRem > 0) {
+        slug =
+          resolveSlug(role, {
+            ...mergedSpecialistOpts,
+            ...(discoveryRem !== null ? { timeout: Math.max(1, discoveryRem) } : {}),
+          }) ?? slug;
+      }
     } catch {}
 
     await emitEvent({ role, milestone: milestoneId, event: 'start' });
@@ -819,11 +1099,14 @@ export async function main(argv, deps = {}) {
         };
     try {
       if (deps.invokeSpecialist) {
-        result = await deps.invokeSpecialist(role, slice, specialistOptions);
+        const forwardedOptions = explicitProvider !== undefined && specialistOptions.provider === undefined
+          ? { ...specialistOptions, provider: resolvedProvider }
+          : specialistOptions;
+        result = await deps.invokeSpecialist(role, slice, forwardedOptions);
       } else if (deps.invokeRole) {
         result = await deps.invokeRole(role, rolePacket, { timeout: roleTimeoutMs(role), ...spineRunnerOptions, ...specialistOptions });
       } else if (['strix-halo', 'bobcat', 'jaguar', 'puma'].includes(normalizedRole)) {
-        result = nativeSpecialist(normalizedRole, slice, {
+        result = await nativeSpecialist(normalizedRole, slice, {
           timeout: roleTimeoutMs(normalizedRole),
           ...spineRunnerOptions,
           ...specialistOptions,
@@ -836,7 +1119,7 @@ export async function main(argv, deps = {}) {
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
         verifyLedgerIntegrity(opts.ledger, {
-          role, milestoneId, invocationError: String(error?.message ?? error),
+          role, milestoneId, invocationError: redactVnext(String(error?.message ?? error), specialistOptions),
         });
       }
       const elapsed = Math.max(0, Date.now() - startTime);
@@ -918,7 +1201,72 @@ export async function main(argv, deps = {}) {
     return result;
   };
 
-  const effectiveEnv = deps.env ?? process.env;
+  if (typeof hostStudioDelegateHandler !== 'function') {
+    hostStudioDelegateHandler = async ({
+      callerRole,
+      targetRole,
+      task,
+      packet: childPacket,
+      escalate,
+      cwd: childCwd,
+      deadlineMs,
+      timeoutMs,
+      delegationChain,
+      maxDelegationDepth,
+      env: childEnv,
+    }) => {
+      if (!isDelegationAllowed(callerRole, targetRole)) {
+        const err = new Error(`Role "${callerRole}" is not authorized to delegate to "${targetRole}".`);
+        err.error = 'DELEGATION_TARGET_DENIED';
+        throw err;
+      }
+      const remaining = typeof deadlineMs === 'number' && Number.isFinite(deadlineMs)
+        ? Math.max(1, deadlineMs - Date.now())
+        : timeoutMs;
+      const sharedChildOpts = {
+        provider: PROVIDER_STUDIO,
+        ...(childCwd ? { cwd: childCwd } : {}),
+        ...(remaining !== undefined ? { timeout: remaining } : {}),
+        ...(typeof deadlineMs === 'number' ? { deadlineMs } : {}),
+        ...(escalate ? { escalate: true } : {}),
+        ...(Array.isArray(delegationChain) ? { delegationChain } : {}),
+        ...(typeof maxDelegationDepth === 'number' ? { maxDelegationDepth } : {}),
+        ...(childEnv ? { env: childEnv } : {}),
+        delegateHandler: hostStudioDelegateHandler,
+      };
+      if (targetRole === ZEN_ROLE) {
+        return wrappedInvokeZen(
+          {
+            ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+            task,
+          },
+          sharedChildOpts
+        );
+      }
+      if (['strix-halo', 'bobcat', 'jaguar', 'puma'].includes(targetRole)) {
+        return wrappedInvokeSpecialist(
+          targetRole,
+          {
+            ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+            task,
+          },
+          sharedChildOpts
+        );
+      }
+      return wrappedInvokeRole(
+        targetRole,
+        {
+          ...(childPacket && typeof childPacket === 'object' ? childPacket : {}),
+          task,
+        },
+        sharedChildOpts
+      );
+    };
+    if (spineRunnerOptions.delegateHandler === undefined) {
+      spineRunnerOptions.delegateHandler = hostStudioDelegateHandler;
+    }
+  }
+
   const resolvedPlanningDecisionValue =
     opts.planningDecision ?? effectiveEnv.NTG_PLANNING_DECISION ?? null;
   const resolvedPlanningDecision = resolvedPlanningDecisionValue
@@ -946,7 +1294,12 @@ export async function main(argv, deps = {}) {
   controller = new SteamrollerController({
     ledgerPath: opts.ledger,
     lightweightLogPath: deps.lightweightLogPath ?? join(dirname(resolve(opts.ledger)), 'lightweight-runs.jsonl'),
-    modelRouter: new ModelRouter(deps.runnerOptions ?? {}),
+    modelRouter: new ModelRouter({
+      ...(deps.runnerOptions ?? {}),
+      ...(explicitProvider !== undefined ? { provider: resolvedProvider } : {}),
+      ...(deps.env && !deps.runnerOptions?.env ? { env: deps.env } : {}),
+    }),
+    ...(explicitProvider !== undefined ? { provider: resolvedProvider } : {}),
     invokeRole: wrappedInvokeRole,
     invokeSpecialist: wrappedInvokeSpecialist,
     invokeZen: wrappedInvokeZen,
@@ -998,6 +1351,7 @@ export async function main(argv, deps = {}) {
       planVersion,
       highRiskEscalation: Boolean(opts.escalate),
       piledriverMode: resolvedPiledriverMode,
+      ...(explicitProvider !== undefined ? { provider: resolvedProvider } : {}),
       ...(typeof deps.reviewPlanningAdvice === 'function' ? { reviewPlanningAdvice: deps.reviewPlanningAdvice } : {}),
       ...(resolvedPlanningDecision ? { planningDecision: resolvedPlanningDecision } : {}),
       requirePlanningDecision: resolvedRequirePlanningDecision,
@@ -1228,7 +1582,7 @@ export async function runCli(argv, io = {}) {
   } catch (err) {
     error = err;
     exitCode = 1;
-    stderr.write(`ntg-vnext: ${err?.message ?? err}\n`);
+    stderr.write(`ntg-vnext: ${redactStudioKey(String(err?.message ?? err), { env })}\n`);
   }
 
   const isProblem = error !== null || exitCode !== 0;

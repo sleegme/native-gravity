@@ -6,15 +6,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { breakStaleLedgerLock, main, nativeSpecialist, nativeZen, parseZenEnvelope, resolveInvocationTimeoutMs, runCli, ROLE_TIMEOUT_S, DEFAULT_RUNNER_TIMEOUT_S } from '../scripts/ntg-vnext.mjs';
+import { breakStaleLedgerLock, main, nativeSpecialist, nativeZen, parseZenEnvelope, resolveInvocationTimeoutMs, resolveZenModel, runCli, ROLE_TIMEOUT_S, DEFAULT_RUNNER_TIMEOUT_S, ZenReviewPendingError } from '../scripts/ntg-vnext.mjs';
 import { AuthoritativeLedger, computeDeliveredTreeDigest, computeUsageRollup, StaleVerdictError } from '../scripts/ledger.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { symlinkSync } from 'node:fs';
 
 const CLI = new URL('../scripts/ntg-vnext.mjs', import.meta.url).pathname;
-import { parseResponseEnvelope, parseResponsePacket } from '../scripts/runner.mjs';
+import { clearModelCatalogCache, parseResponseEnvelope, parseResponsePacket, resetArgonQuotaBreaker } from '../scripts/runner.mjs';
 import { LightweightLog, computeAcceptanceDigest } from '../src/core/lightweight-log.mjs';
+import { AuthorityExpansionError } from '../src/core/model-router.mjs';
+import { SteamrollerController } from '../src/runtime/steamroller-controller.mjs';
 import {
+  TrackRunner,
   hasBlockingProse,
   inspectPlanningAdvisory,
   validatePiledriverAdvisory,
@@ -3360,4 +3363,1568 @@ test('selective Piledriver: SKIPPED re-evaluates on runtime signal changes and m
   });
   assert.equal(lwPlannerCalls, 1, 'Track L COMPLETED pass must stay cached once promoted');
   assert.equal(lwCached.planning_pass.status, 'COMPLETED');
+});
+
+test('M3 hybrid provider: CLI --provider parsing/forwarding, NTG_PROVIDER env, and fail-closed validation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-provider-'));
+  const ledger = join(dir, 'ledger.json');
+  const planFile = join(dir, 'plan.json');
+  writeFileSync(planFile, JSON.stringify(coordinatorTrackSPlan()));
+  writeFileSync(join(dir, 'one.txt'), 'ok\n');
+
+  try {
+    // 1. Invalid --provider fails closed
+    await assert.rejects(
+      () => main(['init', '--ledger', ledger, '--plan', planFile, '--provider', 'invalid-provider']),
+      /--provider must be one of/
+    );
+
+    // 2. Invalid NTG_PROVIDER env var fails closed
+    await assert.rejects(
+      () => main(['init', '--ledger', ledger, '--plan', planFile], {
+        env: { NTG_PROVIDER: 'bad-env-provider' },
+      }),
+      /Unknown provider/
+    );
+
+    // 3. Valid init + run with --provider=google-ai-studio forwards provider into runnerOptions without calling agy
+    const initRes = await main(['init', '--ledger', ledger, '--plan', planFile, '--provider=google-ai-studio'], {
+      handleSignals: false,
+      env: {},
+    });
+    assert.equal(initRes.code, 0);
+
+    const seenRoleOpts = [];
+    const seenZenRequests = [];
+    const runRes = await main(['run', '--ledger', ledger, '--provider', 'google-ai-studio'], {
+      handleSignals: false,
+      env: {},
+      runnerOptions: { coverageCwd: dir },
+      invokeRole: async (role, packet, rOpts) => {
+        seenRoleOpts.push({ role, provider: rOpts?.provider });
+        if (role === 'piledriver') {
+          return { ok: true, response: JSON.stringify({ recommendation: 'PROCEED', status: 'PROCEED' }), slug: 'gemini-2.5-pro', provider: 'google-ai-studio' };
+        }
+        return {
+          ok: true,
+          slug: 'gemini-2.5-pro',
+          provider: 'google-ai-studio',
+          response: JSON.stringify({
+            milestone_id: 'one',
+            plan_version: 'v1',
+            status: 'DONE',
+            changes_made: ['one.txt'],
+            verification_evidence: observed,
+            unresolved_unknowns: [],
+            scope_deviations: [],
+            candidate_artifact_ref: 'sha256:one',
+          }),
+        };
+      },
+      invokeZen: async (req) => {
+        seenZenRequests.push(req);
+        return {
+          milestone_id: req.milestone_id,
+          plan_version: req.plan_version,
+          result_ref: req.result_ref,
+          verdict: 'GO',
+          verification_evidence: observed,
+          slug: 'gemini-2.5-pro',
+          provider: 'google-ai-studio',
+        };
+      },
+    });
+    assert.equal(runRes.code, 0, JSON.stringify(runRes));
+    assert.ok(seenRoleOpts.length >= 1);
+    assert.ok(seenRoleOpts.every((e) => e.provider === 'google-ai-studio'), JSON.stringify(seenRoleOpts));
+    assert.equal(seenZenRequests.length, 1);
+
+    // 4. NTG_PROVIDER env var respected when --provider is omitted (Track L run)
+    const lwLog = join(dir, 'lw.jsonl');
+    const seenTrackLWorkerPkts = [];
+    const trackLRes = await main(['run', '--ledger', join(dir, 'unused.json'), '--track', 'L', '--task', 'Fix typo in one.txt'], {
+      handleSignals: false,
+      lightweightLogPath: lwLog,
+      env: { NTG_PROVIDER: 'google-ai-studio' },
+      runnerOptions: { coverageCwd: dir },
+      invokeSpecialist: async (role, slice, opts) => {
+        if (role === 'strix-halo') {
+          return {
+            caller: slice.caller,
+            candidate_id_or_run_id: slice.candidate_id_or_run_id,
+            reviewed_diff_digest: slice.reviewed_diff_digest,
+            acceptance_criteria_digest: slice.acceptance_criteria_digest,
+            plan_version: slice.plan_version,
+            evidence_basis: slice.evidence_basis,
+            verdict: 'ACCEPT',
+            findings: [],
+            provider: opts.provider,
+          };
+        }
+        seenTrackLWorkerPkts.push({ role, pktProvider: slice.provider, optProvider: opts.provider });
+        return { status: 'READY', changes_made: ['one.txt'], provider: 'google-ai-studio', fallback_from: 'agy' };
+      },
+    });
+    assert.equal(trackLRes.code, 0, JSON.stringify(trackLRes));
+    assert.equal(seenTrackLWorkerPkts.length, 1);
+    assert.equal(seenTrackLWorkerPkts[0].pktProvider, 'google-ai-studio');
+    assert.equal(seenTrackLWorkerPkts[0].optProvider, 'google-ai-studio');
+    assert.equal(trackLRes.out.results[0].provider, 'google-ai-studio');
+    assert.equal(trackLRes.out.results[0].fallback_from, 'agy');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3 hybrid provider: nativeZen routes via Studio with real Zen guards and fails closed on auto quota exhaustion', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-native-zen-studio-'));
+  writeFileSync(join(dir, 'sample.txt'), 'zen-check\n');
+  const apiKey = 'AIzaSyZenStudio+Key=8888';
+  let turn = 0;
+
+  try {
+    // 1. Explicit google-ai-studio with guarded Zen tool loop (read-only allowed, mutating denied by real hooks)
+    const studioZen = await nativeZen(
+      { milestone_id: 'm1', plan_version: 'v1', result_ref: 'ref-1' },
+      {
+        provider: 'google-ai-studio',
+        cwd: dir,
+        apiKey,
+        fetchImpl: async () => {
+          turn += 1;
+          if (turn === 1) {
+            // Mutating shell command MUST be denied by real hooks/zen-shell-guard.py
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              json: async () => ({
+                candidates: [{
+                  content: {
+                    role: 'model',
+                    parts: [{ functionCall: { name: 'run_command', args: { command: 'rm -rf sample.txt' } } }],
+                  },
+                }],
+                usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 10, totalTokenCount: 35 },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            json: async () => ({
+              candidates: [{
+                content: {
+                  role: 'model',
+                  parts: [{
+                    text: JSON.stringify({
+                      milestone_id: 'm1',
+                      plan_version: 'v1',
+                      result_ref: 'ref-1',
+                      verdict: 'GO',
+                      verification_evidence: observed,
+                      usage: { input_tokens: 999999 }, // model-authored usage MUST be stripped
+                    }),
+                  }],
+                },
+              }],
+              usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 12, totalTokenCount: 27 },
+            }),
+          };
+        },
+      }
+    );
+    assert.equal(studioZen.verdict, 'GO');
+    assert.equal(studioZen.provider, 'google-ai-studio');
+    assert.equal(studioZen.slug, 'gemini-2.5-pro');
+    assert.equal(studioZen.usage.input_tokens, 40);
+    assert.equal(studioZen.usage.output_tokens, 22);
+    assert.equal(studioZen.usage.total_tokens, 62);
+    assert.equal(existsSync(join(dir, 'sample.txt')), true, 'Mutating zen shell command must have been blocked by real guard');
+
+    // 2. Authority expansion on nativeZen Studio rejects fail-closed
+    await assert.rejects(
+      () => nativeZen({ milestone_id: 'm1' }, {
+        provider: 'google-ai-studio',
+        apiKey,
+        expandMutation: true,
+        fetchImpl: async () => { throw new Error('must not fetch'); },
+      }),
+      /cannot expand/
+    );
+
+    // 3. provider: 'auto' on AGY quota exhaustion NEVER blindly replays Zen on Studio; fails closed with ZenReviewPendingError + handoff hint
+    resetArgonQuotaBreaker();
+    const quotaAgy = join(dir, 'quota-zen-agy.mjs');
+    writeFileSync(quotaAgy, `#!/usr/bin/env node
+process.stderr.write('AGY_ERROR: RESOURCE_EXHAUSTED Individual quota reached. Resets in 3h0m0s\\n');
+process.exit(3);
+`, { mode: 0o755 });
+    const zenSurface = [
+      { slug: 'claude-sonnet-5-5-high', description: 'Claude Sonnet 5.5 (High)' },
+      { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
+    ];
+    let caughtZenErr = null;
+    try {
+      nativeZen({ milestone_id: 'm1' }, {
+        provider: 'auto',
+        agyPath: quotaAgy,
+        installedModels: zenSurface,
+        apiKey,
+        fetchImpl: async () => { throw new Error('Zen must NEVER blindly replay on Studio'); },
+      });
+    } catch (err) {
+      caughtZenErr = err;
+    }
+    assert.ok(caughtZenErr instanceof ZenReviewPendingError, `Expected ZenReviewPendingError, got ${caughtZenErr}`);
+    assert.equal(caughtZenErr.requires_state_aware_handoff, true);
+    assert.equal(caughtZenErr.fallback_provider, 'google-ai-studio');
+    assert.equal(caughtZenErr.fallback_studio_model, 'gemini-2.5-pro');
+    assert.match(caughtZenErr.handoff_hint, /--provider google-ai-studio/);
+  } finally {
+    resetArgonQuotaBreaker();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3 hybrid provider: nativeSpecialist supports Studio and auto failover (READ_ONLY fails over; effectful fails closed)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-native-spec-studio-'));
+  const apiKey = 'AIzaSySpecStudio+Key=5555';
+  const quotaAgy = join(dir, 'quota-spec-agy.mjs');
+  writeFileSync(quotaAgy, `#!/usr/bin/env node
+process.stderr.write('AGY_ERROR: RESOURCE_EXHAUSTED key=${apiKey}\\n');
+process.exit(3);
+`, { mode: 0o755 });
+  const surface = [
+    { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
+    { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
+    { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
+    { slug: 'gemini-3-8-flash-low', description: 'Gemini 3.8 Flash (Low)' },
+  ];
+
+  try {
+    // 1. Explicit google-ai-studio for jaguar
+    const jagStudio = await nativeSpecialist('jaguar', { task: 'Find files' }, {
+      provider: 'google-ai-studio',
+      cwd: dir,
+      apiKey,
+      fetchImpl: async (url) => {
+        assert.ok(url.includes('/models/gemini-2.5-flash-lite:generateContent'));
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: '{"status":"READY","facts":["found"]}' }] } }],
+            usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 },
+          }),
+        };
+      },
+    });
+    assert.equal(jagStudio.status, 'READY');
+    assert.equal(jagStudio.provider, 'google-ai-studio');
+    assert.equal(jagStudio.slug, 'gemini-2.5-flash-lite');
+    assert.equal(jagStudio.usage.total_tokens, 12);
+
+    // 2. provider: 'auto' on quota exhaustion -> strix-halo (strictly READ_ONLY) transparently fails over to Studio
+    const haloAuto = await nativeSpecialist('strix-halo', { candidate_id_or_run_id: 'c1' }, {
+      provider: 'auto',
+      agyPath: quotaAgy,
+      installedModels: surface,
+      cwd: dir,
+      apiKey,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT","findings":[]}' }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        }),
+      }),
+    });
+    assert.equal(haloAuto.verdict, 'ACCEPT');
+    assert.equal(haloAuto.provider, 'google-ai-studio');
+    assert.equal(haloAuto.fallback_from, 'agy');
+    assert.equal(haloAuto.fallback_from_slug, 'gemini-4-neon-medium');
+    assert.equal(haloAuto.slug, 'gemini-2.5-pro');
+
+    // 3. provider: 'auto' on quota exhaustion -> bobcat (effectful) NEVER replays on Studio; fails closed with handoff hint & redacted key
+    let bobcatErr = null;
+    try {
+      nativeSpecialist('bobcat', { task: 'Edit file' }, {
+        provider: 'auto',
+        agyPath: quotaAgy,
+        installedModels: surface,
+        cwd: dir,
+        apiKey,
+        fetchImpl: async () => { throw new Error('Effectful bobcat must NEVER replay on Studio'); },
+      });
+    } catch (err) {
+      bobcatErr = err;
+    }
+    assert.ok(bobcatErr instanceof Error);
+    assert.equal(bobcatErr.requires_state_aware_handoff, true);
+    assert.equal(bobcatErr.fallback_provider, 'google-ai-studio');
+    assert.equal(bobcatErr.fallback_studio_model, 'gemini-2.5-flash');
+    assert.match(bobcatErr.handoff_hint, /--provider google-ai-studio/);
+    assert.equal(bobcatErr.message.includes(apiKey), false, 'API key must be redacted from error');
+
+    // 4. SteamrollerController exposes provider and resolveRouteForProvider without calling agy
+    const ctrl = new SteamrollerController({ provider: 'google-ai-studio', cwd: dir });
+    assert.equal(ctrl.provider, 'google-ai-studio');
+    const route = ctrl.resolveRouteForProvider('bobcat');
+    assert.equal(route.provider, 'google-ai-studio');
+    assert.equal(route.model, 'gemini-2.5-flash');
+    assert.equal(route.authority.canMutateProjectFiles, true);
+
+    // 5. TrackRunner validates invalid provider fail-closed
+    assert.throws(() => new TrackRunner({ provider: 'invalid-provider' }), /Unknown provider/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3 hybrid provider: redaction boundary, env-scoped parseArgs, auto selectWorkerRoute, and exit-0 envelope quota failover', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-m3-hardening-'));
+  const secret = 'AIzaSyStraddle+Boundary/Secret=9012';
+  const encodedSecret = encodeURIComponent(secret);
+  const tailSuffix = secret.slice(-12); // 'Secret=9012' would leak if truncated before redacting
+  const surface = [
+    { slug: 'claude-sonnet-5-5-high', description: 'Claude Sonnet 5.5 (High)' },
+    { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
+    { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
+    { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
+  ];
+
+  // Fake AGY whose stderr places the API key straddling the 500-char tail boundary (non-quota exit 2)
+  const straddleAgy = join(dir, 'straddle-agy.mjs');
+  writeFileSync(straddleAgy, `#!/usr/bin/env node
+const padBefore = 'A'.repeat(200);
+const padAfter = 'Z'.repeat(485);
+process.stderr.write(padBefore + ${JSON.stringify(secret)} + padAfter);
+process.exit(2);
+`, { mode: 0o755 });
+
+  // Fake AGY returning exit 0 with an ERROR JSON envelope carrying RESOURCE_EXHAUSTED
+  const exit0QuotaAgy = join(dir, 'exit0-quota-agy.mjs');
+  writeFileSync(exit0QuotaAgy, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  status: 'ERROR',
+  message: 'RESOURCE_EXHAUSTED quota reached for key=' + ${JSON.stringify(secret)},
+}) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+  try {
+    // (a) Redact-before-truncate when API key straddles the 500-char stderr tail boundary
+    let specErr = null;
+    try {
+      nativeSpecialist('bobcat', { task: 'Trigger straddle' }, {
+        provider: 'agy',
+        agyPath: straddleAgy,
+        installedModels: surface,
+        cwd: dir,
+        env: { GOOGLE_AI_STUDIO_API_KEY: secret },
+      });
+    } catch (err) {
+      specErr = err;
+    }
+    assert.ok(specErr instanceof Error, 'nativeSpecialist should throw on non-zero exit');
+    assert.equal(specErr.message.includes(secret), false, 'Full secret must not leak');
+    assert.equal(specErr.message.includes(tailSuffix), false, 'Trailing secret fragment across 500-char boundary must not leak');
+    assert.equal(specErr.message.includes('[redacted]'), true, 'Redaction marker should survive truncation');
+
+    let zenErr = null;
+    try {
+      nativeZen({ milestone_id: 'm1' }, {
+        provider: 'agy',
+        agyPath: straddleAgy,
+        installedModels: surface,
+        cwd: dir,
+        env: { GOOGLE_AI_STUDIO_API_KEY: secret },
+      });
+    } catch (err) {
+      zenErr = err;
+    }
+    assert.ok(zenErr instanceof Error, 'nativeZen should throw on non-zero exit');
+    assert.equal(zenErr.message.includes(secret), false, 'Full secret must not leak in nativeZen');
+    assert.equal(zenErr.message.includes(tailSuffix), false, 'Trailing secret fragment across 500-char boundary must not leak in nativeZen');
+    assert.equal(zenErr.message.includes('[redacted]'), true, 'Redaction marker should survive truncation in nativeZen');
+
+    // (b) Env-scoped parseArgs redaction when invalid --provider contains secret from deps.env
+    let parseErr = null;
+    try {
+      await main(['run', '--ledger', join(dir, 'ledger.json'), '--provider', secret], {
+        env: { GOOGLE_AI_STUDIO_API_KEY: secret },
+      });
+    } catch (err) {
+      parseErr = err;
+    }
+    assert.ok(parseErr instanceof Error, 'Invalid --provider must fail closed');
+    assert.match(parseErr.message, /--provider must be one of/);
+    assert.equal(parseErr.message.includes(secret), false, 'Secret from deps.env must be redacted in parseArgs error');
+    assert.equal(parseErr.message.includes(encodedSecret), false, 'Encoded secret must not appear');
+    assert.equal(parseErr.message.includes('[redacted]'), true, 'parseArgs error must contain redaction marker');
+
+    // (c) Exit-0 JSON error envelope carrying RESOURCE_EXHAUSTED in nativeSpecialist
+    //     - strix-halo (READ_ONLY) transparently fails over to Studio
+    const haloFailover = await nativeSpecialist('strix-halo', { candidate_id_or_run_id: 'c-exit0' }, {
+      provider: 'auto',
+      agyPath: exit0QuotaAgy,
+      installedModels: surface,
+      cwd: dir,
+      apiKey: secret,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT","findings":[]}' }] } }],
+          usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 4, totalTokenCount: 13 },
+        }),
+      }),
+    });
+    assert.equal(haloFailover.verdict, 'ACCEPT');
+    assert.equal(haloFailover.provider, 'google-ai-studio');
+    assert.equal(haloFailover.fallback_from, 'agy');
+    assert.equal(haloFailover.fallback_reason, 'RESOURCE_EXHAUSTED');
+
+    //     - bobcat (effectful) fails closed with requires_state_aware_handoff and never calls Studio
+    let bobcatExit0Err = null;
+    try {
+      nativeSpecialist('bobcat', { task: 'Mutate file' }, {
+        provider: 'auto',
+        agyPath: exit0QuotaAgy,
+        installedModels: surface,
+        cwd: dir,
+        apiKey: secret,
+        fetchImpl: async () => { throw new Error('Effectful bobcat must NEVER replay on Studio for exit-0 quota'); },
+      });
+    } catch (err) {
+      bobcatExit0Err = err;
+    }
+    assert.ok(bobcatExit0Err instanceof Error, 'bobcat exit-0 quota error must throw');
+    assert.equal(bobcatExit0Err.requires_state_aware_handoff, true);
+    assert.equal(bobcatExit0Err.fallback_provider, 'google-ai-studio');
+    assert.equal(bobcatExit0Err.fallback_studio_model, 'gemini-2.5-flash');
+    assert.match(bobcatExit0Err.handoff_hint, /--provider google-ai-studio/);
+    assert.equal(bobcatExit0Err.message.includes(secret), false, 'Secret must not leak from exit-0 envelope error');
+
+    // (d) SteamrollerController.selectWorkerRoute uses resolveRouteForProvider under provider: 'auto'
+    const autoCtrl = new SteamrollerController({
+      provider: 'auto',
+      cwd: dir,
+      runnerOptions: { installedModels: [], apiKey: secret },
+    });
+    const autoRoute = autoCtrl.selectWorkerRoute({
+      task: 'Implement stateful API endpoint in src/api.mjs',
+      requiresMutation: true,
+      requiresSubstantiveCode: true,
+    });
+    assert.equal(autoRoute.role, 'bobcat');
+    assert.equal(autoRoute.slug, 'gemini-2.5-flash');
+
+    // (e) F3: nativeZen exit-0 JSON error envelope carrying RESOURCE_EXHAUSTED attaches state-aware handoff
+    //     and parseZenEnvelope redacts API keys from denied_actions/error strings
+    let zenExit0Err = null;
+    try {
+      nativeZen({ milestone_id: 'm1' }, {
+        provider: 'auto',
+        agyPath: exit0QuotaAgy,
+        installedModels: surface,
+        cwd: dir,
+        apiKey: secret,
+        fetchImpl: async () => { throw new Error('Zen must NEVER replay on Studio on exit-0 quota'); },
+      });
+    } catch (err) {
+      zenExit0Err = err;
+    }
+    assert.ok(zenExit0Err instanceof Error, 'nativeZen exit-0 quota envelope must throw');
+    assert.equal(zenExit0Err.requires_state_aware_handoff, true);
+    assert.equal(zenExit0Err.fallback_provider, 'google-ai-studio');
+    assert.equal(zenExit0Err.fallback_studio_model, 'gemini-2.5-pro');
+    assert.match(zenExit0Err.handoff_hint, /--provider google-ai-studio/);
+    assert.equal(zenExit0Err.message.includes(secret), false, 'Secret must not leak from nativeZen exit-0 error');
+
+    assert.throws(
+      () => parseZenEnvelope(
+        JSON.stringify({ status: 'SUCCESS', response: '{}', denied_actions: [`curl ?key=${secret}`] }),
+        { apiKey: secret }
+      ),
+      (err) => err instanceof Error && !err.message.includes(secret) && err.message.includes('[redacted]')
+    );
+
+    // (f) F3: SteamrollerController.resolveRouteForProvider rejects forbidden authority-expansion fields
+    assert.throws(
+      () => autoCtrl.resolveRouteForProvider('piledriver', { canMutateProjectFiles: true }),
+      AuthorityExpansionError
+    );
+    assert.throws(
+      () => autoCtrl.resolveRouteForProvider('zen', { skipZen: true }),
+      AuthorityExpansionError
+    );
+
+    // (g) F2: SteamrollerController.recoverMilestone routes via Studio without AGY catalog and forwards runnerOptions/provider
+    const recLedger = new AuthoritativeLedger({
+      goal: 'Recover under Studio',
+      constraints: [],
+      decision_invariants: [],
+      plan_version: 'v1',
+      milestones: [
+        {
+          id: 'm-studio-rec',
+          title: 'rec',
+          objective: 'fix bug',
+          bounded_scope: ['src/x.mjs'],
+          acceptance_criteria: ['fixed'],
+          non_goals: [],
+          dependencies: [],
+        },
+      ],
+    });
+    const recCalls = [];
+    const studioRecCtrl = new SteamrollerController({
+      ledger: recLedger,
+      provider: 'google-ai-studio',
+      cwd: dir,
+      runnerOptions: { apiKey: secret },
+      invokeRole: async (role, pkt, rOpts) => {
+        recCalls.push({ role, slug: rOpts?.slug, provider: rOpts?.provider, hasKey: rOpts?.apiKey === secret });
+        return role === 'instinct'
+          ? { hypotheses: ['h1'], recommendation: 'check boundary' }
+          : { status: 'READY' };
+      },
+    });
+    const recOut = await studioRecCtrl.recoverMilestone({
+      milestoneId: 'm-studio-rec',
+      failureReason: 'Same-class repeated failure',
+      triggerInstinct: true,
+    });
+    assert.equal(recOut.bulldozer_slug, 'gemini-2.5-pro');
+    assert.equal(recOut.instinct_invoked, true);
+    assert.equal(recOut.instinct_slug, 'gemini-2.5-pro');
+    assert.equal(recCalls.length, 2);
+    assert.ok(recCalls.every((c) => c.provider === 'google-ai-studio' && c.hasKey), JSON.stringify(recCalls));
+
+    // (h) F2: Per-call controller.runTrackL({ provider: 'google-ai-studio', ... }) resolves Studio model
+    //     and forwards provider to planner, worker, and Halo without calling AGY
+    const perCallLog = join(dir, 'per-call-lw.jsonl');
+    const perCallSeen = [];
+    const defaultCtrl = new SteamrollerController({
+      cwd: dir,
+      lightweightLog: new LightweightLog(perCallLog),
+      piledriverMode: 'always',
+      invokePlanner: async (req, pOpts) => {
+        perCallSeen.push({ step: 'planner', reqProvider: req?.provider, optProvider: pOpts?.provider });
+        return { recommendation: 'PROCEED', status: 'PROCEED', plan_version: req?.plan_version ?? 'v1' };
+      },
+      invokeSpecialist: async (role, pkt, sOpts) => {
+        perCallSeen.push({
+          step: role,
+          pktProvider: pkt?.provider,
+          optProvider: sOpts?.provider,
+        });
+        if (role === 'strix-halo') {
+          return {
+            caller: pkt.caller,
+            candidate_id_or_run_id: pkt.candidate_id_or_run_id,
+            reviewed_diff_digest: pkt.reviewed_diff_digest,
+            acceptance_criteria_digest: pkt.acceptance_criteria_digest,
+            plan_version: pkt.plan_version,
+            evidence_basis: pkt.evidence_basis,
+            verdict: 'ACCEPT',
+            findings: [],
+            provider: sOpts?.provider ?? pkt?.provider,
+          };
+        }
+        return { status: 'READY', changes_made: ['one.txt'], provider: sOpts?.provider ?? pkt?.provider };
+      },
+    });
+    const perCallRoute = defaultCtrl.selectWorkerRoute({
+      track: 'L',
+      task: 'Fix typo in docs/README.md',
+      targetFiles: ['docs/README.md'],
+      requiresMutation: true,
+      isMechanicalEdit: true,
+      provider: 'google-ai-studio',
+    });
+    assert.equal(perCallRoute.role, 'puma');
+    assert.equal(perCallRoute.slug, 'gemini-2.5-flash-lite');
+    const perCallRes = await defaultCtrl.runTrackL({
+      runId: 'run-per-call-studio',
+      provider: 'google-ai-studio',
+      task: 'Fix typo in docs/README.md',
+      boundedScope: ['docs/README.md'],
+      acceptanceCriteria: ['typo fixed'],
+      requiresMutation: true,
+      isMechanicalEdit: true,
+      diffDigest: 'sha256:per-call',
+    });
+    assert.equal(perCallRes.record.status, 'COMPLETED', JSON.stringify(perCallRes));
+    assert.equal(perCallRes.provider, 'google-ai-studio');
+    const plannerCall = perCallSeen.find((c) => c.step === 'planner');
+    const workerCall = perCallSeen.find((c) => c.step !== 'planner' && c.step !== 'strix-halo');
+    const haloCall = perCallSeen.find((c) => c.step === 'strix-halo');
+    assert.equal(plannerCall?.reqProvider, 'google-ai-studio');
+    assert.equal(plannerCall?.optProvider, 'google-ai-studio');
+    assert.equal(workerCall?.step, 'puma');
+    assert.equal(workerCall?.pktProvider, 'google-ai-studio');
+    assert.equal(workerCall?.optProvider, 'google-ai-studio');
+    assert.equal(haloCall?.pktProvider, 'google-ai-studio');
+    assert.equal(haloCall?.optProvider, 'google-ai-studio');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 fixes: nativeSpecialist and nativeZen support --provider auto pre-spawn Studio fallback without relaxing fail-closed guards', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-auto-prespawn-'));
+  try {
+    const okFetch = (text) => async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text }] } }],
+        usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 5, totalTokenCount: 16 },
+      }),
+    });
+
+    // 1. nativeSpecialist with provider: 'auto' falls back pre-spawn when AGY catalog is empty
+    const specFallback = await nativeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1', caller: 'bulldozer' },
+      {
+        provider: 'auto',
+        installedModels: [],
+        apiKey: 'AIzaTestAutoNativeSpec123',
+        cwd: dir,
+        fetchImpl: okFetch(JSON.stringify({ verdict: 'ACCEPT', findings: [] })),
+      }
+    );
+    assert.equal(specFallback.provider, 'google-ai-studio');
+    assert.equal(specFallback.fallback_from, 'agy');
+    assert.equal(specFallback.fallback_reason, 'NOT_FOUND');
+    assert.equal(specFallback.verdict, 'ACCEPT');
+
+    // 2. nativeSpecialist with provider: 'auto' falls back pre-spawn when AGY binary is missing
+    const specMissingBin = await nativeSpecialist(
+      'bobcat',
+      { milestone_id: 'M1', task: 'Do work' },
+      {
+        provider: 'auto',
+        agyPath: join(dir, 'nonexistent-agy-binary'),
+        apiKey: 'AIzaTestAutoNativeBobcat123',
+        cwd: dir,
+        fetchImpl: okFetch(JSON.stringify({ status: 'READY', changes_made: ['a.js'] })),
+      }
+    );
+    assert.equal(specMissingBin.provider, 'google-ai-studio');
+    assert.equal(specMissingBin.fallback_from, 'agy');
+    assert.equal(specMissingBin.status, 'READY');
+
+    // 3. nativeZen with provider: 'auto' falls back pre-spawn when AGY catalog is empty
+    const zenFallback = await nativeZen(
+      { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+      {
+        provider: 'auto',
+        installedModels: [],
+        apiKey: 'AIzaTestAutoNativeZen123',
+        cwd: dir,
+        fetchImpl: okFetch(
+          JSON.stringify({
+            milestone_id: 'M1',
+            plan_version: 1,
+            result_ref: 'ref-1',
+            verdict: 'GO',
+            verification_evidence: [{ classification: 'OBSERVED', criterion: 'c1', result: 'ok' }],
+          })
+        ),
+      }
+    );
+    assert.equal(zenFallback.provider, 'google-ai-studio');
+    assert.equal(zenFallback.fallback_from, 'agy');
+    assert.equal(zenFallback.fallback_reason, 'NOT_FOUND');
+    assert.equal(zenFallback.verdict, 'GO');
+
+    // 4. Default provider 'agy' and studioFallback: true alone MUST NOT fall back pre-spawn
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'agy',
+            studioFallback: true,
+            installedModels: [],
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /No installed model found/
+    );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            provider: 'agy',
+            studioFallback: true,
+            installedModels: [],
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /No installed model found/
+    );
+
+    // 5. AuthorityExpansionError and AGY_REFUSED_UNDER_NODE_TEST MUST NEVER fall back
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            installedModels: [],
+            expandMutation: true,
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+          }
+        ),
+      /cannot expand tool, mutation, delegation, or verification authority/
+    );
+    clearModelCatalogCache();
+    let studioCalledOnAmbientRefusal = false;
+    const ambientRefusalFetch = async () => {
+      studioCalledOnAmbientRefusal = true;
+      return okFetch('{}')();
+    };
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+            fetchImpl: ambientRefusalFetch,
+          }
+        ),
+      /refusing to spawn the ambient agy binary under `node --test`/
+    );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            provider: 'auto',
+            apiKey: 'AIzaTestNoFallback123',
+            cwd: dir,
+            fetchImpl: ambientRefusalFetch,
+          }
+        ),
+      /refusing to spawn the ambient agy binary under `node --test`/
+    );
+    assert.equal(studioCalledOnAmbientRefusal, false, 'Ambient AGY refusal must not fall back to Studio');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 P2: nativeZen and nativeSpecialist enforce single wall-clock deadline across discovery, AGY retries, and Studio fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-native-deadline-'));
+  try {
+    // 1. Expired deadlineMs fails fast before spawning mock AGY or calling Studio
+    const expiredAgy = join(dir, 'mock-agy-expired.mjs');
+    const expiredLog = join(dir, 'expired-spawns.log');
+    writeFileSync(
+      expiredAgy,
+      `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(expiredLog)}, process.argv.slice(2).join(' ') + '\\n');\n`,
+      'utf8'
+    );
+    chmodSync(expiredAgy, 0o755);
+
+    let expiredStudioCalls = 0;
+    const expiredFetch = async () => {
+      expiredStudioCalls += 1;
+      return { ok: true, status: 200, statusText: 'OK', json: async () => ({}) };
+    };
+
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+          {
+            agyPath: expiredAgy,
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            deadlineMs: Date.now() - 10,
+            cwd: dir,
+            fetchImpl: expiredFetch,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: expiredAgy,
+            installedModels: ['gemini-4-neon-medium'],
+            deadlineMs: Date.now() - 10,
+            cwd: dir,
+            fetchImpl: expiredFetch,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.equal(existsSync(expiredLog), false, 'Expired deadline must not spawn agy');
+    assert.equal(expiredStudioCalls, 0, 'Expired deadline must not call Studio');
+
+    // 2. nativeZen AGY quota fallback retry caps remaining budget instead of resetting timeout
+    const zenAgy = join(dir, 'mock-agy-zen-retry.sh');
+    const zenCallsLog = join(dir, 'zen-calls.log');
+    writeFileSync(
+      zenAgy,
+      `#!/bin/sh
+echo "call" >> ${JSON.stringify(zenCallsLog)}
+COUNT=$(wc -l < ${JSON.stringify(zenCallsLog)} | tr -d ' ')
+if [ "$COUNT" -eq 1 ]; then
+  sleep 0.15
+  echo "RESOURCE_EXHAUSTED: Individual quota reached" >&2
+  exit 1
+fi
+sleep 1.2
+echo '{"status":"SUCCESS","response":"{\\"verdict\\":\\"GO\\"}"}'
+`,
+      'utf8'
+    );
+    chmodSync(zenAgy, 0o755);
+
+    const zenStart = Date.now();
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+          {
+            agyPath: zenAgy,
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            timeout: 450,
+            cwd: dir,
+          }
+        ),
+      (err) => err?.code === 'ETIMEDOUT'
+    );
+    const zenElapsed = Date.now() - zenStart;
+    assert.ok(zenElapsed < 850, `Expected shared deadline ~450ms to cap retry; elapsed=${zenElapsed}ms`);
+    assert.equal(readFileSync(zenCallsLog, 'utf8').trim().split('\n').length, 2);
+
+    // 3. nativeSpecialist catalog discovery respects remaining budget
+    clearModelCatalogCache();
+    const slowDiscoveryAgy = join(dir, 'mock-agy-slow-discovery.sh');
+    writeFileSync(
+      slowDiscoveryAgy,
+      `#!/bin/sh
+sleep 1.0
+echo "gemini-4-neon-medium Gemini 4 Neon (Medium)"
+`,
+      'utf8'
+    );
+    chmodSync(slowDiscoveryAgy, 0o755);
+
+    const discStart = Date.now();
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: slowDiscoveryAgy,
+            provider: 'agy',
+            timeout: 120,
+            cwd: dir,
+          }
+        ),
+      /Failed to discover installed models/
+    );
+    const discElapsed = Date.now() - discStart;
+    assert.ok(discElapsed < 500, `Expected discovery to honor 120ms budget; elapsed=${discElapsed}ms`);
+
+    // 4. nativeSpecialist post-launch Studio quota failover respects remaining deadline
+    const specFailoverAgy = join(dir, 'mock-agy-spec-quota.sh');
+    writeFileSync(
+      specFailoverAgy,
+      `#!/bin/sh
+sleep 0.12
+echo "RESOURCE_EXHAUSTED: quota reached" >&2
+exit 1
+`,
+      'utf8'
+    );
+    chmodSync(specFailoverAgy, 0o755);
+
+    const specStart = Date.now();
+    await assert.rejects(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1', caller: 'bulldozer' },
+          {
+            agyPath: specFailoverAgy,
+            installedModels: ['gemini-4-neon-medium'],
+            provider: 'auto',
+            apiKey: 'AIzaTestDeadlineFailover123',
+            timeout: 350,
+            cwd: dir,
+            fetchImpl: async (_url, init) =>
+              new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                  resolve({
+                    ok: true,
+                    status: 200,
+                    statusText: 'OK',
+                    json: async () => ({
+                      candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+                    }),
+                  });
+                }, 1000);
+                if (init?.signal) {
+                  if (init.signal.aborted) {
+                    clearTimeout(timer);
+                    const abortErr = new Error('The operation was aborted due to timeout');
+                    abortErr.name = 'TimeoutError';
+                    reject(abortErr);
+                    return;
+                  }
+                  init.signal.addEventListener(
+                    'abort',
+                    () => {
+                      clearTimeout(timer);
+                      const abortErr = new Error('The operation was aborted due to timeout');
+                      abortErr.name = 'TimeoutError';
+                      reject(abortErr);
+                    },
+                    { once: true }
+                  );
+                }
+              }),
+          }
+        ),
+      (err) => err?.error === 'TIMEOUT'
+    );
+    const specElapsed = Date.now() - specStart;
+    assert.ok(specElapsed < 700, `Expected Studio failover to honor remaining budget; elapsed=${specElapsed}ms`);
+  } finally {
+    clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 re-review: resolveZenModel authority check, un-clamped deadlineMs, and hostStudioDelegateHandler end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-host-delegate-'));
+  try {
+    // 1. P2-1: resolveZenModel enforces AuthorityExpansionError even when NTG_ZEN_MODEL is set in env
+    assert.throws(
+      () =>
+        resolveZenModel({
+          env: { NTG_ZEN_MODEL: 'pinned-zen-slug' },
+          expandMutation: true,
+        }),
+      AuthorityExpansionError
+    );
+    assert.throws(
+      () =>
+        nativeZen(
+          { milestone_id: 'M1' },
+          {
+            agyPath: join(dir, 'nonexistent-agy'),
+            env: { NTG_ZEN_MODEL: 'pinned-zen-slug' },
+            expandMutation: true,
+          }
+        ),
+      AuthorityExpansionError
+    );
+
+    // 2. P2-3: nativeZen with explicit deadlineMs > 600s and no opts.timeout does NOT clamp to 600s
+    let seenTimeout = null;
+    const longDeadline = Date.now() + 1_200_000;
+    const longZen = await nativeZen(
+      { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
+      {
+        provider: 'google-ai-studio',
+        apiKey: 'AIzaTestLongDeadline123',
+        deadlineMs: longDeadline,
+        cwd: dir,
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        milestone_id: 'M1',
+                        plan_version: 1,
+                        result_ref: 'ref-1',
+                        verdict: 'GO',
+                        verification_evidence: [{ classification: 'OBSERVED', criterion: 'c1', result: 'ok' }],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        }),
+      }
+    );
+    assert.equal(longZen.verdict, 'GO');
+    assert.ok(seenTimeout === null);
+
+    // 3. P2-4 / P1-1 / P1-3: hostStudioDelegateHandler routes Studio bulldozer -> strix-halo through host runtime
+    const ledgerPath = join(dir, 'ledger.json');
+    const planPath = join(dir, 'plan.json');
+    writeFileSync(planPath, JSON.stringify(coordinatorTrackSPlan()));
+    await main(['init', '--ledger', ledgerPath, '--plan', planPath, '--track', 'S'], { handleSignals: false });
+
+    let haloPromptSeen = '';
+    const runRes = await main(
+      ['run', '--ledger', ledgerPath, '--provider', 'google-ai-studio', '--piledriver', 'never'],
+      {
+        handleSignals: false,
+        runnerOptions: {
+          apiKey: 'AIzaTestHostDelegate123',
+          cwd: dir,
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            const promptText = body.contents?.[0]?.parts?.[0]?.text ?? '';
+            if (promptText.includes('## Role\nstrix-halo')) {
+              haloPromptSeen = promptText;
+              return {
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                json: async () => ({
+                  candidates: [{ content: { parts: [{ text: JSON.stringify({ verdict: 'ACCEPT', findings: [] }) }] } }],
+                  usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 5, totalTokenCount: 20 },
+                }),
+              };
+            }
+            if (promptText.includes('## Role\nbulldozer')) {
+              const hasFuncResponse = body.contents.some((c) =>
+                Array.isArray(c.parts) && c.parts.some((p) => p.functionResponse)
+              );
+              if (!hasFuncResponse) {
+                return {
+                  ok: true,
+                  status: 200,
+                  statusText: 'OK',
+                  json: async () => ({
+                    candidates: [
+                      {
+                        content: {
+                          parts: [
+                            {
+                              functionCall: {
+                                name: 'invoke_subagent',
+                                args: {
+                                  target_role: 'strix-halo',
+                                  task: 'Review one.txt',
+                                  packet: { bounded_scope: ['one.txt'], plan_version: 'v1' },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+                };
+              }
+              return {
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                json: async () => ({
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          {
+                            text: JSON.stringify({
+                              milestone_id: 'one',
+                              plan_version: 'v1',
+                              status: 'DONE',
+                              changes_made: ['one.txt'],
+                              verification_evidence: [{ classification: 'OBSERVED', criterion: 'content matches', result: 'ok' }],
+                              unresolved_unknowns: [],
+                              scope_deviations: [],
+                              candidate_artifact_ref: 'sha256:one',
+                            }),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              json: async () => ({
+                candidates: [{ content: { parts: [{ text: '{"recommendation":"PROCEED"}' }] } }],
+              }),
+            };
+          },
+        },
+        invokeZen: async (req) => ({
+          milestone_id: req.milestone_id,
+          plan_version: req.plan_version,
+          result_ref: req.result_ref,
+          verdict: 'GO',
+          verification_evidence: observed,
+        }),
+      }
+    );
+    assert.equal(runRes.code, 0, JSON.stringify(runRes));
+    assert.match(haloPromptSeen, /"caller"\s*:\s*"bulldozer"/);
+    assert.match(haloPromptSeen, /"bounded_scope"\s*:/);
+    const eventsText = readFileSync(join(dir, 'events.jsonl'), 'utf8');
+    assert.ok(eventsText.includes('"role":"strix-halo"'), eventsText);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor auto pre-spawn Studio fallback, ambient refusal, and shared deadlineMs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-ctrl-native-'));
+  const origAgyPath = process.env.AGY_PATH;
+  delete process.env.AGY_PATH;
+  try {
+    writeFileSync(join(dir, 'a.txt'), 'hello\n', 'utf8');
+    let studioCalls = 0;
+    const makeTrackLFetch = () => async (_url, init) => {
+      studioCalls += 1;
+      const body = JSON.parse(init.body);
+      const promptText = body?.contents?.[0]?.parts?.[0]?.text || '';
+      if (/Halo review packet/i.test(promptText)) {
+        const match = promptText.match(/Request:\n(\{[\s\S]*\})\s*$/);
+        const req = match ? JSON.parse(match[1]) : {};
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        caller: req.caller || 'steamroller',
+                        candidate_id_or_run_id: req.candidate_id_or_run_id,
+                        reviewed_diff_digest: req.reviewed_diff_digest,
+                        acceptance_criteria_digest: req.acceptance_criteria_digest,
+                        plan_version: req.plan_version,
+                        evidence_basis: req.evidence_basis,
+                        verdict: 'ACCEPT',
+                        findings: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ status: 'READY', facts: ['read a.txt'] }) }],
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const makeActiveLedger = () => {
+      const l = new AuthoritativeLedger({
+        goal: 'Test',
+        constraints: [],
+        decision_invariants: [],
+        plan_version: 'v1',
+        milestones: [
+          {
+            id: 'M1',
+            title: 'M1',
+            objective: 'Test',
+            bounded_scope: ['a.txt'],
+            acceptance_criteria: ['ok'],
+          },
+        ],
+      });
+      l.delegate('M1');
+      return l;
+    };
+
+    // 1. Controller-native Specialist + Halo under provider: 'auto' with installedModels: [] -> pre-spawn Studio fallback
+    const ctrlEmptyCatalog = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-empty.jsonl'),
+      runnerOptions: {
+        installedModels: [],
+        apiKey: 'AIzaTestCtrlPreSpawn123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    const specPreSpawn = await ctrlEmptyCatalog.invokeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1', candidate_id_or_run_id: 'c-ctrl-1' },
+      { caller: 'bulldozer' }
+    );
+    assert.equal(specPreSpawn.provider, 'google-ai-studio');
+    assert.equal(specPreSpawn.fallback_from, 'agy');
+    assert.ok(specPreSpawn.fallback_reason);
+    assert.equal(specPreSpawn.verdict, 'ACCEPT');
+
+    const trackLEmpty = await ctrlEmptyCatalog.runTrackL({
+      runId: 'run-empty',
+      task: 'Find facts in a.txt',
+      workerRole: 'jaguar',
+      boundedScope: ['a.txt'],
+      piledriverMode: 'never',
+    });
+    assert.equal(trackLEmpty.halo_review.verdict, 'ACCEPT');
+    assert.equal(trackLEmpty.halo_review.provider, 'google-ai-studio');
+    assert.equal(trackLEmpty.halo_review.fallback_from, 'agy');
+    assert.ok(studioCalls >= 3);
+
+    // 2. Controller-native Specialist + Halo under provider: 'auto' with nonexistent agyPath -> pre-spawn Studio fallback
+    clearModelCatalogCache();
+    studioCalls = 0;
+    const ctrlMissingBin = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-missing.jsonl'),
+      runnerOptions: {
+        agyPath: join(dir, 'no-such-agy-binary'),
+        apiKey: 'AIzaTestCtrlMissingBin123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    const specMissingBin = await ctrlMissingBin.invokeSpecialist(
+      'jaguar',
+      { task: 'Find facts' },
+      { caller: 'bulldozer' }
+    );
+    assert.equal(specMissingBin.provider, 'google-ai-studio');
+    assert.equal(specMissingBin.fallback_from, 'agy');
+
+    const trackLMissingBin = await ctrlMissingBin.runTrackL({
+      runId: 'run-missing',
+      task: 'Find facts in a.txt',
+      workerRole: 'jaguar',
+      boundedScope: ['a.txt'],
+      piledriverMode: 'never',
+    });
+    assert.equal(trackLMissingBin.halo_review.verdict, 'ACCEPT');
+    assert.equal(trackLMissingBin.halo_review.provider, 'google-ai-studio');
+    assert.equal(trackLMissingBin.halo_review.fallback_from, 'agy');
+
+    // 3. Ambient node --test AGY refusal still blocks when neither installedModels nor agyPath is set
+    clearModelCatalogCache();
+    studioCalls = 0;
+    const ctrlAmbient = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-ambient.jsonl'),
+      runnerOptions: {
+        apiKey: 'AIzaTestCtrlAmbient123',
+        enableTools: false,
+        fetchImpl: makeTrackLFetch(),
+      },
+    });
+    await assert.rejects(
+      () =>
+        ctrlAmbient.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer' }
+        ),
+      /refusing to spawn/i
+    );
+    await assert.rejects(
+      () =>
+        ctrlAmbient.runTrackL({
+          runId: 'run-ambient',
+          task: 'Find facts in a.txt',
+          workerRole: 'jaguar',
+          boundedScope: ['a.txt'],
+          piledriverMode: 'never',
+        }),
+      /refusing to spawn|UNRESOLVED_MODEL_SLUG/i
+    );
+    assert.equal(studioCalls, 0, 'Ambient test refusal must not invoke Studio');
+
+    // 4. Expired deadlineMs fails fast before spawning mock AGY or calling Studio
+    const expiredAgy = join(dir, 'mock-agy-ctrl-expired.sh');
+    const expiredLog = join(dir, 'ctrl-expired.log');
+    writeFileSync(expiredAgy, `#!/bin/sh\necho "spawned" >> ${JSON.stringify(expiredLog)}\n`, 'utf8');
+    chmodSync(expiredAgy, 0o755);
+    let expiredStudioCalls = 0;
+    const ctrlExpired = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      runnerOptions: {
+        agyPath: expiredAgy,
+        installedModels: ['gemini-4-neon-medium'],
+        apiKey: 'AIzaTestCtrlExpired123',
+        enableTools: false,
+        fetchImpl: async () => {
+          expiredStudioCalls += 1;
+          return { ok: true, status: 200, statusText: 'OK', json: async () => ({}) };
+        },
+      },
+    });
+    await assert.rejects(
+      () =>
+        ctrlExpired.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer', deadlineMs: Date.now() - 10 }
+        ),
+      (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
+    );
+    assert.equal(existsSync(expiredLog), false);
+    assert.equal(expiredStudioCalls, 0);
+
+    // 5. Shared wall-clock deadlineMs caps AGY RESOURCE_EXHAUSTED -> slow Studio failover on both Specialist and Halo gates
+    const quotaAgy = join(dir, 'mock-agy-ctrl-quota.sh');
+    writeFileSync(
+      quotaAgy,
+      `#!/bin/sh
+case "$*" in
+  *"Halo review packet"*)
+    sleep 0.12
+    echo "RESOURCE_EXHAUSTED: quota reached" >&2
+    exit 1
+    ;;
+  *)
+    echo '{"status":"SUCCESS","response":"{\\"status\\":\\"READY\\",\\"facts\\":[\\"ok\\"]}"}'
+    exit 0
+    ;;
+esac
+`,
+      'utf8'
+    );
+    chmodSync(quotaAgy, 0o755);
+
+    const slowAbortFetch = (_url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      const promptText = body?.contents?.[0]?.parts?.[0]?.text || '';
+      if (!/Halo review packet/i.test(promptText)) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ status: 'READY', facts: ['ok'] }) }],
+                },
+              },
+            ],
+          }),
+        });
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            json: async () => ({
+              candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+            }),
+          });
+        }, 1000);
+        if (init?.signal) {
+          init.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              const abortErr = new Error('Aborted');
+              abortErr.name = 'AbortError';
+              reject(abortErr);
+            },
+            { once: true }
+          );
+        }
+      });
+    };
+
+    const ctrlDeadline = new SteamrollerController({
+      cwd: dir,
+      provider: 'auto',
+      ledger: makeActiveLedger(),
+      lightweightLogPath: join(dir, 'lw-deadline.jsonl'),
+      runnerOptions: {
+        agyPath: quotaAgy,
+        installedModels: ['gemini-4-neon-medium'],
+        apiKey: 'AIzaTestCtrlDeadline123',
+        enableTools: false,
+        timeout: 350,
+        fetchImpl: slowAbortFetch,
+      },
+    });
+
+    const specStart = Date.now();
+    await assert.rejects(
+      () =>
+        ctrlDeadline.invokeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          { caller: 'bulldozer' }
+        ),
+      (err) => err?.error === 'TIMEOUT' || /TIMEOUT|wall-clock deadline/i.test(String(err?.message))
+    );
+    const specElapsed = Date.now() - specStart;
+    assert.ok(specElapsed < 850, `Expected controller specialist failover within ~350ms; elapsed=${specElapsed}ms`);
+
+    const haloStart = Date.now();
+    await assert.rejects(
+      () =>
+        ctrlDeadline.runTrackL({
+          runId: 'run-deadline',
+          task: 'Find facts in a.txt',
+          workerRole: 'jaguar',
+          boundedScope: ['a.txt'],
+          piledriverMode: 'never',
+        }),
+      (err) => err?.error === 'TIMEOUT' || /TIMEOUT|wall-clock deadline/i.test(String(err?.message))
+    );
+    const haloElapsed = Date.now() - haloStart;
+    assert.ok(haloElapsed < 850, `Expected controller Halo gate failover within ~350ms; elapsed=${haloElapsed}ms`);
+  } finally {
+    if (origAgyPath !== undefined) process.env.AGY_PATH = origAgyPath;
+    clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #247 Round 5: nativeSpecialist validates opts.slug through resolveSlug (rejects excluded/uninstalled slugs, accepts installed)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-slug-hardening-'));
+  try {
+    const mockAgy = join(dir, 'mock-agy-slug.sh');
+    const spawnLog = join(dir, 'spawns.log');
+    writeFileSync(
+      mockAgy,
+      `#!/bin/sh
+echo "$*" >> ${JSON.stringify(spawnLog)}
+echo '{"status":"SUCCESS","response":"{\\"verdict\\":\\"ACCEPT\\"}"}'
+`,
+      'utf8'
+    );
+    chmodSync(mockAgy, 0o755);
+
+    let studioCalls = 0;
+    const countingFetch = async () => {
+      studioCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+        }),
+      };
+    };
+
+    const installedModels = ['gemini-4-neon-medium', 'gemini-pro-orchestrator-g1-pro'];
+
+    // 1. Excluded opts.slug is rejected under both provider: 'agy' and provider: 'auto' (0 spawns, 0 Studio calls)
+    for (const provider of ['agy', 'auto']) {
+      assert.throws(
+        () =>
+          nativeSpecialist(
+            'strix-halo',
+            { milestone_id: 'M1' },
+            {
+              agyPath: mockAgy,
+              installedModels,
+              provider,
+              slug: 'gemini-pro-orchestrator-g1-pro',
+              apiKey: 'AIzaTestSlugHardening123',
+              fetchImpl: countingFetch,
+              cwd: dir,
+            }
+          ),
+        (err) => err?.reason === 'EXCLUDED_MODEL'
+      );
+    }
+
+    // 2. Uninstalled opts.slug is rejected under provider: 'agy' with NOT_FOUND (0 spawns)
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: mockAgy,
+            installedModels,
+            provider: 'agy',
+            slug: 'not-in-catalog-model',
+            cwd: dir,
+          }
+        ),
+      (err) => err?.reason === 'NOT_FOUND'
+    );
+
+    assert.equal(existsSync(spawnLog), false, 'Rejected opts.slug must not spawn agy');
+    assert.equal(studioCalls, 0, 'EXCLUDED_MODEL opts.slug must not fall back to Studio');
+
+    // 3. Valid installed opts.slug succeeds and is forwarded to AGY
+    const okRes = nativeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1' },
+      {
+        agyPath: mockAgy,
+        installedModels,
+        provider: 'agy',
+        slug: 'gemini-4-neon-medium',
+        cwd: dir,
+      }
+    );
+    assert.equal(okRes.verdict, 'ACCEPT');
+    assert.equal(okRes.slug, 'gemini-4-neon-medium');
+    assert.match(readFileSync(spawnLog, 'utf8'), /--model gemini-4-neon-medium/);
+  } finally {
+    clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

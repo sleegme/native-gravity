@@ -1,5 +1,60 @@
 import { spawnSync } from "node:child_process";
 import process from "node:process";
+import {
+  DEFAULT_STUDIO_CONFIG_RELATIVE_PATH,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
+  PROVIDERS,
+  STUDIO_API_KEY_ENV_VARS,
+  STUDIO_ENV_VARS,
+  STUDIO_ROLE_DEFAULT_MODELS,
+  STUDIO_ROLE_LIST,
+  STUDIO_UNSUPPORTED_ROLES,
+  StudioConfigError,
+  UnknownProviderError,
+  VALID_PROVIDERS,
+  getStudioCredentialStatus,
+  hasStudioApiKey,
+  isStudioSupportedRole,
+  loadStudioModelConfig,
+  normalizeProvider,
+  parseStudioModelsJson,
+  redactStudioKey,
+  resolveAllStudioModels,
+  resolveProvider,
+  resolveStudioApiKey,
+  resolveStudioModel,
+  roleToStudioEnvVar,
+} from "./studio-config.mjs";
+
+export {
+  DEFAULT_STUDIO_CONFIG_RELATIVE_PATH,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
+  PROVIDERS,
+  STUDIO_API_KEY_ENV_VARS,
+  STUDIO_ENV_VARS,
+  STUDIO_ROLE_DEFAULT_MODELS,
+  STUDIO_ROLE_LIST,
+  STUDIO_UNSUPPORTED_ROLES,
+  StudioConfigError,
+  UnknownProviderError,
+  VALID_PROVIDERS,
+  getStudioCredentialStatus,
+  hasStudioApiKey,
+  isStudioSupportedRole,
+  loadStudioModelConfig,
+  normalizeProvider,
+  parseStudioModelsJson,
+  redactStudioKey,
+  resolveAllStudioModels,
+  resolveProvider,
+  resolveStudioApiKey,
+  resolveStudioModel,
+  roleToStudioEnvVar,
+};
 
 /**
  * Models explicitly excluded from default routing (PO_CONFIRMED).
@@ -327,7 +382,9 @@ export function listInstalledModels(opts = {}) {
 
   const refusal = realAgyRefusalUnderNodeTest(opts.agyPath);
   if (refusal) {
-    throw new Error(`Failed to list installed models: ${refusal.message}`);
+    const err = new Error(`Failed to list installed models: ${refusal.message}`);
+    err.code = "AGY_REFUSED_UNDER_NODE_TEST";
+    throw err;
   }
 
   const cacheable = !opts.naviSpawn && !opts.noCache && !opts.refreshCache;
@@ -419,7 +476,7 @@ export function getRoleAuthority(role) {
  * Ensures callers cannot expand tool, mutation, delegation, or verification permissions
  * alongside a dynamic model override.
  */
-function assertNoAuthorityExpansion(role, opts = {}) {
+export function assertNoAuthorityExpansion(role, opts = {}) {
   const override = opts.modelOverride;
   const expansionRequested =
     Boolean(opts.expandTools) ||
@@ -692,7 +749,12 @@ export function resolveSlug(role, opts = {}) {
     throw new UnresolvedModelSlugError(
       role,
       `Failed to discover installed models for role "${role}": ${err.message}`,
-      { cause: err }
+      {
+        cause: err,
+        ...(err?.code === "AGY_REFUSED_UNDER_NODE_TEST"
+          ? { reason: "AGY_REFUSED_UNDER_NODE_TEST" }
+          : {}),
+      }
     );
   }
 
@@ -771,6 +833,157 @@ function matchSinglePolicy(role, policy, installed) {
 }
 
 /**
+ * Resolves a role to its Google AI Studio model route while strictly preserving
+ * immutable ROLE_AUTHORITY_TABLE decoupling and never exposing raw API keys.
+ */
+export function resolveStudioRoute(role, opts = {}) {
+  const safeRole = typeof role === "string" ? redactStudioKey(role, opts) : role;
+  const normalized = normalizeRoleName(role);
+  if (!Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalized)) {
+    throw new UnresolvedModelSlugError(
+      safeRole,
+      redactStudioKey(`Unknown role: "${role}". No role policy defined.`, opts)
+    );
+  }
+
+  assertNoAuthorityExpansion(normalized, opts);
+
+  if (!isStudioSupportedRole(normalized)) {
+    throw new UnresolvedModelSlugError(
+      safeRole,
+      redactStudioKey(
+        `Role "${normalized}" requires isolated desktop/MCP execution and is not supported on provider "${PROVIDER_STUDIO}".`,
+        opts
+      ),
+      { error: "STUDIO_ROLE_UNSUPPORTED", reason: "STUDIO_ROLE_UNSUPPORTED" }
+    );
+  }
+
+  let studioOpts = opts;
+  if (opts?.modelOverride !== undefined && opts?.modelOverride !== null) {
+    const ov = opts.modelOverride;
+    let overrideModel = null;
+    if (typeof ov === "string" && ov.trim()) {
+      overrideModel = ov;
+    } else if (ov && typeof ov === "object" && !Array.isArray(ov)) {
+      if (ov.model !== undefined && ov.model !== null) {
+        if (typeof ov.model === "string" && ov.model.trim()) {
+          overrideModel = ov.model;
+        }
+      } else if (ov.slug !== undefined && ov.slug !== null) {
+        if (typeof ov.slug === "string" && ov.slug.trim()) {
+          overrideModel = ov.slug;
+        }
+      }
+    }
+    if (overrideModel === null) {
+      throw new UnresolvedModelSlugError(
+        safeRole,
+        redactStudioKey(
+          `Dynamic Studio model override for "${role}" must be a non-empty string or { model | slug }.`,
+          opts
+        ),
+        { reason: "INVALID_OVERRIDE" }
+      );
+    }
+    studioOpts = { ...opts, modelOverride: overrideModel };
+  }
+
+  const studio = resolveStudioModel(normalized, studioOpts);
+  const cred = getStudioCredentialStatus(opts);
+  const authority = getRoleAuthority(normalized);
+
+  return Object.freeze({
+    role: normalized,
+    provider: PROVIDER_STUDIO,
+    model: studio.model,
+    slug: studio.model,
+    source: studio.source,
+    overridden: studio.source !== "default",
+    credentialConfigured: cred.configured,
+    credentialSource: cred.source,
+    ...(studio.configPath ? { configPath: studio.configPath } : {}),
+    authority,
+  });
+}
+
+function buildAgyProviderRoute(normalized, policy, opts, requestedProvider) {
+  const slug = resolveSlug(normalized, opts);
+  const authority = getRoleAuthority(normalized);
+  const overridden = opts.modelOverride !== undefined && opts.modelOverride !== null;
+  const legacyFallback = normalized === "navi" && isNaviLegacyFallbackRequested(opts);
+  return Object.freeze({
+    role: normalized,
+    provider: PROVIDER_AGY,
+    requestedProvider,
+    slug,
+    model: slug,
+    overridden,
+    experimental: Boolean(policy.experimental && !legacyFallback && !overridden),
+    provenance: policy.provenance,
+    authority,
+    ...(requestedProvider === PROVIDER_AUTO
+      ? { studioFallbackConfigured: isStudioSupportedRole(normalized) && hasStudioApiKey(opts) }
+      : {}),
+  });
+}
+
+/**
+ * Resolves a role across supported providers ('agy', 'google-ai-studio', 'auto')
+ * while enforcing ROLE_AUTHORITY_TABLE decoupling before any provider selection or fallback.
+ */
+export function resolveRouteForProvider(role, opts = {}) {
+  const safeRole = typeof role === "string" ? redactStudioKey(role, opts) : role;
+  const normalized = normalizeRoleName(role);
+  if (!Object.prototype.hasOwnProperty.call(ROLE_POLICY_TABLE, normalized)) {
+    throw new UnresolvedModelSlugError(
+      safeRole,
+      redactStudioKey(`Unknown role: "${role}". No role policy defined.`, opts)
+    );
+  }
+  const policy = ROLE_POLICY_TABLE[normalized];
+
+  assertNoAuthorityExpansion(normalized, opts);
+
+  const requestedProvider = resolveProvider(opts);
+
+  if (requestedProvider === PROVIDER_AGY) {
+    return buildAgyProviderRoute(normalized, policy, opts, PROVIDER_AGY);
+  }
+
+  if (requestedProvider === PROVIDER_STUDIO) {
+    const studioRoute = resolveStudioRoute(normalized, opts);
+    return Object.freeze({
+      ...studioRoute,
+      requestedProvider: PROVIDER_STUDIO,
+    });
+  }
+
+  // PROVIDER_AUTO: AGY primary, fail-closed fallback to Studio only on AGY catalog/discovery
+  // unavailability when Studio credentials are configured.
+  try {
+    return buildAgyProviderRoute(normalized, policy, opts, PROVIDER_AUTO);
+  } catch (err) {
+    const canFallback =
+      err instanceof UnresolvedModelSlugError &&
+      err.reason !== "EXCLUDED_MODEL" &&
+      err.reason !== "INVALID_OVERRIDE" &&
+      err.reason !== "AGY_REFUSED_UNDER_NODE_TEST" &&
+      isStudioSupportedRole(normalized) &&
+      hasStudioApiKey(opts);
+    if (!canFallback) {
+      throw err;
+    }
+    const studioRoute = resolveStudioRoute(normalized, opts);
+    return Object.freeze({
+      ...studioRoute,
+      requestedProvider: PROVIDER_AUTO,
+      fallbackFrom: PROVIDER_AGY,
+    });
+  }
+}
+
+/**
  * Class-based wrapper for NTG 2.0 ModelRouter resolution with session caching
  * and authority-decoupled route descriptors.
  */
@@ -803,5 +1016,17 @@ export class ModelRouter {
       provenance: policy.provenance,
       authority,
     });
+  }
+
+  resolveProvider(opts = {}) {
+    return resolveProvider({ ...this.defaultOpts, ...opts });
+  }
+
+  resolveStudio(role, opts = {}) {
+    return resolveStudioRoute(role, { ...this.defaultOpts, ...opts });
+  }
+
+  resolveForProvider(role, opts = {}) {
+    return resolveRouteForProvider(role, { ...this.defaultOpts, ...opts });
   }
 }

@@ -20,11 +20,17 @@ import { LightweightLog } from "../core/lightweight-log.mjs";
 import {
   AuthorityExpansionError,
   ModelRouter,
+  PROVIDER_AGY,
+  PROVIDER_AUTO,
+  PROVIDER_STUDIO,
   UnresolvedModelSlugError,
   getRoleAuthority,
+  normalizeProvider,
   normalizeRoleName,
   realAgyRefusalUnderNodeTest,
-  resolveSlug,
+  redactStudioKey,
+  resolveProvider,
+  resolveRouteForProvider,
 } from "../core/model-router.mjs";
 import {
   analyzeWorkSemantics,
@@ -48,8 +54,6 @@ import {
   InvalidHandoffPacketError,
   InvalidResponseFormatError,
   invoke,
-  loadNativeRoleBody,
-  parseResponseEnvelope,
   parseResponsePacket,
 } from "../../scripts/runner.mjs";
 import {
@@ -57,6 +61,7 @@ import {
   projectFailureTelemetry,
   redactTelemetryValue,
 } from "../../scripts/telemetry.mjs";
+import { invokeNativeSpecialist } from "./native-specialist.mjs";
 import {
   InitialPlanningRequiredError,
   PILEDRIVER_MODES,
@@ -286,6 +291,7 @@ function selectAltTarget(summaries, milestoneId) {
 export class SteamrollerController {
   #ledger = null;
   #track = null;
+  #provider = undefined;
   #invokeRole;
   #invokeSpecialist;
   #invokeHalo;
@@ -311,6 +317,7 @@ export class SteamrollerController {
     trackRunner = null,
     plan = undefined,
     track = null,
+    provider = undefined,
     invokeRole = null,
     invokePlanner = null,
     reviewPlanningAdvice = null,
@@ -335,6 +342,23 @@ export class SteamrollerController {
       this.#track = normalizedTrack;
     }
 
+    const baseRunnerOptions =
+      runnerOptions && typeof runnerOptions === "object" ? { ...runnerOptions } : {};
+    const rawExplicitProvider =
+      provider !== undefined && provider !== null
+        ? provider
+        : baseRunnerOptions.provider !== undefined && baseRunnerOptions.provider !== null
+          ? baseRunnerOptions.provider
+          : undefined;
+    this.#provider =
+      rawExplicitProvider !== undefined
+        ? normalizeProvider(rawExplicitProvider, { required: true, env: baseRunnerOptions.env })
+        : undefined;
+    this.#runnerOptions = {
+      ...baseRunnerOptions,
+      ...(this.#provider !== undefined ? { provider: this.#provider } : {}),
+    };
+
     this.ledgerPath = ledgerPath ?? null;
     const resolvedLogPath =
       lightweightLogPath ??
@@ -342,7 +366,7 @@ export class SteamrollerController {
         ? join(dirname(resolve(ledgerPath)), "lightweight-runs.jsonl")
         : ".ntg/lightweight-runs.jsonl");
     this.lightweightLog = lightweightLog ?? new LightweightLog(resolvedLogPath);
-    this.modelRouter = modelRouter ?? new ModelRouter(runnerOptions ?? {});
+    this.modelRouter = modelRouter ?? new ModelRouter(this.#runnerOptions);
     this.#invokeRole = invokeRole;
     this.#invokePlanner = invokePlanner;
     this.#reviewPlanningAdvice = reviewPlanningAdvice;
@@ -355,7 +379,6 @@ export class SteamrollerController {
       requireInitialPlanning,
       defaultMode: "auto",
     });
-    this.#runnerOptions = runnerOptions ?? {};
     this.#explicitCwd = Boolean(cwd ?? this.#runnerOptions.coverageCwd);
     this.cwd = cwd ?? this.#runnerOptions.coverageCwd ?? process.cwd();
     this.spine = spine ?? this;
@@ -367,10 +390,33 @@ export class SteamrollerController {
         ledgerPath: this.ledgerPath,
         lightweightLog: this.lightweightLog,
         invokePlanner: (req) => this.#invokeInitialPiledriver(req),
-        invokeWorker: invokeSpecialist ?? invokeRole ?? invoke,
+        invokeWorker:
+          invokeSpecialist
+            ? (role, pkt, opts) =>
+                pkt?.provider !== undefined || opts !== undefined
+                  ? invokeSpecialist(role, pkt, {
+                      ...(pkt?.provider !== undefined ? { provider: pkt.provider } : {}),
+                      ...(opts || {}),
+                    })
+                  : invokeSpecialist(role, pkt)
+            : invokeRole
+              ? (role, pkt, opts) =>
+                  invokeRole(role, pkt, {
+                    ...this.#runnerOptions,
+                    ...(pkt?.provider !== undefined ? { provider: pkt.provider } : {}),
+                    ...(opts || {}),
+                  })
+              : (role, pkt, opts = {}) =>
+                  invoke(role, pkt, {
+                    ...this.#runnerOptions,
+                    ...(pkt?.provider !== undefined ? { provider: pkt.provider } : {}),
+                    ...opts,
+                  }),
         invokeHalo: (req) => this.#invokeHaloGate(req),
         invokeZen: this.#invokeZen,
         piledriverMode: this.#piledriverMode,
+        provider: this.#provider,
+        runnerOptions: this.#runnerOptions,
         cwd: this.cwd,
       });
 
@@ -381,6 +427,44 @@ export class SteamrollerController {
     if (acquireLock || plan !== undefined) {
       this.openLedger({ ledgerPath: this.ledgerPath, plan, track: this.#track, handleSignals });
     }
+  }
+
+  get provider() {
+    return resolveProvider({
+      provider: this.#provider ?? this.#runnerOptions?.provider,
+      env: this.#runnerOptions?.env,
+    });
+  }
+
+  /**
+   * Resolves a role route across providers ('agy' | 'google-ai-studio' | 'auto')
+   * while preserving strict Capability vs. Authority Decoupling.
+   */
+  resolveRouteForProvider(role, opts = {}) {
+    const normalized = normalizeRoleName(role);
+    const forbiddenFields = [
+      "canMutateProjectFiles",
+      "canRunCommand",
+      "allowedDelegations",
+      "canInvokeZen",
+      "canWriteLedger",
+      "readOnly",
+      "bypassSafetyGuard",
+      "skipZen",
+    ];
+    for (const field of forbiddenFields) {
+      if (field in opts && opts[field] !== undefined) {
+        throw new AuthorityExpansionError(
+          normalized,
+          `Dynamic model routing cannot alter immutable authority field '${field}'`,
+          { field }
+        );
+      }
+    }
+    return this.modelRouter.resolveForProvider(normalized, {
+      ...this.#runnerOptions,
+      ...opts,
+    });
   }
 
   get ledger() {
@@ -645,16 +729,38 @@ export class SteamrollerController {
     escalateBulldozer = false,
     modelOverrides = {},
     resolveModel = true,
+    provider = undefined,
   } = {}) {
+    const effectiveProvider =
+      provider !== undefined && provider !== null
+        ? normalizeProvider(provider, { required: true, env: this.#runnerOptions?.env })
+        : this.provider;
     const pick = (role, extra = {}) => {
       const shouldEscalate = Boolean(extra.escalated);
       let slug = null;
+      let routeProvider = effectiveProvider;
+      let fallbackFrom = null;
+      let fallbackReason = null;
       if (resolveModel) {
         try {
-          slug = this.resolveRoleModel(role, {
-            modelOverride: modelOverrides?.[role],
-            ...(shouldEscalate ? { escalate: true } : {}),
-          }).slug;
+          if (effectiveProvider === PROVIDER_STUDIO || effectiveProvider === PROVIDER_AUTO) {
+            const route = this.resolveRouteForProvider(role, {
+              provider: effectiveProvider,
+              modelOverride: modelOverrides?.[role],
+              ...(shouldEscalate ? { escalate: true } : {}),
+            });
+            slug = route.slug;
+            routeProvider = route.provider;
+            fallbackFrom = route.fallback_from ?? null;
+            fallbackReason = route.fallback_reason ?? null;
+          } else {
+            const route = this.resolveRoleModel(role, {
+              modelOverride: modelOverrides?.[role],
+              ...(shouldEscalate ? { escalate: true } : {}),
+            });
+            slug = route.slug;
+            routeProvider = route.provider ?? PROVIDER_AGY;
+          }
         } catch (error) {
           if (
             resolveModel === "best_effort" &&
@@ -673,6 +779,9 @@ export class SteamrollerController {
       return {
         role,
         slug,
+        provider: routeProvider,
+        ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
+        ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
         authority: getRoleAuthority(role),
         reroutedFrom: null,
         signal: null,
@@ -788,24 +897,33 @@ export class SteamrollerController {
       acceptance_criteria,
       context_digest,
     });
+    const haloOpts = {
+      ...this.#runnerOptions,
+      ...(this.#provider !== undefined ? { provider: this.#provider } : {}),
+    };
     const handler =
       invokeHalo ??
-      this.#invokeHalo ??
-      (this.#invokeSpecialist
-        ? (req) => this.#invokeSpecialist("strix-halo", req, { caller: req.caller })
-        : this.#invokeRole
+      (this.#invokeHalo
+        ? (req) => this.#invokeHalo(req, haloOpts)
+        : this.#invokeSpecialist
           ? (req) =>
-              this.#invokeRole(
-                "strix-halo",
-                {
-                  task:
-                    "Review the candidate diff and acceptance criteria and return a bare JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE.\n" +
-                    JSON.stringify(req),
-                  ...req,
-                },
-                { caller: req.caller }
-              )
-          : null);
+              this.#invokeSpecialist("strix-halo", req, {
+                ...haloOpts,
+                caller: req.caller,
+              })
+          : this.#invokeRole
+            ? (req) =>
+                this.#invokeRole(
+                  "strix-halo",
+                  {
+                    task:
+                      "Review the candidate diff and acceptance criteria and return a bare JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE.\n" +
+                      JSON.stringify(req),
+                    ...req,
+                  },
+                  { ...haloOpts, caller: req.caller }
+                )
+            : null);
     if (typeof handler !== "function") {
       throw new Error("No Strix Halo handler available");
     }
@@ -850,17 +968,25 @@ export class SteamrollerController {
       (Array.isArray(previousSignatures) && previousSignatures.length >= 2) ||
       /stagnat|repeated|same[- ]class/i.test(String(failureReason));
     const shouldEscalateBulldozer = Boolean(escalateBulldozer || repeatedStagnation);
-    const bulldozerRoute = this.resolveRoleModel("bulldozer", { escalate: shouldEscalateBulldozer });
+    const resolveRecoveryRoute = (role, routeOpts) =>
+      this.provider === PROVIDER_STUDIO || this.provider === PROVIDER_AUTO
+        ? this.resolveRouteForProvider(role, routeOpts)
+        : this.resolveRoleModel(role, routeOpts);
+    const recoveryProviderOpt = this.#provider !== undefined ? { provider: this.#provider } : {};
+    const bulldozerRoute = resolveRecoveryRoute("bulldozer", { escalate: shouldEscalateBulldozer });
     const shouldInvokeInstinct = Boolean(triggerInstinct || repeatedStagnation);
 
     let instinctAdvice = null;
     let instinctRoute = null;
     const instinctFn =
       invokeInstinct ??
-      (this.#invokeRole ? (packet, opts) => this.#invokeRole("instinct", packet, opts) : null);
+      (this.#invokeRole
+        ? (packet, opts) =>
+            this.#invokeRole("instinct", packet, { ...this.#runnerOptions, ...opts })
+        : null);
 
     if (shouldInvokeInstinct && typeof instinctFn === "function") {
-      instinctRoute = this.resolveRoleModel("instinct", { escalate: escalateInstinct });
+      instinctRoute = resolveRecoveryRoute("instinct", { escalate: escalateInstinct });
       instinctAdvice = await instinctFn(
         {
           milestone_id: milestoneId,
@@ -868,7 +994,7 @@ export class SteamrollerController {
           attempt: attemptInfo.attempt,
           evidence,
         },
-        { slug: instinctRoute.slug }
+        { ...recoveryProviderOpt, slug: instinctRoute.slug }
       );
       this.ledger.recordAltAdvice({
         milestone_id: milestoneId,
@@ -885,7 +1011,10 @@ export class SteamrollerController {
 
     const bulldozerFn =
       invokeBulldozer ??
-      (this.#invokeRole ? (packet, opts) => this.#invokeRole("bulldozer", packet, opts) : null);
+      (this.#invokeRole
+        ? (packet, opts) =>
+            this.#invokeRole("bulldozer", packet, { ...this.#runnerOptions, ...opts })
+        : null);
     if (typeof bulldozerFn !== "function") {
       throw new Error("SteamrollerController.recoverMilestone requires invokeBulldozer or invokeRole");
     }
@@ -900,7 +1029,7 @@ export class SteamrollerController {
         instinct_advice: instinctAdvice,
         evidence,
       },
-      { slug: bulldozerRoute.slug }
+      { ...recoveryProviderOpt, slug: bulldozerRoute.slug }
     );
 
     return {
@@ -936,8 +1065,13 @@ export class SteamrollerController {
    * Executes a Track L lightweight task through Steamroller semantic routing and TrackRunner.
    */
   async runTrackL(options = {}) {
+    const activeProvider =
+      options.provider !== undefined && options.provider !== null
+        ? normalizeProvider(options.provider, { required: true, env: this.#runnerOptions?.env })
+        : this.provider;
     const hasExplicitModels = Boolean(this.modelRouter?.defaultOpts?.installedModels);
     const blockedByTestRefusal =
+      activeProvider !== PROVIDER_STUDIO &&
       !hasExplicitModels &&
       Boolean(realAgyRefusalUnderNodeTest(this.modelRouter?.defaultOpts?.agyPath));
     const route = this.selectWorkerRoute({
@@ -954,13 +1088,21 @@ export class SteamrollerController {
       highRisk: Boolean(options.highRiskEscalation ?? options.highRisk),
       riskClass: options.riskClass ?? null,
       resolveModel: !blockedByTestRefusal,
+      provider: activeProvider,
     });
     const effectivePiledriverMode = normalizePiledriverMode(options.piledriverMode, {
       requireInitialPlanning: options.requireInitialPlanning,
       defaultMode: this.#piledriverMode,
     });
+    const explicitProviderForward =
+      options.provider !== undefined && options.provider !== null
+        ? { provider: activeProvider }
+        : this.#provider !== undefined
+          ? { provider: this.#provider }
+          : {};
     return this.trackRunner.runTrackL({
       ...options,
+      ...explicitProviderForward,
       piledriverMode: effectivePiledriverMode,
       reviewPlanningAdvice: options.reviewPlanningAdvice ?? this.#reviewPlanningAdvice,
       planningDecision: options.planningDecision ?? this.#planningDecision,
@@ -984,7 +1126,17 @@ export class SteamrollerController {
     }
   }
 
-  #transportCommand(role, slug) {
+  #redactText(text, extraOpts = {}) {
+    return redactStudioKey(text, {
+      apiKey: extraOpts.apiKey ?? this.#runnerOptions?.apiKey,
+      env: extraOpts.env ?? this.#runnerOptions?.env,
+    });
+  }
+
+  #transportCommand(role, slug, provider = PROVIDER_AGY) {
+    if (provider === PROVIDER_STUDIO) {
+      return `google-ai-studio --model ${slug ?? "<unresolved>"} --role ${role}`;
+    }
     const parts = ["agy", "--model", slug ?? "<unresolved>", "--output-format", "json"];
     if (role === "navi") parts.push("--dangerously-skip-permissions");
     if (role === "bulldozer") parts.push("--dangerously-skip-permissions");
@@ -1010,18 +1162,22 @@ export class SteamrollerController {
         )
     );
     if (!output?.ok) {
-      const error = new Error(`${role} invocation failed: ${JSON.stringify(output)}`);
+      const error = new Error(
+        this.#redactText(`${role} invocation failed: ${JSON.stringify(output)}`, invokeOptions)
+      );
       error.failedStep = {
         tool: "runner.invoke",
         args: { role, slug: output?.slug ?? null, error: output?.error ?? null },
-        command: this.#transportCommand(role, output?.slug),
+        command: this.#transportCommand(role, output?.slug, output?.provider),
       };
       error.invocationOutput = output;
       throw error;
     }
     const parsed = parseResponsePacket(output);
     if (!parsed.ok) {
-      const error = new Error(`${role} invocation failed: ${JSON.stringify(parsed)}`);
+      const error = new Error(
+        this.#redactText(`${role} invocation failed: ${JSON.stringify(parsed)}`, invokeOptions)
+      );
       error.failedStep = {
         tool: "runner.invoke",
         args: { role, slug: parsed?.slug ?? null, error: parsed?.error ?? null },
@@ -1163,7 +1319,7 @@ export class SteamrollerController {
           ...options,
         });
       } else {
-        result = this.#nativeSpecialistGate(targetRole, packet, options);
+        result = await this.#nativeSpecialistGate(targetRole, packet, options);
       }
 
       if (typeof result === "string") {
@@ -1171,12 +1327,14 @@ export class SteamrollerController {
       }
       if (result && typeof result === "object") {
         if (result.ok === false) {
-          const error = new Error(`${targetRole} invocation failed: ${JSON.stringify(result)}`);
+          const error = new Error(
+            this.#redactText(`${targetRole} invocation failed: ${JSON.stringify(result)}`, options)
+          );
           if (directMilestone) {
             error.failedStep = {
               tool: "runner.invoke",
               args: { role: targetRole, slug: result?.slug ?? null, error: result?.error ?? null },
-              command: this.#transportCommand(targetRole, result?.slug),
+              command: this.#transportCommand(targetRole, result?.slug, result?.provider),
             };
             error.invocationOutput = result;
           }
@@ -1231,16 +1389,22 @@ export class SteamrollerController {
 
   async #invokeHaloGate(req) {
     const escalate = this.#shouldEscalateHalo(req);
+    const providerOpt = req?.provider !== undefined ? { provider: req.provider } : {};
     if (typeof this.#invokeHalo === "function") {
-      return await this.#invokeHalo(req, { escalate });
+      return await this.#invokeHalo(req, { escalate, ...providerOpt });
     }
     if (typeof this.#invokeSpecialist === "function") {
       if (this.#ledger && this.state.current_milestone !== null) {
-        return await this.invokeStrixHalo(req, { caller: req.caller ?? "steamroller", escalate });
+        return await this.invokeStrixHalo(req, {
+          caller: req.caller ?? "steamroller",
+          escalate,
+          ...providerOpt,
+        });
       }
       return await this.#invokeSpecialist("strix-halo", req, {
         caller: req.caller ?? "steamroller",
         escalate,
+        ...providerOpt,
       });
     }
     const roleInvoker = this.#invokeRole ?? invoke;
@@ -1248,143 +1412,59 @@ export class SteamrollerController {
       return await this.#exact(
         "strix-halo",
         "Review the candidate diff and acceptance criteria and return a JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE.",
-        req
+        req,
+        providerOpt
       );
     }
-    return this.#nativeHaloGate(req, { escalate });
+    return this.#nativeHaloGate(req, { escalate, ...providerOpt });
+  }
+
+  #effectiveNativeEnv(options = {}) {
+    if (!this.#runnerOptions?.env && !options?.env) return process.env;
+    return {
+      ...process.env,
+      ...(this.#runnerOptions?.env || {}),
+      ...(options?.env || {}),
+    };
+  }
+
+  #mergeNativeSpecialistOptions(options = {}) {
+    const effectiveEnv = this.#effectiveNativeEnv(options);
+    const merged = {
+      ...this.#runnerOptions,
+      ...options,
+      cwd: options.cwd ?? this.cwd,
+      env: effectiveEnv,
+    };
+    if (options.deadlineMs !== undefined && options.timeout === undefined) {
+      delete merged.timeout;
+    }
+    const effectiveProvider = options.provider ?? this.#provider ?? this.#runnerOptions.provider;
+    if (effectiveProvider !== undefined) {
+      merged.provider = effectiveProvider;
+    }
+    return merged;
   }
 
   #nativeHaloGate(req, options = {}) {
-    const agyPath = this.#runnerOptions.agyPath || process.env.AGY_PATH || "agy";
-    const refusal = realAgyRefusalUnderNodeTest(this.#runnerOptions.agyPath);
-    if (refusal) {
-      throw new Error(refusal.message);
-    }
     const escalate = this.#shouldEscalateHalo(req, options);
-    const slug = resolveSlug("strix-halo", {
-      agyPath,
-      installedModels: this.#runnerOptions.installedModels,
-      escalate,
-    });
-    const instruction =
-      "Review the candidate deliverable against the acceptance criteria and return only a bare JSON " +
-      "Halo review packet with caller, candidate_id_or_run_id, reviewed_diff_digest, " +
-      "acceptance_criteria_digest, plan_version, evidence_basis, verdict (ACCEPT, REVISE, or ESCALATE), and findings. Request:\n" +
-      JSON.stringify(req);
-    const prompt = `${loadNativeRoleBody("strix-halo")}\n\n${instruction}`;
-    const args = [
-      "--model",
-      slug,
-      "--output-format",
-      "json",
-      "--dangerously-skip-permissions",
-      "-p",
-      prompt,
-    ];
-    const env = { ...process.env, NTG_ACTIVE_ROLE: "strix-halo" };
-    if (process.env.NTG_LIVE_TESTS !== "1") env.SKIP_LIVE_TESTS = "1";
-    const r = spawnSync(agyPath, args, {
-      cwd: this.cwd,
-      env,
-      encoding: "utf8",
-      timeout: this.#runnerOptions.timeout ?? 600000,
-      killSignal: "SIGKILL",
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    if (r.error) throw r.error;
-    if (r.status !== 0) {
-      throw new Error(`strix-halo invocation exited ${r.status}: ${(r.stderr || "").slice(-500)}`);
-    }
-    const envelope = parseResponseEnvelope(r.stdout, { role: "strix-halo", slug });
-    if (!envelope.ok) {
-      throw new Error(
-        `strix-halo envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ""}`
-      );
-    }
-    const parsed = parseResponsePacket(envelope);
-    if (!parsed.ok) {
-      throw new Error(`strix-halo response is not a JSON packet: ${parsed.error}`);
-    }
-    return parsed.packet;
+    return invokeNativeSpecialist(
+      "strix-halo",
+      req,
+      this.#mergeNativeSpecialistOptions({ ...options, escalate })
+    );
   }
 
   #nativeSpecialistGate(targetRole, slice, options = {}) {
-    const startTime = Date.now();
-    const agyPath = this.#runnerOptions.agyPath || options.agyPath || process.env.AGY_PATH || "agy";
-    const refusal = realAgyRefusalUnderNodeTest(this.#runnerOptions.agyPath || options.agyPath);
-    if (refusal) {
-      throw new Error(refusal.message);
-    }
     const escalate =
-      targetRole === "strix-halo" ? this.#shouldEscalateHalo(slice, options) : Boolean(options.escalate);
-    const slug =
-      options.slug ??
-      resolveSlug(targetRole, {
-        agyPath,
-        installedModels: this.#runnerOptions.installedModels ?? options.installedModels,
-        ...(escalate ? { escalate: true } : {}),
-      });
-    const instruction =
       targetRole === "strix-halo"
-        ? "Review the candidate deliverable against the acceptance criteria and return only a bare JSON " +
-          "Halo review packet with caller, candidate_id_or_run_id, reviewed_diff_digest, " +
-          "acceptance_criteria_digest, plan_version, evidence_basis, verdict (ACCEPT, REVISE, or ESCALATE), and findings. Request:\n" +
-          JSON.stringify(slice)
-        : ["jaguar", "puma"].includes(targetRole)
-          ? `Execute only the bounded ${targetRole} assignment and return only a bare JSON ` +
-            `result packet (status: READY|BLOCKED|REROUTE_REQUIRED, ${targetRole === "jaguar" ? "facts" : "changes_made"}). Assignment:\n` +
-            JSON.stringify(slice)
-          : `Execute only the bounded ${targetRole} assignment and return only a bare JSON ` +
-            "result packet (including status, changes_made or facts, and verification_evidence). Assignment:\n" +
-            JSON.stringify(slice);
-    const prompt = `${loadNativeRoleBody(targetRole)}\n\n${instruction}`;
-    const args = [
-      "--model",
-      slug,
-      "--output-format",
-      "json",
-      "--dangerously-skip-permissions",
-      "-p",
-      prompt,
-    ];
-    const env = { ...process.env, NTG_ACTIVE_ROLE: targetRole };
-    if (process.env.NTG_LIVE_TESTS !== "1") env.SKIP_LIVE_TESTS = "1";
-    const r = spawnSync(agyPath, args, {
-      cwd: this.cwd,
-      env,
-      encoding: "utf8",
-      timeout: options.timeout ?? this.#runnerOptions.timeout ?? 600000,
-      killSignal: "SIGKILL",
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    const duration_ms = Math.max(0, Date.now() - startTime);
-    if (r.error) throw r.error;
-    if (r.status !== 0) {
-      throw new Error(`${targetRole} invocation exited ${r.status}: ${(r.stderr || "").slice(-500)}`);
-    }
-    const envelope = parseResponseEnvelope(r.stdout, { role: targetRole, slug });
-    if (!envelope.ok) {
-      const error = new Error(
-        `${targetRole} envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ""}`
-      );
-      error.invocationOutput = {
-        ok: false,
-        error: envelope.error,
-        slug,
-        finished_reason: envelope.finished_reason,
-      };
-      throw error;
-    }
-    const parsed = parseResponsePacket(envelope);
-    if (!parsed.ok) {
-      throw new InvalidResponseFormatError(targetRole, parsed.error);
-    }
-    const packet = { ...parsed.packet };
-    delete packet.usage;
-    if (envelope.usage !== undefined) packet.usage = envelope.usage;
-    packet.duration_ms = duration_ms;
-    packet.slug = slug;
-    return packet;
+        ? this.#shouldEscalateHalo(slice, options)
+        : Boolean(options.escalate);
+    return invokeNativeSpecialist(
+      targetRole,
+      slice,
+      this.#mergeNativeSpecialistOptions({ ...options, escalate })
+    );
   }
 
   async invokeJaguar(slice, options = {}) {
@@ -1551,15 +1631,17 @@ export class SteamrollerController {
   }
 
   async #invokeInitialPiledriver(req) {
+    const providerOpt = req?.provider !== undefined ? { provider: req.provider } : {};
     if (typeof this.#invokePlanner === "function") {
-      return await this.#invokePlanner(req);
+      return await this.#invokePlanner(req, providerOpt);
     }
     return await this.#exact(
       "piledriver",
       "Return a bounded advisory plan/risk/dependency assessment as JSON for this task. " +
         "Do not implement, delegate workers, write ledger state, or claim completion. " +
         "You are READ_ONLY and have no shell; Steamroller retains sole plan-adoption authority.",
-      req
+      req,
+      providerOpt
     );
   }
 
@@ -1758,7 +1840,9 @@ export class SteamrollerController {
     } catch (error) {
       if (error instanceof InitialPlanningRequiredError) throw error;
       throw new InitialPlanningRequiredError(
-        `Initial Piledriver planning pass failed for plan_version '${planVersion}': ${error?.message ?? error}`,
+        this.#redactText(
+          `Initial Piledriver planning pass failed for plan_version '${planVersion}': ${error?.message ?? error}`
+        ),
         { cause: error, plan_version: planVersion }
       );
     }
@@ -1906,6 +1990,7 @@ export class SteamrollerController {
         hasRelevantFailure;
       const hasExplicitModels = Boolean(this.modelRouter?.defaultOpts?.installedModels);
       const blockedByTestRefusal =
+        this.provider !== PROVIDER_STUDIO &&
         !hasExplicitModels &&
         Boolean(realAgyRefusalUnderNodeTest(this.modelRouter?.defaultOpts?.agyPath));
       return this.selectWorkerRoute({
@@ -2023,7 +2108,7 @@ export class SteamrollerController {
           salvageUsed = true;
           const salvage = {
             reason: output.error ?? "unknown",
-            original_error: String(error?.message ?? error).slice(0, 2000),
+            original_error: this.#redactText(String(error?.message ?? error)).slice(0, 2000),
             changed_files: changes.changed,
             added_files: changes.added,
             verify_results: this.#runVerifyCommands(contract.verify, salvageCwd),
@@ -2036,9 +2121,11 @@ export class SteamrollerController {
               { ...coordInvokeOpts, timeout: SALVAGE_TIMEOUT_MS }
             );
           } catch (salvageError) {
+            const redactedSalvageError = this.#redactText(
+              String(salvageError?.message ?? salvageError)
+            );
             const blockers = [
-              "Bulldozer transport failure and salvage both failed: " +
-                String(salvageError?.message ?? salvageError),
+              "Bulldozer transport failure and salvage both failed: " + redactedSalvageError,
             ];
             this.#ledger.recordBlockedOrFailure({
               milestoneId,
@@ -2047,7 +2134,7 @@ export class SteamrollerController {
               evidence: {
                 classification: "OBSERVED",
                 salvage,
-                salvage_failure: String(salvageError?.message ?? salvageError),
+                salvage_failure: redactedSalvageError,
               },
             });
             this.#saveLedger();
@@ -2236,7 +2323,7 @@ export class SteamrollerController {
           ? { ...activeContract, invalid_handoff: activeInvalidHandoff }
           : activeContract;
 
-        const callWorker = async (role, slug, pktContract) => {
+        const callWorker = async (role, slug, pktContract, routeProvider = currentRoute.provider) => {
           const prefix = buildDirectWorkerPrefix(role, activeInvalidHandoff);
           const workerSlice = {
             ...pktContract,
@@ -2253,7 +2340,7 @@ export class SteamrollerController {
           return await this.invokeSpecialist(role, workerSlice, {
             caller: "steamroller",
             directMilestoneExecution: true,
-            ...(slug ? { slug } : {}),
+            ...(slug && routeProvider === PROVIDER_AGY ? { slug } : {}),
           });
         };
 
@@ -2291,7 +2378,12 @@ export class SteamrollerController {
             resolveModel: currentRoute.slug ? "best_effort" : false,
           });
           targetSlug = rerouteInfo.slug ?? null;
-          workerResult = await callWorker(targetRole, targetSlug, reroutedContract);
+          workerResult = await callWorker(
+            targetRole,
+            targetSlug,
+            reroutedContract,
+            rerouteInfo.provider
+          );
         }
 
         return {
@@ -2556,7 +2648,7 @@ export class SteamrollerController {
         throw error;
       }
       if (this.state.current_milestone === milestoneId) {
-        const errorText = String(error);
+        const errorText = this.#redactText(String(error));
         const evidence = { classification: "OBSERVED", error: errorText };
         const bytes = Buffer.from(errorText, "utf8");
         const MAX_ERROR_BYTES = 8 * 1024;
@@ -2813,12 +2905,13 @@ export class SteamrollerController {
         throw error;
       }
       if (this.state.current_milestone === opened.milestone_id) {
+        const redactedErr = this.#redactText(String(error));
         this.#ledger.recordBlockedOrFailure({
           milestoneId: opened.milestone_id,
           status: "INVOCATION_FAILURE",
           evidence: error?.failedStep
-            ? { classification: "OBSERVED", error: String(error), failed_step: error.failedStep }
-            : { classification: "OBSERVED", error: String(error) },
+            ? { classification: "OBSERVED", error: redactedErr, failed_step: error.failedStep }
+            : { classification: "OBSERVED", error: redactedErr },
         });
         this.#saveLedger();
       }

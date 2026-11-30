@@ -16,6 +16,11 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { launchGraphPane } from './graph-pane.mjs';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
+import {
+  VALID_PROVIDERS,
+  normalizeProvider,
+  redactStudioKey,
+} from '../src/core/model-router.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_VNEXT_SCRIPT = resolve(__dirname, 'ntg-vnext.mjs');
@@ -46,6 +51,8 @@ Options:
   --ledger <path>   Ledger path (default: .ntg/ledger.json)
   --plan <path>     Plan file path (required for init)
   --track <L|S|M>   Explicit NTG 2.0 track hint (L, S, or M)
+  --provider <agy|google-ai-studio|auto>
+                    Execution provider (default: agy; also respects NTG_PROVIDER)
   --piledriver <auto|always|never>
                     Initial Piledriver planning mode (default: auto)
   --planning-decision <PROCEED|REPLAN_REQUIRED|REJECT>
@@ -131,8 +138,14 @@ export function runNtgCommand(argv = [], options = {}) {
     }
   }
 
+  const vnextScript = options.vnextScript || resolveVnextScript();
+  const dagScript = options.dagScript || resolveDagScript();
+  const spawn = options.spawnSync || spawnSync;
+  const spawnEnv = options.env ? { ...process.env, ...options.env } : process.env;
+
   let ledger = DEFAULT_LEDGER;
   let plan = null;
+  let provider = null;
   const passthrough = [];
 
   for (let i = 0; i < rest.length; i += 1) {
@@ -151,15 +164,32 @@ export function runNtgCommand(argv = [], options = {}) {
       }
       plan = rest[i + 1];
       i += 1;
+    } else if (arg === '--provider') {
+      if (i + 1 >= rest.length) {
+        errStream.write(`Error: --provider requires a value (${VALID_PROVIDERS.join(', ')})\n`);
+        return 1;
+      }
+      try {
+        provider = normalizeProvider(rest[i + 1], { required: true, env: spawnEnv });
+      } catch (err) {
+        errStream.write(`Error: ${redactStudioKey(err.message, { env: spawnEnv })}\n`);
+        return 1;
+      }
+      i += 1;
+    } else if (arg.startsWith('--provider=')) {
+      const rawProvider = arg.slice('--provider='.length);
+      try {
+        provider = normalizeProvider(rawProvider, { required: true, env: spawnEnv });
+      } catch (err) {
+        errStream.write(`Error: ${redactStudioKey(err.message, { env: spawnEnv })}\n`);
+        return 1;
+      }
     } else {
       passthrough.push(arg);
     }
   }
 
-  const vnextScript = options.vnextScript || resolveVnextScript();
-  const dagScript = options.dagScript || resolveDagScript();
-  const spawn = options.spawnSync || spawnSync;
-  const spawnEnv = options.env ? { ...process.env, ...options.env } : process.env;
+  const providerArgs = provider !== null ? ['--provider', provider] : [];
 
   if (command === 'init') {
     if (!plan) {
@@ -168,7 +198,7 @@ export function runNtgCommand(argv = [], options = {}) {
     }
     return executeVnext(
       vnextScript,
-      ['init', '--ledger', ledger, '--plan', plan, ...passthrough],
+      ['init', '--ledger', ledger, '--plan', plan, ...providerArgs, ...passthrough],
       spawn,
       options,
       spawnEnv,
@@ -179,7 +209,7 @@ export function runNtgCommand(argv = [], options = {}) {
   if (command === 'status') {
     return executeVnext(
       vnextScript,
-      ['status', '--ledger', ledger, ...passthrough],
+      ['status', '--ledger', ledger, ...providerArgs, ...passthrough],
       spawn,
       options,
       spawnEnv,
@@ -190,7 +220,7 @@ export function runNtgCommand(argv = [], options = {}) {
   if (command === 'review') {
     return executeVnext(
       vnextScript,
-      ['review', '--ledger', ledger, ...passthrough],
+      ['review', '--ledger', ledger, ...providerArgs, ...passthrough],
       spawn,
       options,
       spawnEnv,
@@ -205,7 +235,7 @@ export function runNtgCommand(argv = [], options = {}) {
         : { ...spawnEnv, NTG_REQUIRE_PLANNING_DECISION: '1' };
     return executeVnext(
       vnextScript,
-      ['run', '--ledger', ledger, ...passthrough],
+      ['run', '--ledger', ledger, ...providerArgs, ...passthrough],
       spawn,
       options,
       runEnv,
@@ -232,7 +262,7 @@ export function runNtgCommand(argv = [], options = {}) {
         : { ...spawnEnv, NTG_REQUIRE_PLANNING_DECISION: '1' };
     return executeVnext(
       vnextScript,
-      ['run', '--ledger', ledger, '--all', ...runRest],
+      ['run', '--ledger', ledger, '--all', ...providerArgs, ...runRest],
       spawn,
       options,
       resumeEnv,

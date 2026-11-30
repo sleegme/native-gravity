@@ -22,6 +22,11 @@ import {
   evaluateLightweightSuitability,
   validateLightweightResult,
 } from "../harness/index.mjs";
+import {
+  normalizeProvider,
+  redactStudioKey,
+  resolveProvider,
+} from "../core/model-router.mjs";
 import { InvalidHandoffPacketError, parseResponsePacket } from "../../scripts/runner.mjs";
 
 function unwrapPacket(res) {
@@ -631,6 +636,8 @@ export class TrackRunner {
   #invokeHalo;
   #invokeZen;
   #piledriverMode;
+  #provider;
+  #runnerOptions;
 
   constructor({
     ledger = null,
@@ -643,6 +650,8 @@ export class TrackRunner {
     invokeZen = null,
     piledriverMode = undefined,
     requireInitialPlanning = undefined,
+    provider = undefined,
+    runnerOptions = {},
     cwd = process.cwd(),
   } = {}) {
     this.ledger = ledger;
@@ -656,7 +665,30 @@ export class TrackRunner {
       requireInitialPlanning,
       defaultMode: typeof invokePlanner === "function" ? "auto" : "never",
     });
+    const baseRunnerOptions =
+      runnerOptions && typeof runnerOptions === "object" ? { ...runnerOptions } : {};
+    const rawExplicitProvider =
+      provider !== undefined && provider !== null
+        ? provider
+        : baseRunnerOptions.provider !== undefined && baseRunnerOptions.provider !== null
+          ? baseRunnerOptions.provider
+          : undefined;
+    this.#provider =
+      rawExplicitProvider !== undefined
+        ? normalizeProvider(rawExplicitProvider, { required: true, env: baseRunnerOptions.env })
+        : undefined;
+    this.#runnerOptions = {
+      ...baseRunnerOptions,
+      ...(this.#provider !== undefined ? { provider: this.#provider } : {}),
+    };
     this.cwd = cwd;
+  }
+
+  get provider() {
+    return resolveProvider({
+      provider: this.#provider ?? this.#runnerOptions?.provider,
+      env: this.#runnerOptions?.env,
+    });
   }
 
   /**
@@ -690,6 +722,7 @@ export class TrackRunner {
     requirePlanningDecision = false,
     piledriverMode = undefined,
     requireInitialPlanning = undefined,
+    provider = undefined,
     evidenceBasis = undefined,
     caller = "steamroller",
     requiresMutation = undefined,
@@ -702,6 +735,14 @@ export class TrackRunner {
     if (!runId || typeof runId !== "string" || !runId.trim()) {
       throw new Error("Track L execution requires a non-empty runId");
     }
+
+    const redactOpts = { apiKey: this.#runnerOptions?.apiKey, env: this.#runnerOptions?.env };
+    const redact = (text) => redactStudioKey(text, redactOpts);
+    const explicitProvider =
+      provider !== undefined && provider !== null
+        ? normalizeProvider(provider, { required: true, env: this.#runnerOptions?.env })
+        : this.#provider;
+    const providerField = explicitProvider !== undefined ? { provider: explicitProvider } : {};
 
     const effectiveMode = normalizePiledriverMode(piledriverMode, {
       requireInitialPlanning,
@@ -793,12 +834,13 @@ export class TrackRunner {
               bounded_scope: boundedScope,
               acceptance_criteria: acceptanceCriteria,
               plan_version: planVersion,
+              ...providerField,
             })
           );
         } catch (err) {
           if (err instanceof InitialPlanningRequiredError) throw err;
           throw new InitialPlanningRequiredError(
-            `Initial Piledriver planning pass failed for Track L run '${runId}': ${err?.message ?? err}`,
+            redact(`Initial Piledriver planning pass failed for Track L run '${runId}': ${err?.message ?? err}`),
             { cause: err, run_id: runId, plan_version: planVersion }
           );
         }
@@ -956,6 +998,8 @@ export class TrackRunner {
     });
 
     let resolvedWorkerResult = workerResult;
+    let observedProvider = explicitProvider;
+    let observedFallbackFrom = undefined;
     if (resolvedWorkerResult === null && typeof this.#invokeWorker === "function") {
       const harness = composeModelAwareHarness({
         role: effectiveRole,
@@ -963,23 +1007,27 @@ export class TrackRunner {
         track: "L",
         contextDigest,
       });
-      resolvedWorkerResult = unwrapPacket(
-        await this.#invokeWorker(effectiveRole, {
-          run_id: runId,
-          track: "L",
-          task,
-          bounded_scope: boundedScope,
-          acceptance_criteria: acceptanceCriteria,
-          plan_version: planVersion,
-          ...(resolvedPlanningPass?.status === "COMPLETED" && resolvedPlanningPass?.advice
-            ? { planning_advisory: resolvedPlanningPass.advice }
-            : {}),
-          harness,
-        })
-      );
+      const rawWorkerResp = await this.#invokeWorker(effectiveRole, {
+        run_id: runId,
+        track: "L",
+        task,
+        bounded_scope: boundedScope,
+        acceptance_criteria: acceptanceCriteria,
+        plan_version: planVersion,
+        ...(resolvedPlanningPass?.status === "COMPLETED" && resolvedPlanningPass?.advice
+          ? { planning_advisory: resolvedPlanningPass.advice }
+          : {}),
+        ...providerField,
+        harness,
+      });
+      if (rawWorkerResp?.provider) observedProvider = rawWorkerResp.provider;
+      if (rawWorkerResp?.fallback_from) observedFallbackFrom = rawWorkerResp.fallback_from;
+      resolvedWorkerResult = unwrapPacket(rawWorkerResp);
+      if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
+      if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
       if (resolvedWorkerResult?.ok === false) {
         throw new Error(
-          `Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`
+          redact(`Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`)
         );
       }
       if (resolvedWorkerResult?.status === "REROUTE_REQUIRED") {
@@ -996,25 +1044,31 @@ export class TrackRunner {
           track: "L",
           contextDigest,
         });
-        resolvedWorkerResult = unwrapPacket(
-          await this.#invokeWorker(effectiveRole, {
-            run_id: runId,
-            track: "L",
-            task,
-            rerouted_from: reroutedFrom,
-            bounded_scope: boundedScope,
-            acceptance_criteria: acceptanceCriteria,
-            plan_version: planVersion,
-            harness: nextHarness,
-          })
-        );
+        const rawReroutedResp = await this.#invokeWorker(effectiveRole, {
+          run_id: runId,
+          track: "L",
+          task,
+          rerouted_from: reroutedFrom,
+          bounded_scope: boundedScope,
+          acceptance_criteria: acceptanceCriteria,
+          plan_version: planVersion,
+          ...providerField,
+          harness: nextHarness,
+        });
+        if (rawReroutedResp?.provider) observedProvider = rawReroutedResp.provider;
+        if (rawReroutedResp?.fallback_from) observedFallbackFrom = rawReroutedResp.fallback_from;
+        resolvedWorkerResult = unwrapPacket(rawReroutedResp);
+        if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
+        if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
         if (resolvedWorkerResult?.ok === false) {
           throw new Error(
-            `Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`
+            redact(`Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`)
           );
         }
       }
     } else if (resolvedWorkerResult !== null) {
+      if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
+      if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
       resolvedWorkerResult = unwrapPacket(resolvedWorkerResult);
     }
 
@@ -1063,9 +1117,17 @@ export class TrackRunner {
       if (typeof this.#invokeHalo !== "function") {
         throw new Error("Track L requires invokeHalo for mandatory Strix Halo review");
       }
-      rawHalo = unwrapPacket(await this.#invokeHalo(reviewRequest));
+      const haloCallReq = explicitProvider !== undefined
+        ? { ...reviewRequest, provider: explicitProvider }
+        : reviewRequest;
+      const rawHaloResp = await this.#invokeHalo(haloCallReq);
+      if (rawHaloResp?.provider && !observedProvider) observedProvider = rawHaloResp.provider;
+      if (rawHaloResp?.fallback_from && !observedFallbackFrom) {
+        observedFallbackFrom = rawHaloResp.fallback_from;
+      }
+      rawHalo = unwrapPacket(rawHaloResp);
       if (rawHalo?.ok === false) {
-        throw new Error(`Strix Halo invocation failed: ${rawHalo.error || "FAILED"}`);
+        throw new Error(redact(`Strix Halo invocation failed: ${rawHalo.error || "FAILED"}`));
       }
     }
 
@@ -1201,6 +1263,7 @@ export class TrackRunner {
               acceptance_criteria: acceptanceCriteria,
               candidate: escalatedCandidate,
               halo_review: rawHalo,
+              ...providerField,
               ...(escalatedCandidate.delivered_tree_digest
                 ? { delivered_tree_digest: escalatedCandidate.delivered_tree_digest }
                 : {}),
@@ -1213,7 +1276,7 @@ export class TrackRunner {
               status: "INVOCATION_FAILURE",
               evidence: {
                 classification: "OBSERVED",
-                error: String(zenError?.message ?? zenError),
+                error: redact(String(zenError?.message ?? zenError)),
                 result_ref: escalatedResultRef,
               },
             });
@@ -1297,6 +1360,8 @@ export class TrackRunner {
       worker_role: effectiveRole,
       rerouted_from: reroutedFrom,
       reroute_reason: rerouteReason,
+      ...(observedProvider ? { provider: observedProvider } : {}),
+      ...(observedFallbackFrom ? { fallback_from: observedFallbackFrom } : {}),
       ...(resolvedPlanningPass ? { planning_pass: resolvedPlanningPass } : {}),
       worker_result: resolvedWorkerResult,
       halo_review: rawHalo,

@@ -17,6 +17,7 @@ Native Gravity 2.0(NTG 2.0)은 Google Antigravity(`agy`) 위에서 동작하는 
 - **역량(Model)과 권한(Authority)의 분리:** `ModelRouter` (`src/core/model-router.mjs`)의 동적 모델 전환은 모델 지능만 조정할 뿐 역할의 파일 수정·셸·위임·검수 권한을 절대 확장하지 않습니다. `3.8 Flash Low` 한계를 넘는 작업은 `Bobcat` 또는 `Bulldozer`로 재라우팅됩니다.
 - **통합 변경 안전 가드와 관측 우선 텔레메트리:** `hooks/shell-safety-guard.py`가 `run_command`와 파일 수정 도구를 아울러 보호 경로 및 권한 상승을 차단하며, `hooks/telemetry-guard.py`는 단순 횟수 제한 대신 비진행 동일 루프만 최소 개입합니다.
 - **내구성 있는 크래시 복구 및 1.x 호환성:** 소유자 토큰 기반 락, Tactical/Material replan 시 `plan_version` 증가 및 기존 판정 무효화, 1.x `.ntg/ledger.json`·`plan.json`·`plugin.json` 양방향 호환(`src/core/v1-compat.mjs`)을 제공합니다.
+- **Google AI Studio 프로바이더 연동 및 안전한 쿼터 페일오버:** Antigravity(`agy`), 직접 Google AI Studio(`google-ai-studio`, `scripts/studio-runner.mjs`), 하이브리드 `auto` 모드(`--provider <agy|google-ai-studio|auto>` / `NTG_PROVIDER`, 기본값 `agy`)를 지원하며, 역할별 모델 매핑(`src/core/studio-config.mjs`, `NTG_STUDIO_MODEL_<ROLE>`, `.ntg/studio-models.json`), `GOOGLE_AI_STUDIO_API_KEY`(또는 `GOOGLE_API_KEY`) 마스킹, `ROLE_AUTHORITY_TABLE` 필터링 및 `hooks/shell-safety-guard.py` 가드 기반 함수 호출(`src/core/studio-tool-adapter.mjs`), 읽기 전용 역할(`piledriver`, `strix-halo`, `jaguar`, `instinct`)의 투명한 AGY 쿼터 페일오버와 상태 변경/위임 역할의 안전한 state-aware 핸드오프(fail-closed)를 제공합니다.
 
 ## 설치 방법
 
@@ -65,11 +66,11 @@ bunx native-gravity
 ```
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.1.2/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.sh | sh
 ```
 
 ```powershell
-irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.1.2/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.ps1 | iex
 ```
 
 `ntg update`는 기존 설치(npm, Bun, curl, irm)를 최신 릴리스로 업그레이드하고 이전 -> 새 버전을 출력합니다.
@@ -89,5 +90,7 @@ irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.1.2/scripts/inst
 ```text
 /ntg graph
 ```
+
+직접 Google AI Studio 또는 하이브리드 페일오버 모드를 사용하려면 `--provider <agy|google-ai-studio|auto>` 옵션을 지정하거나 `NTG_PROVIDER=auto` 및 `GOOGLE_AI_STUDIO_API_KEY=...` 환경 변수를 설정하세요(역할별 모델 매핑과 페일오버 규칙은 [docs/usage.md](../usage.md) 참고).
 
 자세한 사용법은 [docs/usage.md](../usage.md), NTG 2.0 아키텍처 개요는 [docs/architecture.md](../architecture.md), 현재 동작 상태와 검증 기록은 [docs/status.md](../status.md)에서 확인할 수 있습니다.

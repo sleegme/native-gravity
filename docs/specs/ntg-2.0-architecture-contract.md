@@ -23,7 +23,7 @@ This document is the canonical architecture contract for Native Gravity 2.0 (Sea
 5. [Model-Aware Harness & Observation-First Telemetry](#5-model-aware-harness--observation-first-telemetry)
 6. [Universal Mutation Safety Guard](#6-universal-mutation-safety-guard)
 7. [Simple `/ntg` User Entry Flow](#7-simple-ntg-user-entry-flow)
-8. [Decision Invariants (`DI-NTG2-00` .. `DI-NTG2-07`)](#8-decision-invariants-di-ntg2-00--di-ntg2-07)
+8. [Decision Invariants (`DI-NTG2-00` .. `DI-NTG2-08`)](#8-decision-invariants-di-ntg2-00--di-ntg2-08)
 
 ---
 
@@ -87,7 +87,43 @@ When a task exceeds a lightweight worker's capability (`3.8 Flash Low` on Jaguar
 ### 2.3 Selective Initial Piledriver Planning & Runtime Quota Failover Scope (v2.1.2)
 
 - **Selective initial Piledriver planning (`--piledriver <auto|always|never>`):** Replacing the v2.1.0 unconditional mandatory pass, each new `plan_version` evaluates initial planning policy (`auto` default: skips bounded, clear single-milestone Track S and Track L tasks; invokes one bounded `READ_ONLY` Piledriver advisory pass for Track M, multi-milestone/dependency plans, high-risk/architectural/ambiguous tasks, or explicit `always` / `requireInitialPlanning: true`; `never` skips initial planning). Both `COMPLETED` (invoked) and `SKIPPED` outcomes are persisted per `plan_version` with `invoked`, `decision_reason`, `decision_signals`, and `adopted: false` in `ledger.evidence.initial_planning[plan_version]` and Track L standalone `PLANNING_COMPLETED` / `PLANNING_SKIPPED` receipts (keyed by deterministic `(run_id, plan_version)`), preserving same-`plan_version` idempotency on resumes, retries, and subsequent milestones while re-evaluating after Tactical/Material replans (new `plan_version`). When invoked, interactive AGY Steamroller sessions review the advisory directly, headless CLI (`ntg-vnext`) applies the fail-closed supervisory gate (`inspectPlanningAdvisory` + optional `reviewPlanningAdvice`) halting with `NEEDS_REPLAN` (exit code `2`) on structured defects or blocking prose recommendations, and unavailability of both `Carbon High` and `Argon High` (or invalid advisory shape) fails closed (`PILEDRIVER_PLANNING_UNAVAILABLE`). Skipping initial planning never disables downstream `NEEDS_DEEP` escalation.
-- **Runtime quota failover scope:** Lazy transparent quota-exhaustion failover across `priorityCandidates` operates inside `scripts/runner.mjs::invoke()` strictly for truly `READ_ONLY`, undelegating, non-ledger-writing roles (`piledriver`: `Carbon High -> Argon High`) without preflighting lower-priority candidates before a healthy primary runs. Effectful/delegating roles (`steamroller`, `bulldozer`, `navi`) are never transparently replayed on quota failure; `steamroller` surfaces a state-aware handoff hint (`requires_state_aware_handoff`, `fallback_candidate`), and interactive top-level AGY Steamroller sessions remain governed by host AGY model selection.
+- **Runtime quota failover scope:** Lazy transparent quota-exhaustion failover across `priorityCandidates` operates inside `scripts/runner.mjs::invoke()` strictly for truly `READ_ONLY`, undelegating, non-ledger-writing roles (`piledriver`: `Carbon High -> Argon High`) without preflighting lower-priority candidates before a healthy primary runs. Effectful/delegating roles (`steamroller`, `bulldozer`, `navi`) are never transparently replayed on quota failure; `steamroller` surfaces a state-aware handoff hint (`requires_state_aware_handoff`, `fallback_candidate`), and interactive top-level AGY Steamroller sessions remain governed by host AGY model selection. Cross-provider AGY -> Google AI Studio quota failover obeys the same safety boundary (see §2.4).
+
+### 2.4 Google AI Studio Provider Integration, Model Mapping, Guarded Tool Calling & Safe Failover (v2.2.0)
+
+NTG 2.2.0 adds a direct **Google AI Studio** execution lane (`src/core/studio-config.mjs`, `src/core/model-router.mjs`, `src/core/studio-tool-adapter.mjs`, `scripts/studio-runner.mjs`, `scripts/runner.mjs`, `scripts/ntg-vnext.mjs`, `scripts/ntg-command.mjs`, `src/runtime/steamroller-controller.mjs`, `src/runtime/track-runner.mjs`) alongside the default Antigravity (`agy`) harness while preserving every NTG 2.0/2.1 authority and verification invariant.
+
+- **Provider selection & fail-closed validation:** Supported providers are `agy` (default), `google-ai-studio`, and `auto`, selected via `--provider <agy|google-ai-studio|auto>`, `NTG_PROVIDER`, or programmatic `opts.provider`. Unknown or invalid provider values fail closed with `UNKNOWN_PROVIDER`.
+- **Cross-provider Capability vs. Authority Decoupling:** `resolveStudioRoute()` and `resolveRouteForProvider()` bind strictly to the immutable `ROLE_AUTHORITY_TABLE` and reject any authority-expansion fields with `AuthorityExpansionError`. Switching providers or overriding Studio models changes capability/intelligence only and never expands a role's tool permissions, mutation authority, delegation authority, or verification requirements.
+- **Credentials & API key redaction:** Reads `GOOGLE_AI_STUDIO_API_KEY` (primary) or `GOOGLE_API_KEY` (fallback) and sends the credential solely as the `?key=` query parameter to `https://generativelanguage.googleapis.com/v1beta`. `redactStudioKey` and `redactStructuredValue` redact both raw and URL-encoded keys across all results, errors, `stderr` (before truncation), tool outputs, logs, telemetry, and persisted ledger state.
+- **Per-role default model mapping (`STUDIO_ROLE_DEFAULT_MODELS`) & 8-level deterministic precedence:**
+  - `gemini-2.5-pro`: `steamroller`, `piledriver`, `bulldozer`, `strix-halo`, `zen`, `instinct`
+  - `gemini-2.5-flash`: `bobcat`
+  - `navi` (`STUDIO_UNSUPPORTED_ROLES`) requires isolated desktop/MCP execution (`cu` MCP + private HOME) and fails closed (`STUDIO_ROLE_UNSUPPORTED`) on `google-ai-studio`
+  - `gemini-2.5-flash-lite`: `jaguar`, `puma`
+  - Deterministic resolution order (`src/core/studio-config.mjs`):
+    1. Explicit `opts.studioModel` / `opts.model` / `opts.modelOverride`
+    2. Per-role environment variable `NTG_STUDIO_MODEL_<ROLE>` (e.g. `NTG_STUDIO_MODEL_STRIX_HALO`)
+    3. Per-role entry in `NTG_STUDIO_MODELS_JSON`
+    4. Global environment variable `NTG_STUDIO_MODEL`
+    5. `"default"` / `"*"` entry in `NTG_STUDIO_MODELS_JSON`
+    6. Per-role entry in `.ntg/studio-models.json` (or `NTG_STUDIO_CONFIG_PATH`)
+    7. `"default"` / `"*"` entry in the config file
+    8. Built-in `STUDIO_ROLE_DEFAULT_MODELS[role]`
+- **Guarded tool-adapter function calling (`src/core/studio-tool-adapter.mjs`, `scripts/studio-runner.mjs`):** `studio-runner.mjs` never implements an unguarded standalone file or shell executor. When tool calling is enabled (`enableTools: true`, bounded multi-turn loop with `DEFAULT_MAX_TOOL_TURNS = 8` sharing a single wall-clock `deadlineMs` across turns, guards, commands, and delegations), Gemini `functionDeclarations` are filtered strictly from `ROLE_AUTHORITY_TABLE`:
+  - `piledriver`, `strix-halo`, `jaguar`, `instinct`: `read_file`, `list_dir`
+  - `steamroller`: `read_file`, `list_dir`, `invoke_subagent` (Studio-supported `allowedDelegations`, excluding `navi`)
+  - `navi`: unsupported on Studio (`STUDIO_ROLE_UNSUPPORTED`, fail-closed)
+  - `puma`: `read_file`, `list_dir`, `write_file`, `edit_file`
+  - `zen`: `read_file`, `list_dir`, `run_command`
+  - `bobcat`: `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` (`["strix-halo"]`)
+  - `bulldozer`: `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` (`["jaguar", "puma", "bobcat", "strix-halo"]`)
+  Every `functionCall` is validated against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file`/`list_dir` and caller/recursion/depth bounds for `invoke_subagent`), and every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) passes through the real Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`) before execution, failing closed on denial, timeout, or malformed/non-zero guard exit.
+- **Pre-invocation AGY catalog fallback vs. post-launch runtime AGY quota failover:**
+  - *Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):* When AGY catalog/slug discovery fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`) and a Studio API key is configured, no AGY subprocess has executed yet (no replay risk), so `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any Studio-supported role (`isStudioSupportedRole`, excluding `navi`) with `provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason` (no `fallback_from_slug`; `studioFallback: true` alone does not trigger this pre-invocation path).
+  - *Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):* When an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED` (and a Studio API key is configured):
+    - Strictly read-only, side-effect-free roles (`isStrictlyReadOnlyRole`: `piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio`, attaching explicit provenance (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`).
+    - Effectful, delegating, shell-verifying, or desktop roles (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) **never** blindly replay on Studio; they fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint`.
 
 ---
 
@@ -166,6 +202,7 @@ Because Bulldozer (`Hydrogen XHigh`) gains general `run_command` shell access an
 3. **Privilege-escalation & credential-bypass prevention**: Deny `sudo -S`/`--stdin`, password-guessing loops, `su`, `pkexec`, localhost root SSH, shell-history credential mining (`.bash_history`/`.zsh_history`), and wrapper/pipe/subshell equivalents.
 4. **Unauthorized persistent/destructive effect prevention**: Deny exploratory full-system upgrades (`apt/apt-get`, `pacman/yay/paru`, `dnf/yum`, `zypper`) and unauthorized destructive host/repo mutations.
 5. **Environment & marker anti-spoofing**: Deny commands attempting to unset/override `NTG_ACTIVE_ROLE`, `NTG_SUPERVISOR_PID`, or `SKIP_LIVE_TESTS`.
+6. **Google AI Studio tool-adapter parity**: `src/core/studio-tool-adapter.mjs` validates every Studio `functionCall` against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file`/`list_dir` and `allowedDelegations`/`allowedCallers`/caller-binding/recursion/depth bounds for `invoke_subagent`), shares one wall-clock `deadlineMs` across turns, guards, commands, and delegations, and routes every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) through these exact Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`), failing closed on denial, timeout, or malformed/non-zero guard exit.
 
 ---
 
@@ -173,10 +210,11 @@ Because Bulldozer (`Hydrogen XHigh`) gains general `run_command` shell access an
 
 - `/ntg <task>` routes seamlessly across Track L (`DESIGN_DEFAULT` lightweight direct execution + Halo), Track S, and Track M (1x initial plain-language approval on normal path; Material Replan and destructive/external gates as explicit exceptions).
 - `/ntg status`, `/ntg graph`, and `/ntg version` run cleanly via packaged `scripts/ntg-command.mjs` without requiring `$NTG` environment variables or exposing internal ledger/`result_ref` terminology in normal user communication (#200).
+- Provider selection (`--provider <agy|google-ai-studio|auto>` or `NTG_PROVIDER`, default `agy`) is validated fail-closed (`UNKNOWN_PROVIDER`) and forwarded cleanly through `scripts/ntg-command.mjs`, `scripts/ntg-vnext.mjs`, `src/runtime/steamroller-controller.mjs`, and `src/runtime/track-runner.mjs`.
 
 ---
 
-## 8. Decision Invariants (`DI-NTG2-00` .. `DI-NTG2-07`)
+## 8. Decision Invariants (`DI-NTG2-00` .. `DI-NTG2-08`)
 
 - `DI-NTG2-00`: Separate `m0` governing-spec verification (`tests/test_governing_spec.mjs`, decoupling `rules/orchestration.md` from `tests/test_role_guidance.mjs`) from `m2` agent-file updates (`agents/*.md`).
 - `DI-NTG2-01`: Hybrid interactive `Steamroller` + `LedgerKernel`; dynamic model routing decoupled from role authority.
@@ -186,3 +224,4 @@ Because Bulldozer (`Hydrogen XHigh`) gains general `run_command` shell access an
 - `DI-NTG2-05`: Strict separation of Halo (`HALO_LIGHTWEIGHT` on Track L) from Zen (`ZEN_DURABLE` on Track S/M); Halo binding & staleness invalidation; Tactical Replan full Zen GO revalidation.
 - `DI-NTG2-06`: Model-Aware Harness (Model-Common Calibration + Role-Specific Directives + ContextDigest + Lightweight Worker Harness) + observation-first telemetry (`hooks/telemetry-guard.py`) completely replacing hard-count `budget-guard`.
 - `DI-NTG2-07`: Ground-up clean-room runtime rewrite with verified 1.x `ledger.json`, `plan.json`, and `plugin.json` round-trip compatibility (`src/core/v1-compat.mjs`, `tests/test_v1_compat_roundtrip.mjs`).
+- `DI-NTG2-08`: Google AI Studio provider integration (`v2.2.0`): fail-closed provider selection (`agy`, `google-ai-studio`, `auto`; `UNKNOWN_PROVIDER`), `ROLE_AUTHORITY_TABLE` decoupling (`AuthorityExpansionError`), deterministic 8-level Studio model mapping, raw + URL-encoded API key redaction (`redactStudioKey` / `redactStructuredValue`), guarded tool-adapter function calling (`src/core/studio-tool-adapter.mjs` via `hooks/shell-safety-guard.py` + `hooks/zen-shell-guard.py`, plus `ROLE_AUTHORITY_TABLE`-bounded `invoke_subagent` delegation and shared `deadlineMs`), pre-invocation `--provider auto` fallback across `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()`, and safe AGY quota failover restricted to `isStrictlyReadOnlyRole` (`piledriver`, `strix-halo`, `jaguar`, `instinct`) with fail-closed `requires_state_aware_handoff: true` for effectful/delegating/shell/desktop roles.

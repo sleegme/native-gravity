@@ -12,6 +12,11 @@ import {
   ROLE_MODEL_TABLE,
   UnresolvedModelSlugError,
   InvalidHandoffPacketError,
+  PROVIDER_AGY,
+  PROVIDER_STUDIO,
+  PROVIDER_AUTO,
+  isStrictlyReadOnlyRole,
+  resetArgonQuotaBreaker,
   parseInstalledModels,
   listInstalledModels,
   matchesPolicy,
@@ -1890,6 +1895,391 @@ runTest("7.4: instinct handoff packets fail closed like the other runner roles",
     }
     assert.ok(caught instanceof InvalidHandoffPacketError, `Expected rejection for '${field}'`);
     assert.ok(caught.message.includes(`Forbidden conversational state field in handoff packet: "${field}"`));
+  }
+});
+
+// =============================================================================
+// Section 8: Hybrid Provider Selection & Safe AGY Quota Failover (NTG 2.2.0 M3)
+// =============================================================================
+
+async function runAsyncTest(name, fn) {
+  try {
+    await fn();
+    console.log(`[PASS] ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`[FAIL] ${name}`);
+    console.error(`       ${err.message}`);
+    failed++;
+  }
+}
+
+runTest("8.1: isStrictlyReadOnlyRole classifies all 10 NTG roles accurately", () => {
+  for (const ro of ["piledriver", "strix-halo", "strix_halo", "jaguar", "instinct"]) {
+    assert.strictEqual(isStrictlyReadOnlyRole(ro), true, `Expected ${ro} to be strictly read-only`);
+  }
+  for (const eff of ["steamroller", "bulldozer", "bobcat", "puma", "zen", "navi", "unknown-role"]) {
+    assert.strictEqual(isStrictlyReadOnlyRole(eff), false, `Expected ${eff} NOT to be strictly read-only`);
+  }
+});
+
+runTest("8.2: Invalid opts.provider or NTG_PROVIDER fails closed synchronously with UNKNOWN_PROVIDER", () => {
+  const secretKey = "AIzaSyBadProviderKey+Secret=999";
+  const badOpt = invoke("piledriver", { task: "Check" }, {
+    provider: `invalid-${secretKey}`,
+    apiKey: secretKey,
+  });
+  assert.strictEqual(typeof badOpt?.then, "undefined", "Invalid provider must return synchronously");
+  assert.strictEqual(badOpt.ok, false);
+  assert.strictEqual(badOpt.error, "UNKNOWN_PROVIDER");
+  assert.strictEqual(badOpt.message.includes(secretKey), false, "API key must be redacted from error");
+
+  const badEnv = invoke("piledriver", { task: "Check" }, {
+    env: { NTG_PROVIDER: "not-a-provider", GOOGLE_AI_STUDIO_API_KEY: secretKey },
+  });
+  assert.strictEqual(badEnv.ok, false);
+  assert.strictEqual(badEnv.error, "UNKNOWN_PROVIDER");
+});
+
+runTest("8.3: Default provider remains synchronous 'agy' when provider / NTG_PROVIDER is unset", () => {
+  const root = mkdtempSync(join(tmpdir(), "ntg-default-agy-"));
+  const mockAgy = join(root, "mock-agy.mjs");
+  writeFileSync(mockAgy, `#!/usr/bin/env node
+console.log(JSON.stringify({ status: "SUCCESS", response: '{"status":"READY"}', usage: { input_tokens: 10, output_tokens: 5 } }));
+`, { mode: 0o755 });
+  try {
+    const res = invoke("piledriver", { task: "Default provider check" }, {
+      agyPath: mockAgy,
+      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      env: { NTG_PROVIDER: "" },
+    });
+    assert.strictEqual(typeof res?.then, "undefined", "Default agy invoke must stay synchronous");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.provider, PROVIDER_AGY);
+    assert.strictEqual(res.slug, "gemini-4-argon-high");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await runAsyncTest("8.4: Explicit google-ai-studio provider via opts and NTG_PROVIDER routes through invokeStudio with guarded tools & authority decoupling", async () => {
+  const workDir = mkdtempSync(join(tmpdir(), "ntg-runner-studio-"));
+  mkdirSync(join(workDir, ".ntg"), { recursive: true });
+  writeFileSync(join(workDir, ".ntg", "ledger.json"), '{"goal":"protected"}\n');
+  writeFileSync(join(workDir, "hello.txt"), "studio-hello\n");
+  const apiKey = "AIzaSyRunnerStudio+Key=1234";
+  const seenRequests = [];
+
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    seenRequests.push({ url, body });
+    if (seenRequests.length === 1) {
+      // Turn 1: model attempts to write protected .ntg/ledger.json -> must be denied by real shell-safety-guard.py
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        json: async () => ({
+          candidates: [{
+            content: {
+              role: "model",
+              parts: [{
+                functionCall: {
+                  name: "write_file",
+                  args: { path: ".ntg/ledger.json", content: "tampered" },
+                },
+              }],
+            },
+          }],
+          usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 8, totalTokenCount: 28 },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({
+        candidates: [{
+          content: {
+            role: "model",
+            parts: [{ text: '{"status":"DONE","summary":"guarded"}' }],
+          },
+        }],
+        usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 10, totalTokenCount: 25 },
+      }),
+    };
+  };
+
+  try {
+    // 1. Explicit opts.provider with NTG_STUDIO_MODEL_BULLDOZER override
+    const bdRes = await invoke("bulldozer", { task: "Verify guarded studio tool loop" }, {
+      provider: PROVIDER_STUDIO,
+      cwd: workDir,
+      apiKey,
+      env: { NTG_STUDIO_MODEL_BULLDOZER: "gemini-2.5-pro-exp" },
+      fetchImpl: mockFetch,
+    });
+    assert.strictEqual(bdRes.ok, true, JSON.stringify(bdRes));
+    assert.strictEqual(bdRes.provider, PROVIDER_STUDIO);
+    assert.strictEqual(bdRes.model, "gemini-2.5-pro-exp");
+    assert.strictEqual(bdRes.slug, "gemini-2.5-pro-exp");
+    assert.strictEqual(bdRes.turns, 2);
+    assert.strictEqual(bdRes.toolCalls.length, 1);
+    assert.strictEqual(bdRes.toolCalls[0].denied, true, "Protected path write must be denied by real guard");
+    assert.strictEqual(readFileSync(join(workDir, ".ntg", "ledger.json"), "utf8"), '{"goal":"protected"}\n');
+    // Verify Gemini functionDeclarations were sent
+    assert.ok(Array.isArray(seenRequests[0].body.tools) && seenRequests[0].body.tools[0].functionDeclarations.length > 0);
+    // Verify usage normalization for LedgerKernel rollup
+    assert.strictEqual(bdRes.usage.promptTokenCount, 35);
+    assert.strictEqual(bdRes.usage.candidatesTokenCount, 18);
+    assert.strictEqual(bdRes.usage.totalTokenCount, 53);
+    assert.strictEqual(bdRes.usage.input_tokens, 35);
+    assert.strictEqual(bdRes.usage.output_tokens, 18);
+    assert.strictEqual(bdRes.usage.total_tokens, 53);
+
+    // 2. Via NTG_PROVIDER env var
+    const envRes = await invoke("piledriver", { task: "Plan via env provider" }, {
+      cwd: workDir,
+      env: { NTG_PROVIDER: PROVIDER_STUDIO, GOOGLE_AI_STUDIO_API_KEY: apiKey },
+      fetchImpl: async (url) => {
+        assert.ok(url.includes("/models/gemini-2.5-pro:generateContent"));
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: '{"recommendation":"PROCEED"}' }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+        };
+      },
+    });
+    assert.strictEqual(envRes.ok, true, JSON.stringify(envRes));
+    assert.strictEqual(envRes.provider, PROVIDER_STUDIO);
+    assert.strictEqual(envRes.model, "gemini-2.5-pro");
+
+    // 3. Authority expansion is strictly rejected even on google-ai-studio
+    const expRes = await invoke("piledriver", { task: "Try expand" }, {
+      provider: PROVIDER_STUDIO,
+      apiKey,
+      expandTools: true,
+      fetchImpl: async () => { throw new Error("fetch must not be called on authority expansion"); },
+    });
+    assert.strictEqual(expRes.ok, false);
+    assert.strictEqual(expRes.error, "AUTHORITY_EXPANSION_DENIED");
+    assert.strictEqual(expRes.provider, PROVIDER_STUDIO);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+await runAsyncTest("8.5: Auto quota failover transparently fails over strictly READ_ONLY roles to Studio while failing closed with handoff hint for effectful roles", async () => {
+  resetArgonQuotaBreaker();
+  const root = mkdtempSync(join(tmpdir(), "ntg-auto-failover-"));
+  const secretKey = "AIzaSyFailover+Secret/Key=777";
+  const encodedKey = encodeURIComponent(secretKey);
+  const callsFile = join(root, "agy-calls.txt");
+  const quotaAgy = join(root, "quota-agy.mjs");
+  writeFileSync(quotaAgy, `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+const slug = argv[argv.indexOf("--model") + 1];
+appendFileSync(${JSON.stringify(callsFile)}, slug + "\\n");
+process.stderr.write('AGY_ERROR: RESOURCE_EXHAUSTED Individual quota reached. Resets in 2h0m0s. key=${secretKey}\\n');
+process.exit(3);
+`, { mode: 0o755 });
+
+  const catalog = [
+    { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+    { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
+    { slug: "gemini-4-neon-medium", description: "Gemini 4 Neon (Medium)" },
+    { slug: "gemini-4-argon-medium", description: "Gemini 4 Argon (Medium)" },
+    { slug: "claude-opus-5-5-low", description: "Claude Opus 5.5 (Low)" },
+  ];
+
+  let studioCalls = 0;
+  const mockStudioFetch = async (url) => {
+    studioCalls += 1;
+    assert.ok(url.includes(encodedKey));
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({
+        candidates: [{ content: { parts: [{ text: '{"recommendation":"PROCEED_VIA_STUDIO"}' }] } }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 6, totalTokenCount: 18 },
+      }),
+    };
+  };
+
+  try {
+    // 1. Strictly READ_ONLY role (piledriver) with provider: 'auto' fails over to Studio on ARGON_QUOTA_EXHAUSTED
+    const pdRes = await invoke("piledriver", { task: "Plan failover" }, {
+      provider: PROVIDER_AUTO,
+      agyPath: quotaAgy,
+      installedModels: catalog,
+      apiKey: secretKey,
+      fetchImpl: mockStudioFetch,
+    });
+    assert.strictEqual(pdRes.ok, true, JSON.stringify(pdRes));
+    assert.strictEqual(pdRes.provider, PROVIDER_STUDIO);
+    assert.strictEqual(pdRes.fallback_from, PROVIDER_AGY);
+    assert.strictEqual(pdRes.fallback_from_slug, "gemini-4-argon-high");
+    assert.strictEqual(pdRes.fallback_reason, "ARGON_QUOTA_EXHAUSTED");
+    assert.strictEqual(pdRes.model, "gemini-2.5-pro");
+    assert.strictEqual(pdRes.attempts, 2);
+    assert.strictEqual(studioCalls, 1);
+
+    // 2. Strictly READ_ONLY role (instinct) with studioFallback: true fails over on RESOURCE_EXHAUSTED
+    const instRes = await invoke("instinct", { task: "Reframe failover" }, {
+      studioFallback: true,
+      agyPath: quotaAgy,
+      installedModels: catalog,
+      apiKey: secretKey,
+      fetchImpl: mockStudioFetch,
+    });
+    assert.strictEqual(instRes.ok, true, JSON.stringify(instRes));
+    assert.strictEqual(instRes.provider, PROVIDER_STUDIO);
+    assert.strictEqual(instRes.fallback_from, PROVIDER_AGY);
+    assert.strictEqual(instRes.fallback_from_slug, "claude-opus-5-5-low");
+    assert.strictEqual(instRes.attempts, 2);
+    assert.strictEqual(studioCalls, 2);
+
+    // 3. Strictly READ_ONLY role without Studio API key fails closed without calling Studio
+    const noKeyRes = invoke("instinct", { task: "No key failover" }, {
+      provider: PROVIDER_AUTO,
+      agyPath: quotaAgy,
+      installedModels: catalog,
+      env: { GOOGLE_AI_STUDIO_API_KEY: "", GOOGLE_API_KEY: "" },
+      fetchImpl: async () => { throw new Error("Studio must not be called without API key"); },
+    });
+    assert.strictEqual(typeof noKeyRes?.then, "undefined", "No-key failure returns synchronously");
+    assert.strictEqual(noKeyRes.ok, false);
+    assert.strictEqual(noKeyRes.provider, PROVIDER_AGY);
+
+    // 4. Effectful role (bulldozer) NEVER replays on Studio; fails closed with state-aware handoff hint & redacts key
+    const bdRes = invoke("bulldozer", { task: "Effectful milestone" }, {
+      provider: PROVIDER_AUTO,
+      agyPath: quotaAgy,
+      installedModels: catalog,
+      apiKey: secretKey,
+      fetchImpl: async () => { throw new Error("Effectful bulldozer must NEVER replay on Studio"); },
+    });
+    assert.strictEqual(typeof bdRes?.then, "undefined", "Effectful fail-closed must return synchronously");
+    assert.strictEqual(bdRes.ok, false);
+    assert.strictEqual(bdRes.provider, PROVIDER_AGY);
+    assert.strictEqual(bdRes.attempts, 1);
+    assert.strictEqual(bdRes.requires_state_aware_handoff, true);
+    assert.strictEqual(bdRes.fallback_provider, PROVIDER_STUDIO);
+    assert.strictEqual(bdRes.fallback_studio_model, "gemini-2.5-pro");
+    assert.strictEqual(bdRes.fallback_candidate, "gemini-2.5-pro");
+    assert.ok(typeof bdRes.handoff_hint === "string" && bdRes.handoff_hint.includes("--provider google-ai-studio"));
+    assert.strictEqual(JSON.stringify(bdRes).includes(secretKey), false, "Raw API key must never leak");
+    assert.strictEqual(JSON.stringify(bdRes).includes(encodedKey), false, "Encoded API key must never leak");
+
+    // 5. Delegating role (steamroller) NEVER replays on Studio; preserves AGY fallback_candidate + adds Studio handoff hint
+    resetArgonQuotaBreaker();
+    const srRes = invoke("steamroller", { task: "Orchestrate" }, {
+      provider: PROVIDER_AUTO,
+      agyPath: quotaAgy,
+      installedModels: catalog,
+      apiKey: secretKey,
+      fetchImpl: async () => { throw new Error("Delegating steamroller must NEVER replay on Studio"); },
+    });
+    assert.strictEqual(srRes.ok, false);
+    assert.strictEqual(srRes.attempts, 1);
+    assert.strictEqual(srRes.requires_state_aware_handoff, true);
+    assert.strictEqual(srRes.fallback_candidate, "gemini-4-argon-medium");
+    assert.strictEqual(srRes.fallback_provider, PROVIDER_STUDIO);
+    assert.strictEqual(srRes.fallback_studio_model, "gemini-2.5-pro");
+    assert.ok(typeof srRes.handoff_hint === "string" && srRes.handoff_hint.includes("--provider google-ai-studio"));
+    assert.strictEqual(studioCalls, 2, "Studio fetch must never be called for effectful/delegating roles");
+  } finally {
+    resetArgonQuotaBreaker();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await runAsyncTest("8.6: invoke() recursively redacts Studio API keys across AGY response, raw object, details, stdout, and string raw outputs when configured in env", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ntg-agy-redact-"));
+  const secretKey = "AIzaSyAgyOutput+Secret/Key=3344";
+  const encodedKey = encodeURIComponent(secretKey);
+  const catalog = [
+    { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+  ];
+
+  const echoSuccessAgy = join(root, "echo-success-agy.mjs");
+  writeFileSync(echoSuccessAgy, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  status: "SUCCESS",
+  response: "debug raw=${secretKey} encoded=${encodedKey}",
+  usage: { input_tokens: 5, output_tokens: 5, total_tokens: 10 },
+}) + "\\n");
+process.exit(0);
+`, { mode: 0o755 });
+
+  const echoModelErrorAgy = join(root, "echo-model-error-agy.mjs");
+  writeFileSync(echoModelErrorAgy, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  status: "ERROR",
+  message: "model boom raw=${secretKey} encoded=${encodedKey}",
+  nested: { trace: "key=${secretKey}" },
+}) + "\\n");
+process.exit(0);
+`, { mode: 0o755 });
+
+  const echoRawErrorAgy = join(root, "echo-raw-error-agy.mjs");
+  writeFileSync(echoRawErrorAgy, `#!/usr/bin/env node
+process.stdout.write("not-json leak raw=${secretKey} encoded=${encodedKey}\\n");
+process.exit(0);
+`, { mode: 0o755 });
+
+  try {
+    // 1. SUCCESS envelope: both response AND structured raw object must be redacted
+    const okRes = invoke("piledriver", { task: "Inspect output redaction" }, {
+      agyPath: echoSuccessAgy,
+      installedModels: catalog,
+      env: { GOOGLE_AI_STUDIO_API_KEY: secretKey },
+    });
+    assert.strictEqual(okRes.ok, true, JSON.stringify(okRes));
+    const okSerialized = JSON.stringify(okRes);
+    assert.strictEqual(okSerialized.includes(secretKey), false, "Raw Studio API key must never appear anywhere in SUCCESS result (including raw object)");
+    assert.strictEqual(okSerialized.includes(encodedKey), false, "URL-encoded Studio API key must never appear anywhere in SUCCESS result");
+    assert.strictEqual(okRes.response.includes("[redacted]"), true, "Redacted AGY response must contain marker");
+    if (okRes.raw && typeof okRes.raw === "object") {
+      assert.strictEqual(String(okRes.raw.response || "").includes("[redacted]"), true, "Structured raw.response must be redacted");
+    }
+
+    // 2. MODEL_ERROR envelope: structured details object must be recursively redacted
+    const modelErrRes = invoke("piledriver", { task: "Inspect model error details redaction" }, {
+      agyPath: echoModelErrorAgy,
+      installedModels: catalog,
+      env: { GOOGLE_AI_STUDIO_API_KEY: secretKey },
+    });
+    assert.strictEqual(modelErrRes.ok, false);
+    assert.strictEqual(modelErrRes.error, "MODEL_ERROR");
+    const errSerialized = JSON.stringify(modelErrRes);
+    assert.strictEqual(errSerialized.includes(secretKey), false, "Raw Studio API key must never appear in MODEL_ERROR details");
+    assert.strictEqual(errSerialized.includes(encodedKey), false, "URL-encoded Studio API key must never appear in MODEL_ERROR details");
+    assert.strictEqual(modelErrRes.details?.message?.includes("[redacted]"), true, "MODEL_ERROR details.message must contain redaction marker");
+    assert.strictEqual(modelErrRes.details?.nested?.trace?.includes("[redacted]"), true, "Nested MODEL_ERROR details must contain redaction marker");
+
+    // 3. Invalid JSON stdout: string raw must be redacted
+    const rawErrRes = invoke("piledriver", { task: "Inspect raw output redaction" }, {
+      agyPath: echoRawErrorAgy,
+      installedModels: catalog,
+      env: { GOOGLE_AI_STUDIO_API_KEY: secretKey },
+    });
+    assert.strictEqual(rawErrRes.ok, false);
+    assert.strictEqual(rawErrRes.error, "INVALID_OUTPUT");
+    assert.strictEqual(typeof rawErrRes.raw, "string");
+    const rawErrSerialized = JSON.stringify(rawErrRes);
+    assert.strictEqual(rawErrSerialized.includes(secretKey), false, "Raw Studio API key must never appear in INVALID_OUTPUT result");
+    assert.strictEqual(rawErrSerialized.includes(encodedKey), false, "URL-encoded Studio API key must never appear in INVALID_OUTPUT result");
+    assert.strictEqual(rawErrRes.raw.includes("[redacted]"), true, "Redacted string raw must contain marker");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
