@@ -244,21 +244,17 @@ export function invokeNativeSpecialist(role, slice, opts = {}) {
     if (discoveryRem <= 0) {
       throw createDeadlineTimeoutError(normalizedRole);
     }
-    if (
-      resolvedProvider === PROVIDER_AGY &&
-      typeof opts.slug === "string" &&
-      opts.slug.trim()
-    ) {
-      slug = opts.slug.trim();
-    } else {
-      slug = resolveSlug(normalizedRole, {
-        ...opts,
-        ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
-        installedModels,
-        timeout: Math.max(1, discoveryRem),
-        ...(shouldEscalate ? { escalate: true } : {}),
-      });
-    }
+    const slugResolutionOpts = {
+      ...opts,
+      ...(opts.slug !== undefined && modelOverride === undefined
+        ? { modelOverride: opts.slug }
+        : {}),
+      ...(explicitAgyPath ? { agyPath: explicitAgyPath } : { agyPath: undefined }),
+      installedModels,
+      timeout: Math.max(1, discoveryRem),
+      ...(shouldEscalate ? { escalate: true } : {}),
+    };
+    slug = resolveSlug(normalizedRole, slugResolutionOpts);
   } catch (err) {
     if (
       resolvedProvider === PROVIDER_AUTO &&

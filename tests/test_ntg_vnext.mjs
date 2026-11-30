@@ -4836,3 +4836,95 @@ esac
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('PR #247 Round 5: nativeSpecialist validates opts.slug through resolveSlug (rejects excluded/uninstalled slugs, accepts installed)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-slug-hardening-'));
+  try {
+    const mockAgy = join(dir, 'mock-agy-slug.sh');
+    const spawnLog = join(dir, 'spawns.log');
+    writeFileSync(
+      mockAgy,
+      `#!/bin/sh
+echo "$*" >> ${JSON.stringify(spawnLog)}
+echo '{"status":"SUCCESS","response":"{\\"verdict\\":\\"ACCEPT\\"}"}'
+`,
+      'utf8'
+    );
+    chmodSync(mockAgy, 0o755);
+
+    let studioCalls = 0;
+    const countingFetch = async () => {
+      studioCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '{"verdict":"ACCEPT"}' }] } }],
+        }),
+      };
+    };
+
+    const installedModels = ['gemini-4-neon-medium', 'gemini-pro-orchestrator-g1-pro'];
+
+    // 1. Excluded opts.slug is rejected under both provider: 'agy' and provider: 'auto' (0 spawns, 0 Studio calls)
+    for (const provider of ['agy', 'auto']) {
+      assert.throws(
+        () =>
+          nativeSpecialist(
+            'strix-halo',
+            { milestone_id: 'M1' },
+            {
+              agyPath: mockAgy,
+              installedModels,
+              provider,
+              slug: 'gemini-pro-orchestrator-g1-pro',
+              apiKey: 'AIzaTestSlugHardening123',
+              fetchImpl: countingFetch,
+              cwd: dir,
+            }
+          ),
+        (err) => err?.reason === 'EXCLUDED_MODEL'
+      );
+    }
+
+    // 2. Uninstalled opts.slug is rejected under provider: 'agy' with NOT_FOUND (0 spawns)
+    assert.throws(
+      () =>
+        nativeSpecialist(
+          'strix-halo',
+          { milestone_id: 'M1' },
+          {
+            agyPath: mockAgy,
+            installedModels,
+            provider: 'agy',
+            slug: 'not-in-catalog-model',
+            cwd: dir,
+          }
+        ),
+      (err) => err?.reason === 'NOT_FOUND'
+    );
+
+    assert.equal(existsSync(spawnLog), false, 'Rejected opts.slug must not spawn agy');
+    assert.equal(studioCalls, 0, 'EXCLUDED_MODEL opts.slug must not fall back to Studio');
+
+    // 3. Valid installed opts.slug succeeds and is forwarded to AGY
+    const okRes = nativeSpecialist(
+      'strix-halo',
+      { milestone_id: 'M1' },
+      {
+        agyPath: mockAgy,
+        installedModels,
+        provider: 'agy',
+        slug: 'gemini-4-neon-medium',
+        cwd: dir,
+      }
+    );
+    assert.equal(okRes.verdict, 'ACCEPT');
+    assert.equal(okRes.slug, 'gemini-4-neon-medium');
+    assert.match(readFileSync(spawnLog, 'utf8'), /--model gemini-4-neon-medium/);
+  } finally {
+    clearModelCatalogCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
