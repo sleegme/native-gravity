@@ -1486,6 +1486,7 @@ export class TrackRunner {
       );
     }
 
+    const { harness: _ignoredContractHarness, ...zenContract } = contract;
     const zenVerdict = unwrapPacket(
       await zenFn({
         milestone_id: milestoneId,
@@ -1493,7 +1494,7 @@ export class TrackRunner {
         result_ref: expectedResultRef,
         track: normalizedTrack,
         candidate,
-        contract,
+        contract: zenContract,
         halo_review: activeHalo,
         ...(expectedTreeDigest ? { delivered_tree_digest: expectedTreeDigest } : {}),
       })
