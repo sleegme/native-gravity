@@ -1,8 +1,15 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { normalizeRoleName, ROLE_AUTHORITY_TABLE, ROLE_POLICY_TABLE } from "../core/model-router.mjs";
 import { buildLayer1Calibration } from "./model-calibration.mjs";
 
 export const HALO_CALLERS = Object.freeze(["steamroller", "bulldozer", "bobcat"]);
 export const HALO_VERDICTS = Object.freeze(["ACCEPT", "REVISE", "ESCALATE"]);
+export const HYDROGEN_POLICY_FAMILY = "Gemini 4 Hydrogen";
+export const HYDROGEN_LOCAL_SKILL_NAME = "agent-lib-snaps";
+
+const HYDROGEN_LOCAL_SKILL_REL_URL = "../../.agents/skills/agent-lib-snaps/SKILL.md";
+const FRONTMATTER_BLOCK = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n)?/;
 
 export const ROLE_DIRECTIVE_TABLE = Object.freeze({
   steamroller: Object.freeze({
@@ -135,10 +142,31 @@ export function buildHaloReviewRequest({
   });
 }
 
+function isHydrogenPolicyFamily(policy) {
+  return policy?.family === HYDROGEN_POLICY_FAMILY;
+}
+
+function readLocalSkillBody(skillPath) {
+  try {
+    const raw = readFileSync(skillPath, "utf8");
+    const body = raw.replace(FRONTMATTER_BLOCK, "").trim();
+    return body || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Composes Layer 1 + Layer 2 + optional Layer 3 digest into a structured harness envelope.
+ * Composes Layer 1 + Layer 2 + optional Layer 3 digest into a structured harness envelope,
+ * attaching local skills scoped by the role's resolved policy family.
  */
-export function composeModelAwareHarness({ role, modelSlug, contextDigest = null, track = null }) {
+export function composeModelAwareHarness({
+  role,
+  modelSlug,
+  contextDigest = null,
+  track = null,
+  localSkillPath = null,
+}) {
   const normalized = normalizeRoleName(role);
   const authority = ROLE_AUTHORITY_TABLE[normalized];
   const directive = ROLE_DIRECTIVE_TABLE[normalized];
@@ -147,6 +175,23 @@ export function composeModelAwareHarness({ role, modelSlug, contextDigest = null
   }
   const policy = ROLE_POLICY_TABLE[normalized];
   const layer1 = buildLayer1Calibration(modelSlug || policy?.family || authority.harnessTier);
+
+  const promptSections = [
+    `## Model Calibration (${layer1.family})\n${layer1.directives.map((d) => `- ${d}`).join("\n")}`,
+    `## Role Directives (${normalized})\n${directive.summary}\n${directive.boundaries.map((b) => `- ${b}`).join("\n")}`,
+  ];
+
+  if (isHydrogenPolicyFamily(policy)) {
+    const skillPath =
+      localSkillPath ?? fileURLToPath(new URL(HYDROGEN_LOCAL_SKILL_REL_URL, import.meta.url));
+    const skillBody = readLocalSkillBody(skillPath);
+    if (skillBody) {
+      promptSections.push(`## Local skill: ${HYDROGEN_LOCAL_SKILL_NAME}\n\n${skillBody}`);
+    }
+  }
+
+  const prompt = promptSections.join("\n\n");
+
   return Object.freeze({
     layer1,
     layer2: Object.freeze({
@@ -157,5 +202,6 @@ export function composeModelAwareHarness({ role, modelSlug, contextDigest = null
       ...(track ? { track } : {}),
     }),
     layer3: contextDigest ?? null,
+    prompt,
   });
 }

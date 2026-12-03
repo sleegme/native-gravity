@@ -388,6 +388,13 @@ export function nativeZen(request, opts = {}) {
   const resolvedProvider = resolveProvider({ provider, env: effectiveEnv });
   const studioFallbackEnabled = resolvedProvider === PROVIDER_AUTO || studioFallback === true;
 
+  const sanitizedZenRequest =
+    request && typeof request === 'object' && request.contract && typeof request.contract === 'object' && 'harness' in request.contract
+      ? {
+          ...request,
+          contract: Object.fromEntries(Object.entries(request.contract).filter(([k]) => k !== 'harness')),
+        }
+      : request;
   const instruction = 'Independently verify the candidate against its milestone contract. '
     + 'Return only a bare JSON object with milestone_id, plan_version and result_ref echoed unchanged, '
     + 'verdict (GO or NO-GO), verification_evidence (non-empty array naming each acceptance '
@@ -395,7 +402,7 @@ export function nativeZen(request, opts = {}) {
     + 'criterion text", "result": "..."}) and, for NO-GO, '
     + 'repair_needs (non-empty string). When the request contract carries '
     + 'coverage_sites, check the candidate coverage_table rows against them; '
-    + 'still search beyond the table. Request:\n' + JSON.stringify(request);
+    + 'still search beyond the table. Request:\n' + JSON.stringify(sanitizedZenRequest);
 
   const invokeZenViaStudio = async (fallbackMeta = null) => {
     const studioRoute = resolveStudioRoute(ZEN_ROLE, {

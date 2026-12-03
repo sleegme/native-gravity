@@ -3368,3 +3368,211 @@ console.log(JSON.stringify({
     ['gemini-4-neon-xhigh']
   );
 });
+
+test('R2 regression: Hydrogen local skill stays on worker assignment and never leaks to Zen verification or Bulldozer reroute payloads', async t => {
+  const installedModels = [
+    { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
+    { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
+    { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
+    { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
+  ];
+  const SKILL_MARKER = '## Local skill: agent-lib-snaps';
+
+  // (a) Track S direct Hydrogen worker (bobcat) reports READY -> Zen verification request
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'ntg-r2-zen-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src/handler.mjs'), 'baseline\n');
+
+    const capturedWorkers = [];
+    const capturedZenRequests = [];
+    const controller = new SteamrollerController({
+      ledgerPath: join(dir, 'ledger.json'),
+      track: 'S',
+      cwd: dir,
+      acquireLock: true,
+      handleSignals: false,
+      modelRouter: new ModelRouter({ installedModels }),
+      requireInitialPlanning: false,
+      plan: {
+        goal: 'Implement stateful API validation handler',
+        constraints: [],
+        decision_invariants: [],
+        plan_version: 'v1',
+        track: 'S',
+        milestones: [
+          {
+            id: 'm1',
+            title: 'm1',
+            objective: 'Implement stateful API validation handler',
+            bounded_scope: ['src/handler.mjs'],
+            acceptance_criteria: ['handler validates state transitions'],
+            non_goals: [],
+            dependencies: [],
+          },
+        ],
+      },
+      invokeSpecialist: async (role, packet) => {
+        capturedWorkers.push({ role, packet });
+        writeFileSync(join(dir, 'src/handler.mjs'), 'export function validate() { return true; }\n');
+        return {
+          status: 'READY',
+          artifact: join(dir, 'src/handler.mjs'),
+          verification_evidence: [
+            { classification: 'OBSERVED', criterion: 'handler validates state transitions', result: 'verified' },
+          ],
+        };
+      },
+      invokeZen: async (req) => {
+        capturedZenRequests.push(req);
+        return {
+          milestone_id: req.milestone_id,
+          plan_version: req.plan_version,
+          result_ref: req.result_ref,
+          verdict: 'GO',
+          verification_evidence: [
+            { classification: 'OBSERVED', criterion: 'handler validates state transitions', result: 'inspected' },
+          ],
+        };
+      },
+    });
+    t.after(() => controller.close());
+
+    const result = await controller.runMilestone('m1');
+    assert.equal(result.verified, true);
+    assert.equal(capturedWorkers.length, 1);
+    assert.equal(capturedWorkers[0].role, 'bobcat');
+    assert.ok(
+      capturedWorkers[0].packet.harness.prompt.includes(SKILL_MARKER),
+      'Hydrogen worker assignment must carry the agent-lib-snaps local skill section'
+    );
+    assert.ok(
+      !capturedWorkers[0].packet.task.includes(SKILL_MARKER),
+      'worker task contract JSON must not duplicate the local skill section'
+    );
+
+    assert.equal(capturedZenRequests.length, 1);
+    assert.equal(
+      'harness' in capturedZenRequests[0].contract,
+      false,
+      'Zen verification request contract must not carry a worker harness'
+    );
+    const zenJson = JSON.stringify(capturedZenRequests[0]);
+    assert.ok(
+      !zenJson.includes(SKILL_MARKER) && !zenJson.includes('agent-lib-snaps'),
+      'Zen verification request must not contain the Hydrogen local skill text'
+    );
+  }
+
+  // (b) Track S direct Hydrogen worker (puma) reports REROUTE_REQUIRED -> Bulldozer rerouted task -> Zen
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'ntg-r2-reroute-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'README.md'), 'baseline\n');
+
+    const capturedWorkers = [];
+    const capturedBulldozerPackets = [];
+    const capturedZenRequests = [];
+    const controller = new SteamrollerController({
+      ledgerPath: join(dir, 'ledger.json'),
+      track: 'S',
+      cwd: dir,
+      acquireLock: true,
+      handleSignals: false,
+      modelRouter: new ModelRouter({ installedModels }),
+      requireInitialPlanning: false,
+      plan: {
+        goal: 'Fix typo in README.md',
+        constraints: [],
+        decision_invariants: [],
+        plan_version: 'v1',
+        track: 'S',
+        milestones: [
+          {
+            id: 'm1',
+            title: 'm1',
+            objective: 'Fix typo in README.md',
+            bounded_scope: ['README.md'],
+            acceptance_criteria: ['README typo fixed'],
+            non_goals: [],
+            dependencies: [],
+          },
+        ],
+      },
+      invokeSpecialist: async (role, packet) => {
+        capturedWorkers.push({ role, packet });
+        return {
+          status: 'REROUTE_REQUIRED',
+          reroute_to: 'bulldozer',
+          reason: 'requires multi-step coordination',
+        };
+      },
+      invokeRole: async (role, packet) => {
+        assert.equal(role, 'bulldozer');
+        capturedBulldozerPackets.push(packet);
+        const parsedContract = JSON.parse(packet.task.slice(packet.task.indexOf('\n') + 1));
+        writeFileSync(join(dir, 'README.md'), 'fixed\n');
+        return envelope({
+          milestone_id: parsedContract.milestone_id,
+          plan_version: parsedContract.plan_version,
+          status: 'DONE',
+          changes_made: ['README.md'],
+          verification_evidence: [
+            { classification: 'OBSERVED', criterion: 'README typo fixed', result: 'updated by bulldozer' },
+          ],
+          unresolved_unknowns: [],
+          scope_deviations: [],
+          candidate_artifact_ref: computeDeliveredTreeDigest(['README.md'], { cwd: dir }),
+        });
+      },
+      invokeZen: async (req) => {
+        capturedZenRequests.push(req);
+        return {
+          milestone_id: req.milestone_id,
+          plan_version: req.plan_version,
+          result_ref: req.result_ref,
+          verdict: 'GO',
+          verification_evidence: [
+            { classification: 'OBSERVED', criterion: 'README typo fixed', result: 'inspected' },
+          ],
+        };
+      },
+    });
+    t.after(() => controller.close());
+
+    const result = await controller.runMilestone('m1');
+    assert.equal(result.verified, true);
+    assert.equal(result.worker_role, 'bulldozer');
+
+    assert.equal(capturedWorkers.length, 1);
+    assert.equal(capturedWorkers[0].role, 'puma');
+    assert.ok(
+      capturedWorkers[0].packet.harness.prompt.includes(SKILL_MARKER),
+      'Puma assignment must carry the agent-lib-snaps local skill section'
+    );
+
+    assert.equal(capturedBulldozerPackets.length, 1);
+    const bulldozerPayload = capturedBulldozerPackets[0];
+    const parsedBulldozerContract = JSON.parse(
+      bulldozerPayload.task.slice(bulldozerPayload.task.indexOf('\n') + 1)
+    );
+    assert.equal(
+      parsedBulldozerContract.harness.layer2.role,
+      'bulldozer',
+      'Bulldozer rerouted task must carry Bulldozer harness, not the Hydrogen worker harness'
+    );
+    const bulldozerJson = JSON.stringify(bulldozerPayload);
+    assert.ok(
+      !bulldozerJson.includes(SKILL_MARKER) && !bulldozerJson.includes('agent-lib-snaps'),
+      'Bulldozer rerouted task must not contain the Hydrogen local skill text'
+    );
+
+    assert.equal(capturedZenRequests.length, 1);
+    const zenJson = JSON.stringify(capturedZenRequests[0]);
+    assert.ok(
+      !zenJson.includes(SKILL_MARKER) && !zenJson.includes('agent-lib-snaps'),
+      'Zen verification request after Bulldozer reroute must not contain the Hydrogen local skill text'
+    );
+  }
+});

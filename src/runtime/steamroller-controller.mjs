@@ -1286,18 +1286,21 @@ export class SteamrollerController {
           plan_version: this.state.plan_version,
         };
 
+    const matchingHarness =
+      slice.harness && slice.harness?.layer2?.role === targetRole
+        ? slice.harness
+        : composeModelAwareHarness({
+            role: targetRole,
+            track: this.#track ?? this.#ledger.track ?? "S",
+          });
+
     const packet = deepFreeze(
       deepClone({
         ...milestoneSlice,
         ...slice,
         milestone_id: activeMilestoneId,
         plan_version: this.state.plan_version,
-        harness:
-          slice.harness ??
-          composeModelAwareHarness({
-            role: targetRole,
-            track: this.#track ?? this.#ledger.track ?? "S",
-          }),
+        harness: matchingHarness,
       })
     );
 
@@ -2019,7 +2022,7 @@ export class SteamrollerController {
         resolveModel: blockedByTestRefusal ? false : "best_effort",
       });
     };
-    const enrichPacket = (packet, role = "bulldozer") => {
+    const enrichPacket = (packet) => {
       packet.scope_map = buildScopeMap(packet.bounded_scope, { cwd: coverageCwd });
       packet.coverage_sites = runCoverageProbes(coverageProbes, { cwd: coverageCwd });
       packet.context_digest = buildContextDigest({
@@ -2027,15 +2030,10 @@ export class SteamrollerController {
         cwd: coverageCwd,
         acceptanceCriteria: packet.acceptance_criteria,
       });
-      packet.harness = composeModelAwareHarness({
-        role,
-        track: effectiveTrack,
-        contextDigest: packet.context_digest,
-      });
       return packet;
     };
     const initialRoute = resolveExecutionRoute(contract, 0);
-    enrichPacket(contract, initialRoute.role);
+    enrichPacket(contract);
     let scopeBefore = snapshotScope(contract.bounded_scope, { cwd: coverageCwd });
     let testBaseline = snapshotTestIntegrity(contract.bounded_scope, { cwd: coverageCwd });
     this.#saveLedger();
@@ -2094,8 +2092,17 @@ export class SteamrollerController {
         const coordInvokeOpts = {
           ...(routeOptions?.escalated ? { escalate: true } : {}),
         };
+        const { harness: _ignoredHarness, ...baseContract } = contractArg ?? {};
+        const coordPayload = {
+          ...baseContract,
+          harness: composeModelAwareHarness({
+            role: "bulldozer",
+            track: effectiveTrack,
+            contextDigest: baseContract.context_digest ?? contract.context_digest ?? null,
+          }),
+        };
         try {
-          return await this.#exact("bulldozer", instructionText, contractArg, coordInvokeOpts);
+          return await this.#exact("bulldozer", instructionText, coordPayload, coordInvokeOpts);
         } catch (error) {
           const output = error?.invocationOutput;
           if (salvageUsed || !output || !SALVAGEABLE_ERRORS.includes(output.error)) throw error;
@@ -2117,7 +2124,7 @@ export class SteamrollerController {
             return await this.#exact(
               "bulldozer",
               SALVAGE_INSTRUCTION,
-              { ...contractArg, salvage },
+              { ...coordPayload, salvage },
               { ...coordInvokeOpts, timeout: SALVAGE_TIMEOUT_MS }
             );
           } catch (salvageError) {
@@ -2325,9 +2332,10 @@ export class SteamrollerController {
 
         const callWorker = async (role, slug, pktContract, routeProvider = currentRoute.provider) => {
           const prefix = buildDirectWorkerPrefix(role, activeInvalidHandoff);
+          const { harness: _ignoredHarness, ...baseContract } = pktContract ?? {};
           const workerSlice = {
-            ...pktContract,
-            task: `${prefix}\n${JSON.stringify(pktContract)}`,
+            ...baseContract,
+            task: `${prefix}\n${JSON.stringify(baseContract)}`,
             worker_role: role,
             track: effectiveTrack,
             harness: composeModelAwareHarness({
@@ -2542,12 +2550,13 @@ export class SteamrollerController {
           deliveredTreeDigest: treeDigest,
         });
         this.#saveLedger();
+        const { harness: _ignoredContractHarness, ...zenContract } = contract;
         const request = deepFreeze(
           deepClone({
             milestone_id: contract.milestone_id,
             plan_version: contract.plan_version,
             result_ref,
-            contract,
+            contract: zenContract,
             candidate: candidate_record,
             ...(verifyResults ? { verify_results: verifyResults } : {}),
             ...(treeDigest ? { delivered_tree_digest: treeDigest } : {}),
@@ -2631,7 +2640,7 @@ export class SteamrollerController {
             }),
           };
         }
-        contract = enrichPacket(this.#ledger.delegate(milestoneId), "bulldozer");
+        contract = enrichPacket(this.#ledger.delegate(milestoneId));
         contract.repair = {
           attempt: attempt + 1,
           repair_needs: verdict.repair_needs,

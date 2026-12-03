@@ -7,6 +7,8 @@ export {
 export {
   HALO_CALLERS,
   HALO_VERDICTS,
+  HYDROGEN_LOCAL_SKILL_NAME,
+  HYDROGEN_POLICY_FAMILY,
   ROLE_DIRECTIVE_TABLE,
   buildHaloReviewRequest,
   composeModelAwareHarness,

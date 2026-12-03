@@ -494,6 +494,7 @@ test('npm pack --dry-run exits 0 and tarball file list includes scripts/npm-inst
     'rules/harness.md',
     'rules/orchestration.md',
     'skills/ntg/SKILL.md',
+    '.agents/skills/agent-lib-snaps/SKILL.md',
     'tools/ctx',
     'tools/git-snap',
     'tools/wf.py',
