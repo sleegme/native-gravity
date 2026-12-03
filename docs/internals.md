@@ -21,16 +21,16 @@ User (/ntg, ntg-command, ntg-vnext)
 
 | Role | Policy Model (Effort) | Authority / Capability |
 |---|---|---|
-| `steamroller` | Carbon Medium -> `Gemini 4 Argon (Medium)` (`gemini-pro-orchestrator-g1-pro` excluded) | Control-plane supervisor, Track L/S/M router, sole ledger writer |
-| `piledriver` | `Gemini 4 Argon (High)` | `READ_ONLY` bounded architecture, planning, tactical/material replan advisor |
-| `bulldozer` | `Gemini 4 Hydrogen (XHigh)` | Selective coordinator & primary recovery lead (replacing retired Excavator); guarded general `run_command`; invokes Jaguar, Puma, Bobcat, Strix Halo |
-| `strix-halo` | `Gemini 4 Hydrogen (High)` | `READ_ONLY` unified cross-caller reviewer (`steamroller`, `bulldozer`, `bobcat`) via `ReviewRequest` |
+| `steamroller` | `Gemini 4 Neon (Medium)` -> `Gemini 4 Carbon (Medium)` (`gemini-pro-orchestrator-g1-pro`, `gemini-pro-orchestrator-neon` excluded) | Control-plane supervisor, Track L/S/M router, sole ledger writer |
+| `piledriver` | `Gemini 4 Carbon (High)` | `READ_ONLY` bounded architecture, planning, tactical/material replan advisor |
+| `bulldozer` | `Gemini 4 Neon (High)` (`Neon XHigh` when needed) | Selective coordinator & primary recovery lead (replacing retired Excavator); guarded general `run_command`; invokes Jaguar, Puma, Bobcat, Strix Halo |
+| `strix-halo` | `Gemini 4 Neon (Medium)` (`Neon High` when needed) | `READ_ONLY` unified cross-caller reviewer (`steamroller`, `bulldozer`, `bobcat`) via `ReviewRequest` |
 | `bobcat` | `Gemini 4 Hydrogen (Medium)` | Substantive code/API/state/test implementation + local verification + invokes `strix-halo` |
-| `jaguar` | `Gemini 3.8 Flash (Low)` | `READ_ONLY` Lightweight Worker Harness scout (`REROUTE_REQUIRED` to Bobcat/Bulldozer on deep/code tasks) |
-| `puma` | `Gemini 3.8 Flash (Low)` | Separate mechanical/formatting/config edits (`REROUTE_REQUIRED` to Bobcat/Bulldozer on substantive code/shell) |
-| `zen` | `Claude Opus 5.5 (High)` (`Gemini 4 Argon High` quota fallback) | Independent non-mutating summative verifier (`NTG_ACTIVE_ROLE=zen`); `GO \| NO-GO` |
-| `instinct` | `Claude Sonnet 5.5 (High)` (`Claude Opus 5.5 High` on escalation) | `READ_ONLY` alternate causal framing (`NEEDS_ALT`) and second-leg recovery advisory |
-| `navi` | `Gemini 4 Argon (Medium)` | Isolated Linux desktop leaf using private per-process `HOME` with `cu` MCP (`NEEDS_CONFIRMATION`) |
+| `jaguar` | `Gemini 4 Hydrogen (Low)` | `READ_ONLY` Lightweight Worker Harness scout (`REROUTE_REQUIRED` to Bobcat/Bulldozer on deep/code tasks) |
+| `puma` | `Gemini 4 Hydrogen (Low)` | Separate mechanical/formatting/config edits (`REROUTE_REQUIRED` to Bobcat/Bulldozer on substantive code/shell) |
+| `zen` | `Claude Sonnet 5.5 (High)` (`Gemini 4 Carbon High` quota fallback) | Independent non-mutating summative verifier (`NTG_ACTIVE_ROLE=zen`); `GO \| NO-GO` |
+| `instinct` | `Claude Opus 5.5 (Low)` (`Claude Opus 5.5 High` on escalation) | `READ_ONLY` alternate causal framing (`NEEDS_ALT`) and second-leg recovery advisory |
+| `navi` | `Gemini 4 Neon (Medium)` (experimental; `Gemini 4 Carbon Medium` legacy fallback) | Isolated Linux desktop leaf using private per-process `HOME` with `cu` MCP (`NEEDS_CONFIRMATION`) |
 
 **Retired completely:** `Excavator` (`agents/excavator.md`, `scripts/excavator-agy.mjs`, `hooks/excavator-shell-guard.py`) and hard per-turn count blocks (`hooks/budget-guard.py`, `BULLDOZER_BUDGET_DEFAULTS`, `NTG_SALVAGE`) are permanently removed in NTG 2.0.
 
@@ -39,7 +39,7 @@ User (/ntg, ntg-command, ntg-vnext)
 - **Track L (`HALO_LIGHTWEIGHT`):** Requires a fresh Strix Halo `ACCEPT` bound to `candidate_id_or_run_id`, `reviewed_diff_digest`, `acceptance_criteria_digest`, `plan_version`, and `evidence_basis`. Zen is omitted by default unless Steamroller escalates for high risk.
 - **Track S / M (`ZEN_DURABLE`):** Track S keeps Strix Halo conditional + Zen required; Track M requires both fresh bound Halo `ACCEPT` and Zen `GO`. Halo `ACCEPT` alone never promotes a milestone.
 - **Tactical & Material Replans:** Both increment `plan_version` and mark all prior Zen `GO` and Halo verdicts `STALE` in `LedgerKernel` so retained milestones undergo fresh current-version review in dependency order.
-- **Recovery Safety Cap:** `SteamrollerController.recoverMilestone` coordinates `Bulldozer (Hydrogen XHigh)` + on-demand `Instinct`, tracked by `LedgerKernel.recordRecoveryAttempt` against `max_recovery_retries = 3`.
+- **Recovery Safety Cap:** `SteamrollerController.recoverMilestone` coordinates `Bulldozer (Neon High / XHigh)` + on-demand `Instinct`, tracked by `LedgerKernel.recordRecoveryAttempt` against `max_recovery_retries = 3`.
 
 ## Universal Safety Guard, Zen Non-Mutation & Telemetry
 
