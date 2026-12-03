@@ -2065,18 +2065,18 @@ test('repairStopQuestion names the milestone and offers plain choices', () => {
 });
 
 
-test('SteamrollerController: Track L/S/M classification, authority-decoupled routing, and 3.8 Flash Low rerouting', () => {
+test('SteamrollerController: Track L/S/M classification, authority-decoupled routing, and Hydrogen Low rerouting', () => {
   assert.equal(SteamrollerSpine, MinimalSpine);
   const installedModels = [
     { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
     { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
     { slug: 'gemini-4-neon-xhigh', description: 'Gemini 4 Neon (XHigh)' },
-    { slug: 'gemini-4-argon-medium', description: 'Gemini 4 Argon (Medium)' },
-    { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
+    { slug: 'gemini-4-carbon-medium', description: 'Gemini 4 Carbon (Medium)' },
+    { slug: 'gemini-4-carbon-high', description: 'Gemini 4 Carbon (High)' },
+    { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
     { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
     { slug: 'gemini-4-hydrogen-high', description: 'Gemini 4 Hydrogen (High)' },
     { slug: 'gemini-4-hydrogen-xhigh', description: 'Gemini 4 Hydrogen (XHigh)' },
-    { slug: 'gemini-3.8-flash-low', description: 'Gemini 3.8 Flash (Low)' },
     { slug: 'claude-sonnet-5-5-high', description: 'Claude Sonnet 5.5 (High)' },
     { slug: 'claude-opus-5-5-low', description: 'Claude Opus 5.5 (Low)' },
     { slug: 'claude-opus-5-5-high', description: 'Claude Opus 5.5 (High)' },
@@ -2863,10 +2863,10 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
   const installedModels = [
     { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
     { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
-    { slug: 'gemini-4-argon-medium', description: 'Gemini 4 Argon (Medium)' },
+    { slug: 'gemini-4-carbon-medium', description: 'Gemini 4 Carbon (Medium)' },
+    { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
     { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
     { slug: 'gemini-4-hydrogen-xhigh', description: 'Gemini 4 Hydrogen (XHigh)' },
-    { slug: 'gemini-3.8-flash-low', description: 'Gemini 3.8 Flash (Low)' },
   ];
   const controller = new SteamrollerController({
     modelRouter: new ModelRouter({ installedModels }),
@@ -2879,7 +2879,7 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     targetFiles: ['README.md'],
   });
   assert.equal(docRoute.role, 'puma');
-  assert.equal(docRoute.slug, 'gemini-3.8-flash-low');
+  assert.equal(docRoute.slug, 'gemini-4-hydrogen-low');
 
   // architecture.md doc edit -> Track L + Puma, never Track M / Bulldozer
   const archDocTrack = controller.classifyTrack({
@@ -2942,11 +2942,11 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
 
 test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S directly to Bobcat/Puma/Jaguar without Bulldozer hop, reserving Bulldozer for coordinator/recovery work', async t => {
   const installedModels = [
-    { slug: 'gemini-4-argon-medium', description: 'Gemini 4 Argon (Medium)' },
+    { slug: 'gemini-4-carbon-medium', description: 'Gemini 4 Carbon (Medium)' },
+    { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
     { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
     { slug: 'gemini-4-hydrogen-high', description: 'Gemini 4 Hydrogen (High)' },
     { slug: 'gemini-4-hydrogen-xhigh', description: 'Gemini 4 Hydrogen (XHigh)' },
-    { slug: 'gemini-3.8-flash-low', description: 'Gemini 3.8 Flash (Low)' },
   ];
 
   const runDirectCase = async ({ objective, boundedScope, criterion, workerReply, zenVerdicts = ['GO'], track = 'S', runOpts = {} }) => {
@@ -3310,7 +3310,7 @@ console.log(JSON.stringify({
   const installedModels = [
     { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
     { slug: 'gemini-4-neon-xhigh', description: 'Gemini 4 Neon (XHigh)' },
-    { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
+    { slug: 'gemini-4-carbon-high', description: 'Gemini 4 Carbon (High)' },
   ];
   const controller = new SteamrollerController({
     ledgerPath,

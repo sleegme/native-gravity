@@ -26,18 +26,18 @@ const INSTALLED = [
   { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
   { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
   { slug: 'gemini-4-neon-xhigh', description: 'Gemini 4 Neon (XHigh)' },
-  { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
-  { slug: 'gemini-4-argon-medium', description: 'Gemini 4 Argon (Medium)' },
+  { slug: 'gemini-4-carbon-high', description: 'Gemini 4 Carbon (High)' },
+  { slug: 'gemini-4-carbon-medium', description: 'Gemini 4 Carbon (Medium)' },
+  { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
   { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
   { slug: 'gemini-4-hydrogen-xhigh', description: 'Gemini 4 Hydrogen (XHigh)' },
-  { slug: 'gemini-3.8-flash-high', description: 'Gemini 3.8 Flash (High)' },
   { slug: 'claude-sonnet-5-5-high', description: 'Claude Sonnet 5.5 (High)' },
   { slug: 'claude-opus-5-5-low', description: 'Claude Opus 5.5 (Low)' },
   { slug: 'claude-opus-5-5-high', description: 'Claude Opus 5.5 (High)' },
 ];
 
 /** Real tab/newline `agy models` surface for the two zen policy models. */
-const ZEN_SURFACE = 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\ngemini-4-argon-high\tGemini 4 Argon (High)\n';
+const ZEN_SURFACE = 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\ngemini-4-carbon-high\tGemini 4 Carbon (High)\n';
 
 function withEnv(t, patch) {
   const saved = {};
@@ -149,12 +149,12 @@ test('NTG_LIVE_TESTS=1 or an explicit AGY_PATH marks the spawn deliberate under 
   withEnv(t, { NODE_TEST_CONTEXT: 'child-v8', NTG_LIVE_TESTS: '1', AGY_PATH: undefined });
   const optedIn = await invoke('piledriver', { task: 'TASK_MARKER' }, { agyPath: mock.agy, installedModels: INSTALLED });
   assert.equal(optedIn.ok, true, JSON.stringify(optedIn));
-  assert.deepEqual(mock.calls(), ['gemini-4-argon-high']);
+  assert.deepEqual(mock.calls(), ['gemini-4-carbon-high']);
 
   withEnv(t, { NODE_TEST_CONTEXT: 'child-v8', NTG_LIVE_TESTS: undefined, AGY_PATH: mock.agy });
   const viaEnv = await invoke('piledriver', { task: 'TASK_MARKER' }, { installedModels: INSTALLED });
   assert.equal(viaEnv.ok, true, JSON.stringify(viaEnv));
-  assert.deepEqual(mock.calls(), ['gemini-4-argon-high', 'gemini-4-argon-high']);
+  assert.deepEqual(mock.calls(), ['gemini-4-carbon-high', 'gemini-4-carbon-high']);
 });
 
 test('role child env carries SKIP_LIVE_TESTS=1 unless the run opts into live tests', async t => {
@@ -191,12 +191,12 @@ test('parseQuotaResetSeconds and formatDurationKo parse agy reset suffixes', () 
   assert.equal(formatDurationKo(null), '알 수 없는 시간');
 });
 
-test('an Argon quota failure trips the breaker; later Argon seats fail fast, Flash continues', async t => {
+test('a Carbon quota failure trips the breaker; later Carbon seats fail fast, Neon/Hydrogen continue', async t => {
   t.after(() => resetArgonQuotaBreaker());
   resetArgonQuotaBreaker();
   const mock = mockAgy(t, {
-    quotaSlugs: ['gemini-4-argon-high'],
-    quotaStderr: 'AGY_ERROR: Individual quota reached for gemini-4-argon-high. Resets in 2h30m\n',
+    quotaSlugs: ['gemini-4-carbon-high'],
+    quotaStderr: 'AGY_ERROR: Individual quota reached for gemini-4-carbon-high. Resets in 2h30m\n',
   });
   const opts = { agyPath: mock.agy, installedModels: INSTALLED };
 
@@ -212,32 +212,33 @@ test('an Argon quota failure trips the breaker; later Argon seats fail fast, Fla
   assert.equal(state.seat, 'piledriver');
   assert.equal(state.reset_seconds, 9000);
   assert.ok(state.tripped_at);
+  assert.equal(argonBreakerBlocksSlug('gemini-4-carbon-medium'), true);
   assert.equal(argonBreakerBlocksSlug('gemini-4-argon-medium'), true);
-  assert.equal(argonBreakerBlocksSlug('gemini-3.8-flash-high'), false);
+  assert.equal(argonBreakerBlocksSlug('gemini-4-hydrogen-low'), false);
   assert.equal(
     argonQuotaNotice(state),
-    'ntg: 고급 모델(Argon) 한도 소진 — piledriver 호출이 막혔습니다(복구까지 약 2시간 30분 남음). 이 실행에서는 Argon 모델을 더 시도하지 않습니다.'
+    'ntg: 고급 모델(Carbon) 한도 소진 — piledriver 호출이 막혔습니다(복구까지 약 2시간 30분 남음). 이 실행에서는 Carbon 모델을 더 시도하지 않습니다.'
   );
 
-  // Second Argon seat: refused without another provider call.
+  // Second Carbon seat: refused without another provider call.
   const skipped = await invoke('piledriver', { task: 'TASK_MARKER' }, opts);
   assert.equal(skipped.ok, false);
   assert.equal(skipped.error, 'ARGON_QUOTA_EXHAUSTED');
   assert.equal(skipped.skipped, true);
-  assert.deepEqual(mock.calls(), ['gemini-4-argon-high']);
+  assert.deepEqual(mock.calls(), ['gemini-4-carbon-high']);
 
   // A tripped breaker is sticky: tripping again never resets or re-announces.
-  tripArgonQuotaBreaker({ seat: 'navi', slug: 'gemini-4-argon-medium', text: 'Resets in 1h0m0s' });
+  tripArgonQuotaBreaker({ seat: 'navi', slug: 'gemini-4-carbon-medium', text: 'Resets in 1h0m0s' });
   assert.equal(argonQuotaBreakerState().seat, 'piledriver');
   assert.equal(argonQuotaBreakerState().reset_seconds, 9000);
 
-  // Non-Argon seats are unaffected by the Argon breaker.
-  const flash = await invoke('bulldozer', { task: 'TASK_MARKER' }, opts);
-  assert.equal(flash.ok, true, JSON.stringify(flash));
-  assert.deepEqual(mock.calls(), ['gemini-4-argon-high', 'gemini-4-neon-high']);
+  // Non-Carbon seats are unaffected by the breaker.
+  const neon = await invoke('bulldozer', { task: 'TASK_MARKER' }, opts);
+  assert.equal(neon.ok, true, JSON.stringify(neon));
+  assert.deepEqual(mock.calls(), ['gemini-4-carbon-high', 'gemini-4-neon-high']);
 });
 
-test('zen stops review-pending when the Argon fallback pool is also exhausted', t => {
+test('zen stops review-pending when the Carbon fallback pool is also exhausted', t => {
   t.after(() => resetArgonQuotaBreaker());
   resetArgonQuotaBreaker();
   const dir = mkdtempSync(join(tmpdir(), 'ntg-zen-pending-'));
@@ -257,7 +258,7 @@ if (slug === 'claude-sonnet-5-5-high') {
   process.stderr.write('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\\n');
   process.exit(3);
 }
-process.stderr.write('AGY_ERROR: Individual quota reached for gemini-4-argon-high. Resets in 5h0m0s\\n');
+process.stderr.write('AGY_ERROR: Individual quota reached for gemini-4-carbon-high. Resets in 5h0m0s\\n');
 process.exit(3);
 `, { mode: 0o755 });
   withEnv(t, { NTG_ZEN_MODEL: undefined, AGY_PATH: undefined, NTG_LIVE_TESTS: undefined });
@@ -268,13 +269,13 @@ process.exit(3);
     && err.reset_seconds === 18000
     && /review/.test(err.message));
   assert.deepEqual(readFileSync(callsFile, 'utf8').split('\n').filter(Boolean),
-    ['claude-sonnet-5-5-high', 'gemini-4-argon-high']);
+    ['claude-sonnet-5-5-high', 'gemini-4-carbon-high']);
   assert.equal(argonQuotaBreakerState().seat, 'zen');
 });
 
-test('a tripped Argon breaker skips the zen fallback call entirely', t => {
+test('a tripped Carbon breaker skips the zen fallback call entirely', t => {
   t.after(() => resetArgonQuotaBreaker());
-  tripArgonQuotaBreaker({ seat: 'piledriver', slug: 'gemini-4-argon-high', text: 'Resets in 1h0m0s' });
+  tripArgonQuotaBreaker({ seat: 'piledriver', slug: 'gemini-4-carbon-high', text: 'Resets in 1h0m0s' });
   const dir = mkdtempSync(join(tmpdir(), 'ntg-zen-skip-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const agy = join(dir, 'agy');
@@ -297,76 +298,60 @@ process.exit(0);
   withEnv(t, { NTG_ZEN_MODEL: undefined, AGY_PATH: undefined, NTG_LIVE_TESTS: undefined });
 
   assert.throws(() => nativeZen({}, { agyPath: agy }), ZenReviewPendingError);
-  // The Argon fallback was never spawned: only the exhausted Sonnet attempt.
+  // The Carbon fallback was never spawned: only the exhausted Sonnet attempt.
   assert.deepEqual(readFileSync(callsFile, 'utf8').split('\n').filter(Boolean), ['claude-sonnet-5-5-high']);
 });
 
-test('Transparent quota failover is restricted to strictly READ_ONLY undelegating roles (Piledriver); effectful Steamroller never replays', async t => {
+test('Quota handling respects single-candidate Piledriver (Carbon High) and never replays effectful Steamroller or Bulldozer', async t => {
   t.after(() => resetArgonQuotaBreaker());
   resetArgonQuotaBreaker();
 
-  // 1. Piledriver (READ_ONLY, undelegating, non-ledger-writing) transparently fails over Carbon High -> Argon High on quota exhaustion.
-  const withCarbonHigh = [
-    ...INSTALLED,
-    { slug: 'carbon-high-preview', description: 'Carbon (High)' },
-  ];
+  // 1. Piledriver resolves directly to Gemini 4 Carbon High (no duplicate Carbon candidate) and trips the breaker on quota exhaustion.
   const mockPiledriverQuota = mockAgy(t, {
-    quotaSlugs: ['carbon-high-preview'],
+    quotaSlugs: ['gemini-4-carbon-high'],
     quotaStderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n',
   });
   const pdRes = await invoke('piledriver', { task: 'TASK_MARKER' }, {
     agyPath: mockPiledriverQuota.agy,
-    installedModels: withCarbonHigh,
+    installedModels: INSTALLED,
   });
-  assert.equal(pdRes.ok, true, JSON.stringify(pdRes));
-  assert.equal(pdRes.slug, 'gemini-4-argon-high');
-  assert.equal(pdRes.fallback_from, 'carbon-high-preview');
-  assert.equal(pdRes.attempts, 2);
-  assert.deepEqual(mockPiledriverQuota.calls(), ['carbon-high-preview', 'gemini-4-argon-high']);
+  assert.equal(pdRes.ok, false);
+  assert.equal(pdRes.error, 'ARGON_QUOTA_EXHAUSTED');
+  assert.equal(pdRes.attempts, 1);
+  assert.deepEqual(mockPiledriverQuota.calls(), ['gemini-4-carbon-high']);
 
-  // 2. Duplicate/ambiguous lower-priority fallback never breaks a healthy primary (Piledriver Carbon High healthy, two Argon High entries).
-  const dupArgonCatalog = [
-    { slug: 'carbon-high-preview', description: 'Carbon (High)' },
-    { slug: 'gemini-4-argon-high-a', description: 'Gemini 4 Argon (High)' },
-    { slug: 'gemini-4-argon-high-b', description: 'Gemini 4 Argon (High)' },
-  ];
-  const mockHealthyCarbon = mockAgy(t, { quotaSlugs: [] });
-  const healthyPd = await invoke('piledriver', { task: 'TASK_MARKER' }, {
-    agyPath: mockHealthyCarbon.agy,
-    installedModels: dupArgonCatalog,
-  });
-  assert.equal(healthyPd.ok, true, JSON.stringify(healthyPd));
-  assert.equal(healthyPd.slug, 'carbon-high-preview');
-  assert.equal(healthyPd.attempts, 1);
-
-  // 3. Explicit modelOverride does not silently fail over.
+  // 2. Explicit modelOverride does not silently fail over.
+  resetArgonQuotaBreaker();
   const mockPinned = mockAgy(t, {
-    quotaSlugs: ['carbon-high-preview'],
+    quotaSlugs: ['gemini-4-carbon-high'],
     quotaStderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n',
   });
   const pinnedRes = await invoke('piledriver', { task: 'TASK_MARKER' }, {
     agyPath: mockPinned.agy,
-    installedModels: withCarbonHigh,
-    modelOverride: 'carbon-high-preview',
+    installedModels: INSTALLED,
+    modelOverride: 'gemini-4-carbon-high',
   });
   assert.equal(pinnedRes.ok, false);
-  assert.deepEqual(mockPinned.calls(), ['carbon-high-preview']);
+  assert.deepEqual(mockPinned.calls(), ['gemini-4-carbon-high']);
 
-  // 4. Tripped Argon breaker prevents falling over to Argon.
-  tripArgonQuotaBreaker({ seat: 'piledriver', slug: 'gemini-4-argon-high', text: 'Resets in 1h0m0s' });
-  const mockBlockedArgon = mockAgy(t, {
-    quotaSlugs: ['carbon-high-preview'],
-    quotaStderr: 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n',
+  // 3. Duplicate/ambiguous lower-priority fallback never breaks a healthy primary (Steamroller Neon Medium healthy, two Carbon Medium entries).
+  resetArgonQuotaBreaker();
+  const dupCarbonCatalog = [
+    { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
+    { slug: 'gemini-4-carbon-medium-a', description: 'Gemini 4 Carbon (Medium)' },
+    { slug: 'gemini-4-carbon-medium-b', description: 'Gemini 4 Carbon (Medium)' },
+  ];
+  const mockHealthyNeon = mockAgy(t, { quotaSlugs: [] });
+  const healthySr = await invoke('steamroller', { task: 'TASK_MARKER' }, {
+    agyPath: mockHealthyNeon.agy,
+    installedModels: dupCarbonCatalog,
   });
-  const blockedRes = await invoke('piledriver', { task: 'TASK_MARKER' }, {
-    agyPath: mockBlockedArgon.agy,
-    installedModels: withCarbonHigh,
-  });
-  assert.equal(blockedRes.ok, false);
-  assert.deepEqual(mockBlockedArgon.calls(), ['carbon-high-preview']);
+  assert.equal(healthySr.ok, true, JSON.stringify(healthySr));
+  assert.equal(healthySr.slug, 'gemini-4-neon-medium');
+  assert.equal(healthySr.attempts, 1);
 
-  // 5. Effectful Steamroller (canWriteLedger + allowedDelegations) NEVER transparently replays on quota exhaustion;
-  //    instead it fails closed after 1 attempt with a state-aware handoff hint.
+  // 4. Effectful Steamroller (canWriteLedger + allowedDelegations) NEVER transparently replays on quota exhaustion;
+  //    instead it fails closed after 1 attempt with a state-aware handoff hint pointing to Gemini 4 Carbon Medium.
   resetArgonQuotaBreaker();
   const effectDir = mkdtempSync(join(tmpdir(), 'ntg-steamroller-effect-'));
   t.after(() => rmSync(effectDir, { recursive: true, force: true }));
@@ -387,8 +372,18 @@ process.exit(3);
   assert.equal(srRes.ok, false);
   assert.equal(srRes.attempts, 1, 'Effectful Steamroller must never be transparently replayed');
   assert.equal(srRes.requires_state_aware_handoff, true);
-  assert.equal(srRes.fallback_candidate, 'gemini-4-argon-medium');
+  assert.equal(srRes.fallback_candidate, 'gemini-4-carbon-medium');
   assert.deepEqual(readFileSync(effectLog, 'utf8').trim().split('\n'), ['effect:gemini-4-neon-medium']);
+
+  // 5. Tripped Carbon breaker prevents suggesting a blocked Carbon fallback candidate for Steamroller.
+  tripArgonQuotaBreaker({ seat: 'piledriver', slug: 'gemini-4-carbon-high', text: 'Resets in 1h0m0s' });
+  const srBlockedRes = await invoke('steamroller', { task: 'TASK_MARKER' }, {
+    agyPath: effectAgy,
+    installedModels: INSTALLED,
+  });
+  assert.equal(srBlockedRes.ok, false);
+  assert.equal(srBlockedRes.fallback_candidate, null);
+  resetArgonQuotaBreaker();
 
   // 6. Effectful Steamroller NEVER retries on empty SUCCESS response either (no side-effect replay).
   const emptyDir = mkdtempSync(join(tmpdir(), 'ntg-steamroller-empty-'));

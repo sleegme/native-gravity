@@ -34,13 +34,13 @@ const NTG2_CATALOG = [
   { slug: "gemini-4-neon-medium", description: "Gemini 4 Neon (Medium)" },
   { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
   { slug: "gemini-4-neon-xhigh", description: "Gemini 4 Neon (XHigh)" },
-  { slug: "gemini-4-argon-medium", description: "Gemini 4 Argon (Medium)" },
-  { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
-  { slug: "gemini-4-hydrogen-xhigh", description: "Gemini 4 Hydrogen (XHigh)" },
-  { slug: "gemini-4-hydrogen-high", description: "Gemini 4 Hydrogen (High)" },
+  { slug: "gemini-4-carbon-low", description: "Gemini 4 Carbon (Low)" },
+  { slug: "gemini-4-carbon-medium", description: "Gemini 4 Carbon (Medium)" },
+  { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
+  { slug: "gemini-4-hydrogen-low", description: "Gemini 4 Hydrogen (Low)" },
   { slug: "gemini-4-hydrogen-medium", description: "Gemini 4 Hydrogen (Medium)" },
-  { slug: "gemini-3.8-flash-low", description: "Gemini 3.8 Flash (Low)" },
-  { slug: "gemini-3.8-flash-high", description: "Gemini 3.8 Flash (High)" },
+  { slug: "gemini-4-hydrogen-high", description: "Gemini 4 Hydrogen (High)" },
+  { slug: "gemini-4-hydrogen-xhigh", description: "Gemini 4 Hydrogen (XHigh)" },
   { slug: "claude-opus-5-5-low", description: "Claude Opus 5.5 (Low)" },
   { slug: "claude-opus-5-5-high", description: "Claude Opus 5.5 (High)" },
   { slug: "claude-sonnet-5-5-high", description: "Claude Sonnet 5.5 (High)" },
@@ -48,29 +48,39 @@ const NTG2_CATALOG = [
   { slug: "gemini-pro-orchestrator-g1-pro", description: "Orchestrator (Argon)" },
 ];
 
-test("ModelRouter resolves all NTG v2.1.0 role slots accurately and retires Excavator", () => {
+test("ModelRouter resolves all NTG v2.2.0 role slots accurately and retires Excavator", () => {
   assert.equal(ROLE_POLICY_TABLE.excavator, undefined);
 
   assert.equal(resolveSlug("steamroller", { installedModels: NTG2_CATALOG }), "gemini-4-neon-medium");
-  assert.equal(resolveSlug("piledriver", { installedModels: NTG2_CATALOG }), "gemini-4-argon-high");
+  assert.equal(resolveSlug("piledriver", { installedModels: NTG2_CATALOG }), "gemini-4-carbon-high");
   assert.equal(resolveSlug("bulldozer", { installedModels: NTG2_CATALOG }), "gemini-4-neon-high");
   assert.equal(resolveSlug("bulldozer", { installedModels: NTG2_CATALOG, escalate: true }), "gemini-4-neon-xhigh");
   assert.equal(resolveSlug("strix-halo", { installedModels: NTG2_CATALOG }), "gemini-4-neon-medium");
   assert.equal(resolveSlug("strix_halo", { installedModels: NTG2_CATALOG }), "gemini-4-neon-medium");
   assert.equal(resolveSlug("strix-halo", { installedModels: NTG2_CATALOG, escalate: true }), "gemini-4-neon-high");
   assert.equal(resolveSlug("bobcat", { installedModels: NTG2_CATALOG }), "gemini-4-hydrogen-medium");
-  assert.equal(resolveSlug("jaguar", { installedModels: NTG2_CATALOG }), "gemini-3.8-flash-low");
-  assert.equal(resolveSlug("puma", { installedModels: NTG2_CATALOG }), "gemini-3.8-flash-low");
+  assert.equal(resolveSlug("jaguar", { installedModels: NTG2_CATALOG }), "gemini-4-hydrogen-low");
+  assert.equal(resolveSlug("puma", { installedModels: NTG2_CATALOG }), "gemini-4-hydrogen-low");
   assert.equal(resolveSlug("zen", { installedModels: NTG2_CATALOG }), "claude-sonnet-5-5-high");
-  assert.equal(resolveSlug("zen", { installedModels: NTG2_CATALOG, quotaFallback: true }), "gemini-4-argon-high");
+  assert.equal(resolveSlug("zen", { installedModels: NTG2_CATALOG, quotaFallback: true }), "gemini-4-carbon-high");
   assert.equal(resolveSlug("instinct", { installedModels: NTG2_CATALOG }), "claude-opus-5-5-low");
   assert.equal(resolveSlug("instinct", { installedModels: NTG2_CATALOG, escalate: true }), "claude-opus-5-5-high");
   assert.equal(resolveSlug("navi", { installedModels: NTG2_CATALOG }), "gemini-4-neon-medium");
-  assert.equal(resolveSlug("navi", { installedModels: NTG2_CATALOG, legacyFallback: true }), "gemini-4-argon-medium");
+  assert.equal(resolveSlug("navi", { installedModels: NTG2_CATALOG, legacyFallback: true }), "gemini-4-carbon-medium");
   assert.equal(
     resolveSlug("navi", { installedModels: NTG2_CATALOG, env: { NTG_NAVI_EXPERIMENTAL_NEON: "0" } }),
-    "gemini-4-argon-medium"
+    "gemini-4-carbon-medium"
   );
+  assert.equal(
+    resolveSlug("navi", { installedModels: NTG2_CATALOG, env: { NTG_NAVI_EXPERIMENTAL_NEON: "carbon" } }),
+    "gemini-4-carbon-medium"
+  );
+
+  // Jaguar retains its immutable READ_ONLY tool contract on Hydrogen Low
+  assert.equal(ROLE_AUTHORITY_TABLE.jaguar.readOnly, true);
+  assert.equal(ROLE_AUTHORITY_TABLE.jaguar.canMutateProjectFiles, false);
+  assert.equal(ROLE_AUTHORITY_TABLE.jaguar.canRunCommand, false);
+  assert.deepEqual(ROLE_AUTHORITY_TABLE.jaguar.allowedDelegations, []);
 
   const router = new ModelRouter({ installedModels: NTG2_CATALOG });
   assert.equal(router.resolve("navi").experimental, true);
@@ -78,21 +88,15 @@ test("ModelRouter resolves all NTG v2.1.0 role slots accurately and retires Exca
 });
 
 test("Steamroller and Piledriver priority chains resolve accurately and exclude AGY Orchestrator slugs", () => {
-  const withCarbon = [
-    ...NTG2_CATALOG,
-    { slug: "carbon-medium-preview", description: "Carbon (Medium)" },
-    { slug: "carbon-high-preview", description: "Carbon (High)" },
-  ];
-  // Steamroller prefers Neon Medium over Carbon Medium over Argon Medium
-  assert.equal(resolveSlug("steamroller", { installedModels: withCarbon }), "gemini-4-neon-medium");
-  const withoutNeon = withCarbon.filter((m) => !m.slug.includes("neon"));
-  assert.equal(resolveSlug("steamroller", { installedModels: withoutNeon }), "carbon-medium-preview");
-  const argonOnly = NTG2_CATALOG.filter((m) => !m.slug.includes("neon"));
-  assert.equal(resolveSlug("steamroller", { installedModels: argonOnly }), "gemini-4-argon-medium");
+  // Steamroller prefers Neon Medium over Gemini 4 Carbon Medium (no duplicate Carbon/Argon entry)
+  assert.equal(ROLE_POLICY_TABLE.steamroller.priorityCandidates.length, 2);
+  assert.equal(resolveSlug("steamroller", { installedModels: NTG2_CATALOG }), "gemini-4-neon-medium");
+  const withoutNeon = NTG2_CATALOG.filter((m) => !m.slug.includes("neon"));
+  assert.equal(resolveSlug("steamroller", { installedModels: withoutNeon }), "gemini-4-carbon-medium");
 
-  // Piledriver prefers Carbon High over Argon High
-  assert.equal(resolveSlug("piledriver", { installedModels: withCarbon }), "carbon-high-preview");
-  assert.equal(resolveSlug("piledriver", { installedModels: NTG2_CATALOG }), "gemini-4-argon-high");
+  // Piledriver targets Gemini 4 Carbon High with no duplicate entry
+  assert.equal(ROLE_POLICY_TABLE.piledriver.priorityCandidates.length, 1);
+  assert.equal(resolveSlug("piledriver", { installedModels: NTG2_CATALOG }), "gemini-4-carbon-high");
 
   // Even if only AGY Orchestrator slugs are available, default routing must exclude them and fail closed.
   assert.ok(EXCLUDED_DEFAULT_MODELS.includes("gemini-pro-orchestrator-g1-pro"));

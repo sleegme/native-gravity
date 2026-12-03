@@ -1,7 +1,9 @@
 # Gemini 4 Argon — routing and cost (#74)
 
-**Status:** draft routing; behavioral fit uncalibrated.
+**Status:** retired / **no longer in the AGY catalog** (absent as of AGY 1.5.23; retained for historical evidence — all Argon seats remapped to `Gemini 4 Carbon` in #250).
 **Last evidence:** 2026-10-16, AGY 1.3.6 on the maintainer host.
+
+> **Catalog status (#250):** Plain `gemini-4-argon-*` slugs are no longer exposed by `agy models` (AGY 1.5.23). Active NTG 2.2.0 routing maps Steamroller fallback (`gemini-4-carbon-medium`), Piledriver (`gemini-4-carbon-high`), Zen quota fallback (`gemini-4-carbon-high`), and Navi legacy fallback (`gemini-4-carbon-medium`) to **Gemini 4 Carbon**. The routing table and cost notes below are preserved as historical baseline evidence.
 
 `agy models` exposes `gemini-4-argon-low`, `gemini-4-argon-medium`,
 and `gemini-4-argon-high`. The retired `gemini-3.1-pro-*` IDs are absent.

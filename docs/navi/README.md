@@ -3,7 +3,7 @@
 Navi is named for AMD's Navi GPU architecture and "navigate". Steamroller
 requests this desktop leaf through the exact-model runner on Gemini 4 Neon /
 Medium (experimental; set `NTG_NAVI_EXPERIMENTAL_NEON=0` or pass
-`legacyFallback: true` to revert to Gemini 4 Argon / Medium). The runner invocation builds a private per-process config root that
+`legacyFallback: true` to revert to Gemini 4 Carbon / Medium). The runner invocation builds a private per-process config root that
 registers only the desktop server `cu`; the model reaches its tools through
 AGY's generic `call_mcp_tool` dispatcher, because AGY does not list MCP tools
 by name. No agent frontmatter, plugin, global or workspace MCP configuration
@@ -35,8 +35,9 @@ is removed. Bubblewrap makes only the credential read-only (it binds `/` and
 output, credential values or owner paths.
 
 The frontmatter model is `inherit`, not an exact slug or `pro`; native agent
-frontmatter cannot pin models. Runner policy resolves `gemini-4-argon-medium`
-against `agy models` with no fallback, and no native agent selection is used:
+frontmatter cannot pin models. Runner policy resolves `gemini-4-neon-medium`
+(or `gemini-4-carbon-medium` with `legacyFallback: true` / `NTG_NAVI_EXPERIMENTAL_NEON=0`)
+against `agy models` with no silent fallback, and no native agent selection is used:
 the runner composes the Navi body into a bounded prompt for the default CLI
 agent inside the sandbox.
 

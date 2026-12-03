@@ -173,10 +173,10 @@ const MODELS = [
   'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
   'gemini-4-neon-high\tGemini 4 Neon (High)',
   'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
-  'gemini-4-argon-high\tGemini 4 Argon (High)',
+  'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+  'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
   'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)',
   'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
-  'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
   'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)',
   'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
   'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
@@ -195,7 +195,7 @@ const { readFileSync, rmSync } = require('node:fs');
 const argv = process.argv.slice(2);
 if (argv[0] === 'models') {
   process.stdout.write(readFileSync(${JSON.stringify(join(dir, 'models.txt'))}, 'utf8'));
-} else if (argv[argv.indexOf('--model') + 1] === 'gemini-4-argon-high') {
+} else if (argv[argv.indexOf('--model') + 1] === 'gemini-4-carbon-high') {
   process.stdout.write(JSON.stringify({
     status: 'SUCCESS',
     response: JSON.stringify({ recommendation: 'advisory planning pass', risks: [] }),

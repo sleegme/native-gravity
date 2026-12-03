@@ -17,22 +17,23 @@ const ROLE_FILES = [
   "agents/zen.md",
 ];
 
-// NTG v2.1.0 re-baselined prefix lengths and SHA-256 hashes (Neon integration):
+// NTG v2.2.0 re-baselined prefix lengths and SHA-256 hashes (#250 model catalog remap):
 // Bulldozer targets Neon High (XHigh when needed); Strix Halo targets Neon Medium
-// (High when needed) with independent artifact-based review; Jaguar & Puma retain
-// 3.8 Flash Low; Bobcat retains Hydrogen Medium; Zen targets Sonnet 5.5 High.
+// (High when needed) with independent artifact-based review; Jaguar & Puma target
+// Gemini 4 Hydrogen Low; Bobcat retains Hydrogen Medium; Zen targets Sonnet 5.5 High
+// (Carbon High quota fallback).
 const BASE_PREFIXES = {
   "agents/bulldozer.md": {
-    length: 4248,
-    sha256: "4e2075a8e97126e906f5ca0ae6dae91aa21a371a7da2d04fdfa92879bbc097f3",
+    length: 4249,
+    sha256: "87d3db2dd49d815a177f35b2b796ca5949e0afc06b79c1509a6068ea8f9d70e7",
   },
   "agents/jaguar.md": {
-    length: 1404,
-    sha256: "8b7a5178278915b40c50783ee3ab343c96f64127d9a46e35e6c526de804e976c",
+    length: 1405,
+    sha256: "741a3d264177bbc64181ce4a2fbd993a165beb740a27d703c08794e645c190f8",
   },
   "agents/puma.md": {
-    length: 1486,
-    sha256: "0ad177834a60f580c297d4d5d0848b9e3838dcfba3069693bd443172e81f92f9",
+    length: 1488,
+    sha256: "629c30c0c3f0db0eba1876ddb8a2d62d46a1d0b0b5fed9e3f45104fa40c4e308",
   },
   "agents/bobcat.md": {
     length: 2898,
@@ -43,8 +44,8 @@ const BASE_PREFIXES = {
     sha256: "93ea0c29e3da63bb01c9536385b22fe33194e55d54e7831b4cce85bce472e96c",
   },
   "agents/zen.md": {
-    length: 2388,
-    sha256: "f2572c10606aab950dd329cf8e9c3015b82920db97b4f5e15c6cf013ff846d40",
+    length: 2390,
+    sha256: "5ae2840b7160a682fb45bc2ff23d91404ca2af0cc1bdec3cec51ab2afba15430",
   },
 };
 
@@ -120,7 +121,7 @@ test("NTG 2.0 role contracts: Puma retained separately, Strix Halo multi-caller"
   const puma = parseAgent("agents/puma.md");
   const strix = parseAgent("agents/strix-halo.md");
   assert.match(puma.body, /REROUTE_REQUIRED/);
-  assert.match(puma.body, /3\.8 Flash Low/);
+  assert.match(puma.body, /Hydrogen Low/);
   assert.match(strix.body, /Steamroller.*Bulldozer.*Bobcat/i);
   assert.match(strix.body, /reviewed_diff_digest/);
   assert.match(strix.body, /acceptance_criteria_digest/);

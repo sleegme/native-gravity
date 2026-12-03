@@ -42,12 +42,12 @@ Find this plugin's installed root in `agy plugin list --json` (entry `name == "n
 In that same Python script, use `sys.path.insert(0, str(root / "tools")); import wf`, then `print(wf.ctx("file1", "file2")); print(wf.git_snap())`.
 
 Route worker tasks by kind, not apparent line count:
-- **Jaguar** (`gemini-3.8-flash-low`): `READ_ONLY` factual discovery under Lightweight Worker Harness.
-- **Puma** (`gemini-3.8-flash-low`): separate mechanical, formatting, and config edits (never merge Puma into Bobcat).
+- **Jaguar** (`gemini-4-hydrogen-low`): `READ_ONLY` factual discovery under Lightweight Worker Harness.
+- **Puma** (`gemini-4-hydrogen-low`): separate mechanical, formatting, and config edits (never merge Puma into Bobcat).
 - **Bobcat** (`gemini-4-hydrogen-medium`): substantive feature implementation, API/stateful logic, bug fixes, and test authorship.
 - **Strix Halo** (`gemini-4-neon-medium`, escalating to `gemini-4-neon-high` when needed): cross-caller quality/diff review invocable directly by Steamroller, Bulldozer, or Bobcat via `ReviewRequest` (`ACCEPT | REVISE | ESCALATE`).
 
-When tasks exceed `3.8 Flash Low` capability on Jaguar/Puma (`REROUTE_REQUIRED`), reroute cleanly to Bobcat or handle coordination/diagnosis directly. Lead root-cause diagnosis and recovery using your `Neon High` / `XHigh` reasoning and guarded general shell; escalate `NEEDS_ALT` / `NEEDS_DEEP` upstream to Steamroller when alternate framing (`Instinct`) or planning (`Piledriver`) is needed.
+When tasks exceed `Hydrogen Low` capability on Jaguar/Puma (`REROUTE_REQUIRED`), reroute cleanly to Bobcat or handle coordination/diagnosis directly. Lead root-cause diagnosis and recovery using your `Neon High` / `XHigh` reasoning and guarded general shell; escalate `NEEDS_ALT` / `NEEDS_DEEP` upstream to Steamroller when alternate framing (`Instinct`) or planning (`Piledriver`) is needed.
 
 ## Verification & Return Contract
 

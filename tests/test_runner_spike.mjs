@@ -104,8 +104,8 @@ runTest("1.2: Absent surface error (0 matches) throws UnresolvedModelSlugError w
 runTest("1.3: Ambiguous surface error (multiple matches) throws UnresolvedModelSlugError with candidate details", () => {
   let caughtErr = null;
   const ambiguousSurface = [
-    { slug: "gemini-4-argon-high-v1", description: "Gemini 4 Argon (High) v1" },
-    { slug: "gemini-4-argon-high-v2", description: "Gemini 4 Argon (High) v2" },
+    { slug: "gemini-4-carbon-high-v1", description: "Gemini 4 Carbon (High) v1" },
+    { slug: "gemini-4-carbon-high-v2", description: "Gemini 4 Carbon (High) v2" },
   ];
   try {
     resolveSlug("piledriver", { installedModels: ambiguousSurface });
@@ -116,7 +116,7 @@ runTest("1.3: Ambiguous surface error (multiple matches) throws UnresolvedModelS
   assert.strictEqual(caughtErr.ok, false);
   assert.strictEqual(caughtErr.error, "UNRESOLVED_MODEL_SLUG");
   assert.strictEqual(caughtErr.reason, "AMBIGUOUS");
-  assert.deepStrictEqual(caughtErr.matches, ["gemini-4-argon-high-v1", "gemini-4-argon-high-v2"]);
+  assert.deepStrictEqual(caughtErr.matches, ["gemini-4-carbon-high-v1", "gemini-4-carbon-high-v2"]);
   assert.ok(caughtErr.message.includes("Ambiguous model slug resolution"));
 });
 
@@ -125,8 +125,9 @@ runTest("1.4: Deterministic resolution against cached installed models for all r
     { slug: "gemini-4-neon-medium", description: "Gemini 4 Neon (Medium)" },
     { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
     { slug: "gemini-4-neon-xhigh", description: "Gemini 4 Neon (XHigh)" },
-    { slug: "gemini-4-argon-medium", description: "Gemini 4 Argon (Medium)" },
-    { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+    { slug: "gemini-4-carbon-medium", description: "Gemini 4 Carbon (Medium)" },
+    { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
+    { slug: "gemini-4-hydrogen-low", description: "Gemini 4 Hydrogen (Low)" },
     { slug: "gemini-4-hydrogen-medium", description: "Gemini 4 Hydrogen (Medium)" },
     { slug: "claude-sonnet-5-5-high", description: "Claude Sonnet 5.5 (High)" },
     { slug: "claude-opus-5-5-low", description: "Claude Opus 5.5 (Low)" },
@@ -134,11 +135,11 @@ runTest("1.4: Deterministic resolution against cached installed models for all r
   ];
 
   const piledriverSlug = resolveSlug("piledriver", { installedModels: mockSurface });
-  assert.strictEqual(piledriverSlug, "gemini-4-argon-high");
+  assert.strictEqual(piledriverSlug, "gemini-4-carbon-high");
 
   // Case-insensitive
   const piledriverUpper = resolveSlug("PileDriver", { installedModels: mockSurface });
-  assert.strictEqual(piledriverUpper, "gemini-4-argon-high");
+  assert.strictEqual(piledriverUpper, "gemini-4-carbon-high");
 
   const bulldozerSlug = resolveSlug("bulldozer", { installedModels: mockSurface });
   assert.strictEqual(bulldozerSlug, "gemini-4-neon-high");
@@ -147,12 +148,16 @@ runTest("1.4: Deterministic resolution against cached installed models for all r
   assert.strictEqual(steamrollerSlug, "gemini-4-neon-medium");
 
   // Verify ROLE_POLICY_TABLE definitions
-  assert.strictEqual(ROLE_POLICY_TABLE.piledriver.family, "Gemini 4 Argon");
+  assert.strictEqual(ROLE_POLICY_TABLE.piledriver.family, "Gemini 4 Carbon");
   assert.strictEqual(ROLE_POLICY_TABLE.piledriver.effort, "High");
   assert.strictEqual(ROLE_POLICY_TABLE.bulldozer.family, "Gemini 4 Neon");
   assert.strictEqual(ROLE_POLICY_TABLE.bulldozer.effort, "High");
   assert.strictEqual(ROLE_POLICY_TABLE.steamroller.family, "Gemini 4 Neon");
   assert.strictEqual(ROLE_POLICY_TABLE.steamroller.effort, "Medium");
+  assert.strictEqual(ROLE_POLICY_TABLE.jaguar.family, "Gemini 4 Hydrogen");
+  assert.strictEqual(ROLE_POLICY_TABLE.jaguar.effort, "Low");
+  assert.strictEqual(ROLE_POLICY_TABLE.puma.family, "Gemini 4 Hydrogen");
+  assert.strictEqual(ROLE_POLICY_TABLE.puma.effort, "Low");
   // Zen is policy-resolved for its native invocation without becoming a runner role.
   assert.strictEqual(ROLE_POLICY_TABLE.zen.family, "Claude Sonnet 5.5");
   assert.strictEqual(ROLE_POLICY_TABLE.zen.effort, "High");
@@ -189,17 +194,17 @@ else runTest("1.6: Live installed surface resolution against system agy models",
   assert.ok(Array.isArray(models), "Expected models to be an array");
   assert.ok(models.length > 0, "Expected at least one installed model");
 
-  // Verify piledriver resolves live to gemini-4-argon-high
+  // Verify piledriver resolves live to gemini-4-carbon-high
   const pSlug = resolveSlug("piledriver");
-  assert.strictEqual(pSlug, "gemini-4-argon-high");
+  assert.strictEqual(pSlug, "gemini-4-carbon-high");
 
-  // Verify bulldozer resolves live to gemini-4-hydrogen-xhigh
+  // Verify bulldozer resolves live to gemini-4-neon-high
   const bSlug = resolveSlug("bulldozer");
-  assert.strictEqual(bSlug, "gemini-4-hydrogen-xhigh");
+  assert.strictEqual(bSlug, "gemini-4-neon-high");
 
-  // Verify Zen resolves live to claude-opus-5-5-high for its native invocation
+  // Verify Zen resolves live to claude-sonnet-5-5-high for its native invocation
   const zSlug = resolveSlug("zen");
-  assert.strictEqual(zSlug, "claude-opus-5-5-high");
+  assert.strictEqual(zSlug, "claude-sonnet-5-5-high");
 
   for (const role of Object.keys(ROLE_POLICY_TABLE)) {
     const slug = resolveSlug(role, { installedModels: models });
@@ -209,9 +214,9 @@ else runTest("1.6: Live installed surface resolution against system agy models",
   assert.strictEqual(resolveSlug("instinct", { installedModels: models, escalate: true }), "claude-opus-5-5-high");
 });
 
-runTest("1.7: Argon policies fail closed on a retired Pro or wrong-effort surface", () => {
+runTest("1.7: Carbon policies fail closed on a retired Pro/Argon or wrong-effort surface", () => {
   for (const role of ["piledriver", "steamroller", "zen"]) {
-    for (const installedModels of [["gemini-3.1-pro-high"], ["gemini-4-argon-low"]]) {
+    for (const installedModels of [["gemini-3.1-pro-high"], ["gemini-4-argon-high"], ["gemini-4-carbon-low"]]) {
       assert.throws(() => resolveSlug(role, { installedModels }),
         err => err instanceof UnresolvedModelSlugError && err.reason === "NOT_FOUND");
     }
@@ -352,7 +357,7 @@ console.log(JSON.stringify({
   try {
     const res = invoke("piledriver", { task: "Test denial" }, {
       agyPath: mockScript,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
       env: { MOCK_CALLS_FILE: callsFile },
     });
     assert.strictEqual(res.ok, false);
@@ -377,7 +382,7 @@ console.log(JSON.stringify({ status: "SUCCESS", response: "" }));
   const opts = {
     agyPath: mockScript,
     installedModels: [
-      { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+      { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
       { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
     ],
     env: { MOCK_CALLS_FILE: callsFile },
@@ -414,7 +419,7 @@ runTest("2.6b3: non-mutating empty retries consume one shared deadline", () => {
     const result = invoke("piledriver", { task: "Empty" }, {
       agyPath: "mock-agy",
       timeout: 100,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
     });
     assert.strictEqual(result.ok, false);
     assert.strictEqual(result.error, "EMPTY_RESPONSE");
@@ -448,7 +453,7 @@ runTest("2.6b4: attempt count accompanies success and transport failure after re
       const result = invoke("piledriver", { task: "Retry read-only work" }, {
         agyPath: "mock-agy",
         timeout: 100,
-        installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+        installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
       });
       assert.strictEqual(result.attempts, emptyAttempts + 1);
       assert.deepStrictEqual(timeouts, Array.from({ length: emptyAttempts + 1 }, (_, i) => 100 - i * 10));
@@ -1065,7 +1070,7 @@ process.exit(0);
       { task: "Test" },
       {
         agyPath: mockScript,
-        installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+        installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
         env: { MOCK_STDOUT: "plain text output instead of JSON envelope" },
       }
     );
@@ -1128,7 +1133,7 @@ console.log(JSON.stringify({
 
     const resInvoke = invoke("piledriver", { task: "Test usage" }, {
       agyPath: mockScript,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
     });
     assert.strictEqual(resInvoke.ok, true);
     assert.strictEqual(resInvoke.response, "SUCCESSFUL_RUN");
@@ -1170,7 +1175,7 @@ console.log(JSON.stringify({
 
     const resInvoke = invoke("piledriver", { task: "Test missing usage" }, {
       agyPath: mockScript,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
     });
     assert.strictEqual(resInvoke.ok, true);
     assert.strictEqual(resInvoke.response, "SUCCESS_NO_USAGE");
@@ -1219,7 +1224,7 @@ if (mode === "error") {
     // 1. MODEL_ERROR carries duration_ms and usage
     const resError = invoke("piledriver", { task: "Test error" }, {
       agyPath: mockScript,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
       env: { MOCK_FAIL_MODE: "error" },
     });
     assert.strictEqual(resError.ok, false);
@@ -1231,7 +1236,7 @@ if (mode === "error") {
     // 2. TOOL_PERMISSION_DENIED carries duration_ms and usage
     const resDenial = invoke("piledriver", { task: "Test denial" }, {
       agyPath: mockScript,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
       env: { MOCK_FAIL_MODE: "denial" },
     });
     assert.strictEqual(resDenial.ok, false);
@@ -1285,7 +1290,7 @@ process.exit(2);
 });
 
 // Fixed model surface so packet-validation tests do not need a real agy on PATH.
-const OFFLINE_MODELS = [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }];
+const OFFLINE_MODELS = [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }];
 runTest("2.9e: early error returns from invoke() attach duration_ms and usage undefined", () => {
   // 1. INVALID_OUTPUT_FORMAT
   const resFmt = invoke("piledriver", { task: "Test" }, { outputFormat: "text" });
@@ -1478,7 +1483,7 @@ if (skipLive) {
       `Expected res.ok === true, got error: ${res.error} (${res.stderr || res.message})`
     );
     assert.strictEqual(res.role, "piledriver");
-    assert.strictEqual(res.slug, "gemini-4-argon-high");
+    assert.strictEqual(res.slug, "gemini-4-carbon-high");
     assert.ok(typeof res.response === "string", "Expected response to be string");
     assert.ok(
       res.response.includes("PILEDRIVER_SPIKE_PASS"),
@@ -1520,8 +1525,8 @@ function withRoleBodies(fn) {
   const installedModels = [
     "gemini-4-neon-medium",
     "gemini-4-neon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
     "claude-opus-5-5-low",
     "claude-sonnet-5-5-high",
   ];
@@ -1722,7 +1727,7 @@ runTest("6.9: CLI injects env-selected role body from neutral cwd and reports mi
     const received = JSON.parse(success.stdout);
     assert.ok(received.prompt.includes("BODY_MARKER_piledriver"));
     assert.ok(received.prompt.includes("## Task\nCLI_TASK_MARKER"));
-    assert.strictEqual(received.slug, "gemini-4-argon-high");
+    assert.strictEqual(received.slug, "gemini-4-carbon-high");
     unlinkSync(opts.capture);
     unlinkSync(join(opts.roleBodyDir, "piledriver.md"));
     const failure = spawnSync(process.execPath, [runnerPath, "piledriver", "CLI_TASK_MARKER"], cliOpts);
@@ -1741,8 +1746,8 @@ const claudeSurface = [
   { slug: "gemini-4-neon-medium", description: "Gemini 4 Neon (Medium)" },
   { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
   { slug: "gemini-4-neon-xhigh", description: "Gemini 4 Neon (XHigh)" },
-  { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
-  { slug: "gemini-4-argon-medium", description: "Gemini 4 Argon (Medium)" },
+  { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
+  { slug: "gemini-4-carbon-medium", description: "Gemini 4 Carbon (Medium)" },
   { slug: "claude-sonnet-5-5-low", description: "Claude Sonnet 5.5 (Low)" },
   { slug: "claude-sonnet-5-5-medium", description: "Claude Sonnet 5.5 (Medium)" },
   { slug: "claude-sonnet-5-5-high", description: "Claude Sonnet 5.5 (High)" },
@@ -1766,10 +1771,10 @@ runTest("7.0: a different version with a prefix-colliding slug never satisfies t
     }
   }
   // Exact families on the same surface still resolve, including Gemini roles.
-  const mixed = ["claude-opus-5-50-low", "claude-opus-5-5-low", "gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-argon-high"];
+  const mixed = ["claude-opus-5-50-low", "claude-opus-5-5-low", "gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-carbon-high"];
   assert.strictEqual(resolveSlug("instinct", { installedModels: mixed }), "claude-opus-5-5-low");
   assert.strictEqual(resolveSlug("bulldozer", { installedModels: mixed }), "gemini-4-neon-high");
-  assert.strictEqual(resolveSlug("piledriver", { installedModels: mixed }), "gemini-4-argon-high");
+  assert.strictEqual(resolveSlug("piledriver", { installedModels: mixed }), "gemini-4-carbon-high");
 });
 
 runTest("7.1: instinct targets Claude Opus 5.5 Low and Opus 5.5 High only on explicit escalation", () => {
@@ -1783,7 +1788,7 @@ runTest("7.1: instinct targets Claude Opus 5.5 Low and Opus 5.5 High only on exp
   assert.strictEqual(resolveSlug(" InStinct ", { installedModels: claudeSurface, escalate: true }), "claude-opus-5-5-high");
 
   // Roles with escalated policies honor escalate: true; others keep their policy models.
-  assert.strictEqual(resolveSlug("piledriver", { installedModels: claudeSurface, escalate: true }), "gemini-4-argon-high");
+  assert.strictEqual(resolveSlug("piledriver", { installedModels: claudeSurface, escalate: true }), "gemini-4-carbon-high");
   assert.strictEqual(resolveSlug("bulldozer", { installedModels: claudeSurface, escalate: true }), "gemini-4-neon-xhigh");
   assert.strictEqual(resolveSlug("steamroller", { installedModels: claudeSurface, escalate: true }), "gemini-4-neon-medium");
 });
@@ -1950,13 +1955,13 @@ console.log(JSON.stringify({ status: "SUCCESS", response: '{"status":"READY"}', 
   try {
     const res = invoke("piledriver", { task: "Default provider check" }, {
       agyPath: mockAgy,
-      installedModels: [{ slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" }],
+      installedModels: [{ slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" }],
       env: { NTG_PROVIDER: "" },
     });
     assert.strictEqual(typeof res?.then, "undefined", "Default agy invoke must stay synchronous");
     assert.strictEqual(res.ok, true);
     assert.strictEqual(res.provider, PROVIDER_AGY);
-    assert.strictEqual(res.slug, "gemini-4-argon-high");
+    assert.strictEqual(res.slug, "gemini-4-carbon-high");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2091,10 +2096,10 @@ process.exit(3);
 `, { mode: 0o755 });
 
   const catalog = [
-    { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+    { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
     { slug: "gemini-4-neon-high", description: "Gemini 4 Neon (High)" },
     { slug: "gemini-4-neon-medium", description: "Gemini 4 Neon (Medium)" },
-    { slug: "gemini-4-argon-medium", description: "Gemini 4 Argon (Medium)" },
+    { slug: "gemini-4-carbon-medium", description: "Gemini 4 Carbon (Medium)" },
     { slug: "claude-opus-5-5-low", description: "Claude Opus 5.5 (Low)" },
   ];
 
@@ -2125,7 +2130,7 @@ process.exit(3);
     assert.strictEqual(pdRes.ok, true, JSON.stringify(pdRes));
     assert.strictEqual(pdRes.provider, PROVIDER_STUDIO);
     assert.strictEqual(pdRes.fallback_from, PROVIDER_AGY);
-    assert.strictEqual(pdRes.fallback_from_slug, "gemini-4-argon-high");
+    assert.strictEqual(pdRes.fallback_from_slug, "gemini-4-carbon-high");
     assert.strictEqual(pdRes.fallback_reason, "ARGON_QUOTA_EXHAUSTED");
     assert.strictEqual(pdRes.model, "gemini-2.5-pro");
     assert.strictEqual(pdRes.attempts, 2);
@@ -2190,7 +2195,7 @@ process.exit(3);
     assert.strictEqual(srRes.ok, false);
     assert.strictEqual(srRes.attempts, 1);
     assert.strictEqual(srRes.requires_state_aware_handoff, true);
-    assert.strictEqual(srRes.fallback_candidate, "gemini-4-argon-medium");
+    assert.strictEqual(srRes.fallback_candidate, "gemini-4-carbon-medium");
     assert.strictEqual(srRes.fallback_provider, PROVIDER_STUDIO);
     assert.strictEqual(srRes.fallback_studio_model, "gemini-2.5-pro");
     assert.ok(typeof srRes.handoff_hint === "string" && srRes.handoff_hint.includes("--provider google-ai-studio"));
@@ -2206,7 +2211,7 @@ await runAsyncTest("8.6: invoke() recursively redacts Studio API keys across AGY
   const secretKey = "AIzaSyAgyOutput+Secret/Key=3344";
   const encodedKey = encodeURIComponent(secretKey);
   const catalog = [
-    { slug: "gemini-4-argon-high", description: "Gemini 4 Argon (High)" },
+    { slug: "gemini-4-carbon-high", description: "Gemini 4 Carbon (High)" },
   ];
 
   const echoSuccessAgy = join(root, "echo-success-agy.mjs");
