@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { ROLE_POLICY_TABLE } from "../src/core/model-router.mjs";
 import {
   HALO_CALLERS,
@@ -313,5 +314,57 @@ test("composeModelAwareHarness omits local skill section silently when SKILL.md 
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("packed npm tarball layout composes agent-lib-snaps local skill for Hydrogen roles only", async () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const workDir = mkdtempSync(join(tmpdir(), "ntg-packed-skill-"));
+  try {
+    const packDir = join(workDir, "pack");
+    const extractDir = join(workDir, "extract");
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(extractDir, { recursive: true });
+
+    const packRes = spawnSync("npm", ["pack", "--pack-destination", packDir], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.equal(packRes.status, 0, `npm pack failed: ${packRes.stderr}`);
+
+    const tarballs = readdirSync(packDir).filter((f) => f.endsWith(".tgz"));
+    assert.equal(tarballs.length, 1, `expected 1 tarball, found ${tarballs.length}`);
+    const tarballPath = join(packDir, tarballs[0]);
+
+    const extractRes = spawnSync("tar", ["-xzf", tarballPath, "-C", extractDir], {
+      encoding: "utf8",
+    });
+    assert.equal(extractRes.status, 0, `tar extract failed: ${extractRes.stderr}`);
+
+    const packedRoleDirectives = join(extractDir, "package", "src", "harness", "role-directives.mjs");
+    const packedMod = await import(pathToFileURL(packedRoleDirectives).href);
+    const expectedHeading = `## Local skill: ${HYDROGEN_LOCAL_SKILL_NAME}`;
+
+    for (const role of ["bobcat", "jaguar", "puma"]) {
+      const envelope = packedMod.composeModelAwareHarness({ role });
+      assert.ok(
+        envelope.prompt.includes(expectedHeading),
+        `packed layout: ${role} must include '${expectedHeading}'`
+      );
+      assert.ok(
+        envelope.prompt.includes("git-snap"),
+        `packed layout: ${role} must include SKILL.md body`
+      );
+    }
+
+    for (const role of ["steamroller", "bulldozer", "piledriver", "zen", "navi", "strix-halo"]) {
+      const envelope = packedMod.composeModelAwareHarness({ role });
+      assert.ok(
+        !envelope.prompt.includes(expectedHeading),
+        `packed layout: ${role} must not include '${expectedHeading}'`
+      );
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 });
