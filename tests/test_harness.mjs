@@ -25,11 +25,14 @@ test("Layer 1 calibration preserves native traits across model families", () => 
   assert.equal(hydro.preserveNativeTraits, true);
   assert.ok(hydro.directives.some((line) => line.includes("OBSERVED")));
 
-  const carbon = resolveCalibrationProfile("Carbon Medium");
-  assert.equal(carbon.family, "Gemini 4 Argon");
+  const neon = resolveCalibrationProfile("gemini-4-neon-high");
+  assert.equal(neon.family, "Gemini 4 Neon");
 
-  const flash = resolveCalibrationProfile("gemini-3.8-flash-low");
-  assert.equal(flash.family, "Gemini 3.8 Flash");
+  const carbon = resolveCalibrationProfile("Gemini 4 Carbon High");
+  assert.equal(carbon.family, "Gemini 4 Carbon");
+
+  const hydroLow = resolveCalibrationProfile("gemini-4-hydrogen-low");
+  assert.equal(hydroLow.family, "Gemini 4 Hydrogen");
 
   const sonnet = resolveCalibrationProfile("claude-sonnet-5-5-high");
   assert.equal(sonnet.family, "Claude Sonnet 5.5");
@@ -99,7 +102,7 @@ test("composeModelAwareHarness binds Layer 1 + Layer 2 + Layer 3 without expandi
   assert.deepEqual(envelope.layer3, { delivered_diff_digest: "sha256:123" });
 
   const jaguarDefault = composeModelAwareHarness({ role: "jaguar", track: "L" });
-  assert.equal(jaguarDefault.layer1.family, "Gemini 3.8 Flash");
+  assert.equal(jaguarDefault.layer1.family, "Gemini 4 Hydrogen");
 
   const bobcatDefault = composeModelAwareHarness({ role: "bobcat", track: "S" });
   assert.equal(bobcatDefault.layer1.family, "Gemini 4 Hydrogen");

@@ -34,7 +34,6 @@ test("branch-local NTG 2.0 governing contracts exist and supersede 1.x MinimalSp
     assert.match(doc, /Gemini 4 Neon.*High|gemini-4-neon-high/i, `${label}: Bulldozer Neon High`);
     assert.match(doc, /Gemini 4 Hydrogen.*Medium|gemini-4-hydrogen-medium/i, `${label}: Bobcat Hydrogen Medium`);
     assert.match(doc, /Gemini 4 Neon.*Medium|gemini-4-neon-medium/i, `${label}: Strix Halo / Steamroller Neon Medium`);
-    assert.match(doc, /3\.8 Flash.*Low|gemini-3\.8-flash-low/i, `${label}: Jaguar/Puma 3.8 Flash Low`);
     assert.match(doc, /Claude Sonnet 5\.5.*High|claude-sonnet-5-5-high/i, `${label}: Zen Claude Sonnet 5.5 High`);
     assert.match(doc, /Claude Opus 5\.5.*Low|claude-opus-5-5-low/i, `${label}: Instinct Claude Opus 5.5 Low`);
     assert.match(doc, /Excavator.*retired/is, `${label}: Excavator retired`);
@@ -44,6 +43,14 @@ test("branch-local NTG 2.0 governing contracts exist and supersede 1.x MinimalSp
     assert.match(doc, /Material Replan/i, `${label}: Material Replan rule`);
     assert.match(doc, /HALO_LIGHTWEIGHT/, `${label}: Track L HALO_LIGHTWEIGHT badge`);
     assert.match(doc, /ZEN_DURABLE/, `${label}: Track S/M ZEN_DURABLE badge`);
+  }
+
+  for (const [label, doc] of [
+    ["AGENTS.md", agentsMd],
+    ["rules/orchestration.md", orchestration],
+  ]) {
+    assert.match(doc, /Gemini 4 Hydrogen.*Low|gemini-4-hydrogen-low/i, `${label}: Jaguar/Puma Hydrogen Low (#250)`);
+    assert.match(doc, /Gemini 4 Carbon|gemini-4-carbon/i, `${label}: Carbon seats (#250)`);
   }
 });
 

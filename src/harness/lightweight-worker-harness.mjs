@@ -170,8 +170,8 @@ export function analyzeWorkSemantics({
 }
 
 /**
- * Evaluates whether a bounded task fits Jaguar / Puma (Gemini 3.8 Flash Low)
- * or should reroute cleanly to Bobcat (Hydrogen Medium) / Bulldozer (Hydrogen XHigh).
+ * Evaluates whether a bounded task fits Jaguar / Puma (Gemini 4 Hydrogen Low)
+ * or should reroute cleanly to Bobcat (Hydrogen Medium) / Bulldozer (Neon High / XHigh).
  */
 export function evaluateLightweightSuitability({
   role,
@@ -239,7 +239,7 @@ export function evaluateLightweightSuitability({
       suitable: false,
       signal: "REROUTE_REQUIRED",
       rerouteTo: normalized === "jaguar" ? "bobcat" : "bulldozer",
-      reason: "task requires cross-cutting or coordinator-grade execution unsuitable for Gemini 3.8 Flash Low",
+      reason: "task requires cross-cutting or coordinator-grade execution unsuitable for Gemini 4 Hydrogen Low",
     };
   }
   if (normalized === "puma" && (requiresSubstantiveCode || semantics.isSubstantive)) {

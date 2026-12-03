@@ -49,11 +49,11 @@ bridge notes, and cost guidance.
 
 ## Current profiles
 
-- `gemini-3.1-flash.md` — historical stub (legacy fast lane)
-- `gemini-3.1-pro.md` — historical stub (retired; no installed slug)
-- `gemini-3.8-flash.md` — draft (NTG 2.0 Lightweight Worker Harness tier: `gemini-3.8-flash-low` for Jaguar & Puma)
-- `gemini-4-hydrogen.md` — draft (NTG 2.0 primary execution & review family: Bulldozer `xhigh`, Strix Halo `high`, Bobcat `medium`)
-- `gemini-4-argon.md` — NTG 2.0 routing and cost guidance (Steamroller Carbon->Argon `medium`, Piledriver `high`, Navi `medium`, Zen fallback `high`)
+- `gemini-3.1-flash.md` — historical stub (legacy fast lane; no longer in the AGY catalog)
+- `gemini-3.1-pro.md` — historical stub (retired; no longer in the AGY catalog)
+- `gemini-3.8-flash.md` — historical / **no longer in the AGY catalog** (as of AGY 1.5.23; Jaguar & Puma remapped to `gemini-4-hydrogen-low` in #250)
+- `gemini-4-hydrogen.md` — draft (NTG 2.2.0 execution & lightweight worker family: Bobcat `medium`, Jaguar & Puma `low`; Bulldozer & Strix Halo moved to Gemini 4 Neon in v2.1.0)
+- `gemini-4-argon.md` — historical / **no longer in the AGY catalog** (as of AGY 1.5.23; Argon seats remapped to `gemini-4-carbon-{medium,high}` for Steamroller fallback, Piledriver, Zen quotaFallback, and Navi legacyFallback in #250)
 
 ## Pipeline hook
 

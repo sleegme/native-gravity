@@ -17,7 +17,7 @@ public class FakeWindowsAgy {
         }
         if (args.Length > 0 && args[0] == "models") {
             Console.WriteLine("gemini-4-neon-medium Gemini 4 Neon Medium");
-            Console.WriteLine("gemini-4-argon-medium Gemini 4 Argon Medium");
+            Console.WriteLine("gemini-4-carbon-medium Gemini 4 Carbon Medium");
             return 0;
         }
         var json = new JavaScriptSerializer();

@@ -51,15 +51,15 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
   }),
   jaguar: Object.freeze({
     role: "jaguar",
-    summary: "READ_ONLY lightweight codebase scout (Gemini 3.8 Flash Low).",
+    summary: "READ_ONLY lightweight codebase scout (Gemini 4 Hydrogen Low).",
     boundaries: Object.freeze([
       "Locate symbols, definitions, and factual file ranges under Lightweight Worker Harness.",
-      "Emit REROUTE_REQUIRED if deep cross-cutting reasoning beyond Flash Low is needed.",
+      "Emit REROUTE_REQUIRED if deep cross-cutting reasoning beyond Hydrogen Low is needed.",
     ]),
   }),
   puma: Object.freeze({
     role: "puma",
-    summary: "Separate lightweight mechanical, formatting, and config worker (Gemini 3.8 Flash Low).",
+    summary: "Separate lightweight mechanical, formatting, and config worker (Gemini 4 Hydrogen Low).",
     boundaries: Object.freeze([
       "Perform bounded mechanical, formatting, or config text edits only (no shell, no delegation).",
       "Emit REROUTE_REQUIRED to Bobcat if substantive code, state, API, or test logic is needed.",
@@ -67,7 +67,7 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
   }),
   zen: Object.freeze({
     role: "zen",
-    summary: "Independent non-mutating summative verifier (Sonnet 5.5 High / Argon High fallback).",
+    summary: "Independent non-mutating summative verifier (Sonnet 5.5 High / Carbon High fallback).",
     boundaries: Object.freeze([
       "Enforced non-mutating across shell and file tools via NTG_ACTIVE_ROLE=zen.",
       "Return GO or NO-GO with criterion-linked OBSERVED evidence.",
@@ -82,7 +82,7 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
   }),
   navi: Object.freeze({
     role: "navi",
-    summary: "Isolated Linux desktop observation and bounded GUI leaf (Neon Medium experimental, Argon Medium fallback).",
+    summary: "Isolated Linux desktop observation and bounded GUI leaf (Neon Medium experimental, Carbon Medium fallback).",
     boundaries: Object.freeze([
       "Private per-process HOME with cu MCP only; return NEEDS_CONFIRMATION before external/irreversible actions.",
     ]),

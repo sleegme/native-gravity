@@ -65,7 +65,7 @@ export const EXCLUDED_DEFAULT_MODELS = Object.freeze([
 ]);
 
 /**
- * Canonical NTG v2.1.0 role model policy table (ModelRouter).
+ * Canonical NTG v2.2.0 role model policy table (ModelRouter).
  * Capability selection only; never grants or expands role authority.
  */
 export const ROLE_POLICY_TABLE = Object.freeze({
@@ -76,19 +76,17 @@ export const ROLE_POLICY_TABLE = Object.freeze({
     provenance: "PO_CONFIRMED",
     priorityCandidates: Object.freeze([
       Object.freeze({ family: "Gemini 4 Neon", effort: "Medium", provenance: "PO_CONFIRMED" }),
-      Object.freeze({ family: "Carbon", effort: "Medium", provenance: "PO_CONFIRMED" }),
-      Object.freeze({ family: "Gemini 4 Argon", effort: "Medium", provenance: "PO_CONFIRMED" }),
+      Object.freeze({ family: "Gemini 4 Carbon", effort: "Medium", provenance: "PO_CONFIRMED" }),
     ]),
     excludedSlugs: EXCLUDED_DEFAULT_MODELS,
   }),
   piledriver: Object.freeze({
     role: "piledriver",
-    family: "Gemini 4 Argon",
+    family: "Gemini 4 Carbon",
     effort: "High",
     provenance: "PO_CONFIRMED",
     priorityCandidates: Object.freeze([
-      Object.freeze({ family: "Carbon", effort: "High", provenance: "PO_CONFIRMED" }),
-      Object.freeze({ family: "Gemini 4 Argon", effort: "High", provenance: "PO_CONFIRMED" }),
+      Object.freeze({ family: "Gemini 4 Carbon", effort: "High", provenance: "PO_CONFIRMED" }),
     ]),
     excludedSlugs: EXCLUDED_DEFAULT_MODELS,
   }),
@@ -124,13 +122,13 @@ export const ROLE_POLICY_TABLE = Object.freeze({
   }),
   jaguar: Object.freeze({
     role: "jaguar",
-    family: "Gemini 3.8 Flash",
+    family: "Gemini 4 Hydrogen",
     effort: "Low",
     provenance: "PO_CONFIRMED",
   }),
   puma: Object.freeze({
     role: "puma",
-    family: "Gemini 3.8 Flash",
+    family: "Gemini 4 Hydrogen",
     effort: "Low",
     provenance: "PO_CONFIRMED",
   }),
@@ -140,7 +138,7 @@ export const ROLE_POLICY_TABLE = Object.freeze({
     effort: "High",
     provenance: "PO_CONFIRMED",
     quotaFallback: Object.freeze({
-      family: "Gemini 4 Argon",
+      family: "Gemini 4 Carbon",
       effort: "High",
       provenance: "EXISTING_BASELINE_DEFAULT",
     }),
@@ -163,7 +161,7 @@ export const ROLE_POLICY_TABLE = Object.freeze({
     experimental: true,
     provenance: "PO_CONFIRMED",
     legacyFallback: Object.freeze({
-      family: "Gemini 4 Argon",
+      family: "Gemini 4 Carbon",
       effort: "Medium",
       provenance: "EXISTING_BASELINE_DEFAULT",
     }),
@@ -599,11 +597,11 @@ function getInstalledCatalog(normalized, opts = {}) {
   return Array.isArray(installed) ? installed : [installed];
 }
 
-const NAVI_LEGACY_DISABLE_VALUES = new Set(["0", "false", "off", "legacy", "argon"]);
+const NAVI_LEGACY_DISABLE_VALUES = new Set(["0", "false", "off", "legacy", "argon", "carbon"]);
 
 /**
  * Returns true when Navi's experimental Gemini 4 Neon routing is explicitly
- * reverted to its legacy Gemini 4 Argon (Medium) baseline via option or env.
+ * reverted to its legacy Gemini 4 Carbon (Medium) baseline via option or env.
  */
 export function isNaviLegacyFallbackRequested(opts = {}) {
   if (opts?.legacyFallback) return true;
@@ -615,8 +613,8 @@ export function isNaviLegacyFallbackRequested(opts = {}) {
 
 /**
  * Returns the ordered list of installed candidate slugs matching a role's
- * `priorityCandidates` chain (e.g. Steamroller `Neon -> Carbon -> Argon`,
- * Piledriver `Carbon -> Argon`). Used for safe runtime quota failover on
+ * `priorityCandidates` chain (e.g. Steamroller `Neon -> Carbon`,
+ * Piledriver `Carbon`). Used for safe runtime quota failover on
  * non-mutating roles without re-evaluating ambiguous or excluded slugs.
  */
 export function resolvePriorityCandidateSlugs(role, opts = {}) {

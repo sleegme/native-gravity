@@ -52,12 +52,12 @@ function mockSpawn(t, envelope = { status: 'SUCCESS', response: 'ok' }) {
   return calls;
 }
 
-test('Navi resolves Neon Medium (Experimental), reverts to Argon Medium on legacyFallback, and fails closed without target model', () => {
-  const installedModels = ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-argon-high', 'gemini-4-argon-medium'];
+test('Navi resolves Neon Medium (Experimental), reverts to Carbon Medium on legacyFallback, and fails closed without target model', () => {
+  const installedModels = ['gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-carbon-high', 'gemini-4-carbon-medium'];
   assert.equal(resolveSlug('navi', { installedModels }), 'gemini-4-neon-medium');
-  assert.equal(resolveSlug('navi', { installedModels, legacyFallback: true }), 'gemini-4-argon-medium');
-  assert.equal(resolveSlug('navi', { installedModels, env: { NTG_NAVI_EXPERIMENTAL_NEON: '0' } }), 'gemini-4-argon-medium');
-  assert.throws(() => resolveSlug('navi', { installedModels: ['gemini-4-neon-high', 'gemini-4-argon-medium'] }),
+  assert.equal(resolveSlug('navi', { installedModels, legacyFallback: true }), 'gemini-4-carbon-medium');
+  assert.equal(resolveSlug('navi', { installedModels, env: { NTG_NAVI_EXPERIMENTAL_NEON: '0' } }), 'gemini-4-carbon-medium');
+  assert.throws(() => resolveSlug('navi', { installedModels: ['gemini-4-neon-high', 'gemini-4-carbon-medium'] }),
     { error: 'UNRESOLVED_MODEL_SLUG' });
 });
 

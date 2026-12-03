@@ -693,7 +693,7 @@ export class TrackRunner {
 
   /**
    * Executes or finalizes a Track L lightweight task:
-   * - Reroutes unsuitable 3.8 Flash Low assignments cleanly to Bobcat/Bulldozer.
+   * - Reroutes unsuitable Hydrogen Low assignments cleanly to Bobcat/Bulldozer.
    * - Requires a fresh, binding-matched Strix Halo `ACCEPT`.
    * - Omits Zen by default; escalates high-risk tasks to Zen on Steamroller judgment.
    * - Writes exclusively to `.ntg/lightweight-runs.jsonl` (`HALO_LIGHTWEIGHT`).

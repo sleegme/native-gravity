@@ -751,16 +751,16 @@ if (argv[0] === 'models') {
   return { agy, calls: () => readFileSync(join(dir, 'calls.txt'), 'utf8').trim().split('\n') };
 }
 
-test('native Zen retries once on Argon High when Sonnet is out of quota', t => {
-  const { agy, calls } = quotaZen(t, 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\ngemini-4-argon-high\tGemini 4 Argon (High)');
+test('native Zen retries once on Carbon High when Sonnet is out of quota', t => {
+  const { agy, calls } = quotaZen(t, 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\ngemini-4-carbon-high\tGemini 4 Carbon (High)');
   const result = nativeZen({}, { agyPath: agy });
   assert.equal(result.verdict, 'GO');
-  assert.equal(result.slug, 'gemini-4-argon-high');
-  assert.deepEqual(calls(), ['claude-sonnet-5-5-high', 'gemini-4-argon-high']);
+  assert.equal(result.slug, 'gemini-4-carbon-high');
+  assert.deepEqual(calls(), ['claude-sonnet-5-5-high', 'gemini-4-carbon-high']);
 });
 
 test('a pinned NTG_ZEN_MODEL does not fall back on quota', t => {
-  const { agy, calls } = quotaZen(t, 'gemini-4-argon-high\tGemini 4 Argon (High)');
+  const { agy, calls } = quotaZen(t, 'gemini-4-carbon-high\tGemini 4 Carbon (High)');
   process.env.NTG_ZEN_MODEL = 'pinned-slug';
   t.after(() => { delete process.env.NTG_ZEN_MODEL; });
   assert.throws(() => nativeZen({}, { agyPath: agy }), /RESOURCE_EXHAUSTED/);
@@ -768,21 +768,21 @@ test('a pinned NTG_ZEN_MODEL does not fall back on quota', t => {
 });
 
 test('NTG_ZEN_MODEL overrides the resolved Zen slug and fails closed without a matching model', t => {
-  process.env.NTG_ZEN_MODEL = 'gemini-4-argon-high';
+  process.env.NTG_ZEN_MODEL = 'gemini-4-carbon-high';
   try {
     const agy = fakeZen(t, { status: 'SUCCESS', response: zenGo });
     assert.equal(nativeZen({}, { agyPath: agy }).verdict, 'GO');
     const args = zenArgs(agy);
-    assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-argon-high');
+    assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-carbon-high');
     assert.equal(args.includes('--agent'), false);
   } finally {
     delete process.env.NTG_ZEN_MODEL;
   }
 
-  const flashOnly = fakeZen(t, { status: 'SUCCESS', response: zenGo }, {
-    models: 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)',
+  const hydroOnly = fakeZen(t, { status: 'SUCCESS', response: zenGo }, {
+    models: 'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
   });
-  assert.throws(() => nativeZen({}, { agyPath: flashOnly }), /No installed model found matching policy for role "zen"/);
+  assert.throws(() => nativeZen({}, { agyPath: hydroOnly }), /No installed model found matching policy for role "zen"/);
 });
 
 test('usage telemetry: records per-role entries in ledger and surfaces rollup in status', async t => {
@@ -3563,7 +3563,7 @@ process.exit(3);
 `, { mode: 0o755 });
     const zenSurface = [
       { slug: 'claude-sonnet-5-5-high', description: 'Claude Sonnet 5.5 (High)' },
-      { slug: 'gemini-4-argon-high', description: 'Gemini 4 Argon (High)' },
+      { slug: 'gemini-4-carbon-high', description: 'Gemini 4 Carbon (High)' },
     ];
     let caughtZenErr = null;
     try {
@@ -3599,8 +3599,8 @@ process.exit(3);
   const surface = [
     { slug: 'gemini-4-neon-medium', description: 'Gemini 4 Neon (Medium)' },
     { slug: 'gemini-4-neon-high', description: 'Gemini 4 Neon (High)' },
+    { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
     { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
-    { slug: 'gemini-3-8-flash-low', description: 'Gemini 3.8 Flash (Low)' },
   ];
 
   try {
@@ -4160,7 +4160,7 @@ test('PR #247 P2: nativeZen and nativeSpecialist enforce single wall-clock deadl
           { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
           {
             agyPath: expiredAgy,
-            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-carbon-high'],
             deadlineMs: Date.now() - 10,
             cwd: dir,
             fetchImpl: expiredFetch,
@@ -4213,7 +4213,7 @@ echo '{"status":"SUCCESS","response":"{\\"verdict\\":\\"GO\\"}"}'
           { milestone_id: 'M1', plan_version: 1, result_ref: 'ref-1' },
           {
             agyPath: zenAgy,
-            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-argon-high'],
+            installedModels: ['claude-sonnet-5-5-high', 'gemini-4-carbon-high'],
             timeout: 450,
             cwd: dir,
           }

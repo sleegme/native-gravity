@@ -151,13 +151,13 @@ export const ROLE_MODEL_TABLE = Object.freeze({});
 // Stage 0 Argon quota circuit breaker (NTG subagent redesign 2026-11-08, §4)
 // =============================================================================
 
-/** Provider-agnostic exhausted-quota marker (Argon reports "Individual quota reached…"). */
+/** Provider-agnostic exhausted-quota marker (Carbon/Argon reports "Individual quota reached…"). */
 export const QUOTA_EXHAUSTED_RE = /RESOURCE_EXHAUSTED|Individual quota reached/i;
 const RESETS_IN_RE = /Resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i;
 
-/** True for slugs of the "Gemini 4 Argon" family (the scarce per-user pool). */
+/** True for slugs of the scarce per-user Gemini 4 Carbon (formerly Argon) pool. */
 export function isArgonSlug(slug) {
-  return /argon/i.test(String(slug ?? ""));
+  return /argon|carbon/i.test(String(slug ?? ""));
 }
 
 /**
@@ -206,12 +206,12 @@ export function argonQuotaNotice(state) {
   const reset = state?.reset_seconds != null
     ? `복구까지 약 ${formatDurationKo(state.reset_seconds)} 남음`
     : "복구 시점을 agy가 알려주지 않았습니다";
-  return `ntg: 고급 모델(Argon) 한도 소진 — ${state?.seat ?? "argon"} 호출이 막혔습니다(${reset}). 이 실행에서는 Argon 모델을 더 시도하지 않습니다.`;
+  return `ntg: 고급 모델(Carbon) 한도 소진 — ${state?.seat ?? "carbon"} 호출이 막혔습니다(${reset}). 이 실행에서는 Carbon 모델을 더 시도하지 않습니다.`;
 }
 
 /**
- * Marks Argon unavailable for the rest of this run. Only the first trip
- * prints the plain notice; later Argon seats are refused without a call.
+ * Marks the Carbon/Argon scarce pool unavailable for the rest of this run. Only
+ * the first trip prints the plain notice; later seats are refused without a call.
  *
  * @param {{ seat?: string, slug?: string, text?: string }} parts
  * @returns {object} Final breaker state
@@ -219,7 +219,7 @@ export function argonQuotaNotice(state) {
 export function tripArgonQuotaBreaker({ seat, slug, text } = {}) {
   if (!argonBreaker.tripped) {
     argonBreaker.tripped = true;
-    argonBreaker.seat = seat ?? slug ?? "argon";
+    argonBreaker.seat = seat ?? slug ?? "carbon";
     argonBreaker.slug = slug ?? null;
     argonBreaker.reset_seconds = parseQuotaResetSeconds(text);
     argonBreaker.tripped_at = new Date().toISOString();
@@ -228,7 +228,7 @@ export function tripArgonQuotaBreaker({ seat, slug, text } = {}) {
   return argonQuotaBreakerState();
 }
 
-/** True when the breaker already refuses this (Argon) slug without a call. */
+/** True when the breaker already refuses this (Carbon/Argon) slug without a call. */
 export function argonBreakerBlocksSlug(slug) {
   return argonBreaker.tripped && isArgonSlug(slug);
 }

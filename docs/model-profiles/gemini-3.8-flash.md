@@ -1,6 +1,8 @@
 # gemini-3.8-flash — profile
-**Status:** draft (evidence accumulating via ntg-improvement-loop per-model stats)
+**Status:** retired / **no longer in the AGY catalog** (absent as of AGY 1.5.23; retained for historical evidence — Jaguar & Puma remapped to `gemini-4-hydrogen-low` in #250)
 **Last evidence:** local CLI log aggregation shows `gemini-3.8-flash-high` ≈760 and `gemini-3.8-flash-low` ≈35 model-resolution events in Oct-2026 logs — the de-facto default executor tier. Counts measure usage frequency, not quality.
+
+> **Catalog status (#250):** `gemini-3.8-flash-*` slugs are no longer exposed by `agy models` (AGY 1.5.23). Active NTG 2.2.0 routing maps Jaguar and Puma to `gemini-4-hydrogen-low` (see [`gemini-4-hydrogen.md`](gemini-4-hydrogen.md)). The notes below are preserved as historical evidence.
 
 ## Strengths
 - Fast, cheap, and stable for bounded executor/discovery tasks.

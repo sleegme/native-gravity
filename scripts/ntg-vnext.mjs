@@ -22,8 +22,8 @@
  * without passing --timeout.
  * Every spawned role env carries SKIP_LIVE_TESTS=1, so role-run test suites
  * never launch live models (NTG_LIVE_TESTS=1 opts back in).
- * When Argon quota is reported exhausted, a run-scoped circuit breaker stops
- * every later Argon seat for this process after one plain notice with the
+ * When Carbon quota is reported exhausted, a run-scoped circuit breaker stops
+ * every later Carbon seat for this process after one plain notice with the
  * reset time; Zen then stops as review-pending (`review` resumes it later).
  *
  * Every invocation is a fresh context: state is reloaded from the ledger, never
@@ -313,8 +313,8 @@ export function resolveZenModel({ agyPath: explicitAgyPath, installedModels, ...
 }
 
 /**
- * Stage 0 (§4): Zen stops as review-pending when the Argon pool is exhausted
- * (it never falls back to Flash). The persisted candidate stays reviewable;
+ * Stage 0 (§4): Zen stops as review-pending when the Carbon pool is exhausted
+ * (it never degrades to a cheaper model). The persisted candidate stays reviewable;
  * the `review` command re-runs this gate after the pool resets.
  */
 export class ZenReviewPendingError extends Error {
@@ -322,7 +322,7 @@ export class ZenReviewPendingError extends Error {
     const reset = state?.reset_seconds != null
       ? `한도는 약 ${formatDurationKo(state.reset_seconds)} 뒤 복구`
       : '복구 시점을 agy가 알려주지 않았습니다';
-    super(`젠 검증 보류: 고급 모델(Argon) 한도 소진(${reset}). 완성된 결과물은 그대로 보관되어 있고, 한도 복구 뒤 review 명령으로 검증만 다시 실행할 수 있습니다.`);
+    super(`젠 검증 보류: 고급 모델(Carbon) 한도 소진(${reset}). 완성된 결과물은 그대로 보관되어 있고, 한도 복구 뒤 review 명령으로 검증만 다시 실행할 수 있습니다.`);
     this.name = 'ZenReviewPendingError';
     this.code = 'ZEN_REVIEW_PENDING';
     this.reset_seconds = state?.reset_seconds ?? null;
@@ -336,8 +336,8 @@ export class ZenReviewPendingError extends Error {
  * from the same frozen policy table the runner roles use. NTG_ZEN_MODEL
  * overrides the resolved slug. When the policy model reports exhausted quota,
  * the review retries once on the policy's quotaFallback model; a pinned slug
- * never falls back. When that Argon fallback pool is also exhausted (or the
- * run-scoped Argon breaker is already tripped), the review stops pending
+ * never falls back. When that Carbon fallback pool is also exhausted (or the
+ * run-scoped Carbon/Argon breaker is already tripped), the review stops pending
  * instead of degrading to a cheaper model.
  *
  * When provider is 'google-ai-studio', invokes Zen via `invokeStudio` with the
@@ -530,8 +530,8 @@ export function nativeZen(request, opts = {}) {
   let r = spawnZen();
   if (!r.error && r.status !== 0 && QUOTA_EXHAUSTED_RE.test(`${r.stderr}\n${r.stdout}`)) {
     if (effectiveEnv.NTG_ZEN_MODEL) {
-      // Pinned slug: never falls back. A pinned Argon slug still trips the
-      // breaker so later Argon seats in this run fail fast (§4).
+      // Pinned slug: never falls back. A pinned Carbon/Argon slug still trips the
+      // breaker so later scarce-pool seats in this run fail fast (§4).
       if (isArgonSlug(slug)) {
         tripArgonQuotaBreaker({ seat: ZEN_ROLE, slug, text: `${r.stderr}\n${r.stdout}` });
         throw buildZenPendingError();
@@ -547,7 +547,7 @@ export function nativeZen(request, opts = {}) {
         quotaFallback: true,
         timeout: Math.max(1, fallbackRem),
       });
-      // Breaker already tripped by an earlier Argon seat: no extra failing call.
+      // Breaker already tripped by an earlier Carbon/Argon seat: no extra failing call.
       if (argonBreakerBlocksSlug(fallback)) throw buildZenPendingError();
       process.stderr.write(`ntg-vnext: zen model ${slug} is out of quota; retrying on ${fallback}\n`);
       slug = fallback;

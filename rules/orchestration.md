@@ -12,19 +12,19 @@ This is the routing, authority, and verification contract for the Native Gravity
 
 ```text
 User (/ntg)
-  Steamroller — interactive AGY orchestrator & LedgerKernel owner (Neon Medium -> Carbon Medium -> Argon Medium; AGY Orchestrator excluded)
+  Steamroller — interactive AGY orchestrator & LedgerKernel owner (Neon Medium -> Carbon Medium; AGY Orchestrator excluded)
     Track L (HALO_LIGHTWEIGHT -> .ntg/lightweight-runs.jsonl)
-      Jaguar / Puma (3.8 Flash Low, Lightweight Worker Harness) or Bobcat (Hydrogen Medium)
+      Jaguar / Puma (Hydrogen Low, Lightweight Worker Harness) or Bobcat (Hydrogen Medium)
       Strix Halo (Neon Medium, High when needed) — REQUIRED completion gate (Zen OMITTED unless escalated)
     Track S / Track M (ZEN_DURABLE -> .ntg/ledger.json)
-      Piledriver (Carbon High -> Argon High, READ_ONLY) — architecture, milestone graph, replans, NEEDS_DEEP
+      Piledriver (Carbon High, READ_ONLY) — architecture, milestone graph, replans, NEEDS_DEEP
       Jaguar / Puma / Bobcat — direct workers when bounded
       Bulldozer (Neon High, XHigh when needed) — selective coordinator, primary recovery lead, guarded general shell
-        Jaguar (3.8 Flash Low) / Puma (3.8 Flash Low) / Bobcat (Hydrogen Medium)
+        Jaguar (Hydrogen Low) / Puma (Hydrogen Low) / Bobcat (Hydrogen Medium)
         Strix Halo (Neon Medium, High when needed) — callable by Steamroller, Bulldozer, or Bobcat
       Instinct (Opus 5.5 Low, READ_ONLY) — autonomous alternate framing
-      Zen (Sonnet 5.5 High / Argon High fallback, non-mutating) — independent summative GO / NO-GO gate
-    Navi (Neon Medium experimental / Argon Medium fallback) — isolated Linux desktop leaf (private HOME, `cu` MCP only)
+      Zen (Sonnet 5.5 High / Carbon High fallback, non-mutating) — independent summative GO / NO-GO gate
+    Navi (Neon Medium experimental / Carbon Medium fallback) — isolated Linux desktop leaf (private HOME, `cu` MCP only)
 ```
 
 Excavator is **COMPLETELY RETIRED** and replaced by **Bulldozer (Neon High / XHigh) + Instinct**. The graph stays shallow (no unbounded coordination runtime).
@@ -33,15 +33,15 @@ Excavator is **COMPLETELY RETIRED** and replaced by **Bulldozer (Neon High / XHi
 
 | Work kind | Route |
 |---|---|
-| Factual discovery, locate existing behavior | `jaguar` (`Gemini 3.8 Flash Low`, `READ_ONLY`, Lightweight Worker Harness) |
-| Small, clear, low-risk mechanical / formatting / config edits | `puma` (`Gemini 3.8 Flash Low`, kept separate from `bobcat`) |
+| Factual discovery, locate existing behavior | `jaguar` (`Gemini 4 Hydrogen Low`, `READ_ONLY`, Lightweight Worker Harness) |
+| Small, clear, low-risk mechanical / formatting / config edits | `puma` (`Gemini 4 Hydrogen Low`, kept separate from `bobcat`) |
 | Substantive implementation, stateful/API logic, bug fixes, tests | `bobcat` (`Gemini 4 Hydrogen Medium`) |
 | Cross-caller implementation / quality review | `strix-halo` (`Gemini 4 Neon Medium`, `Neon High` when needed, `READ_ONLY`; callable by `steamroller`, `bulldozer`, `bobcat`) |
 | Complex milestones, multi-worker synthesis, failure recovery | `bulldozer` (`Gemini 4 Neon High`, `Neon XHigh` when needed, selective coordinator + general shell under universal guard) |
-| Planning, architecture, ambiguity, replan / `NEEDS_DEEP` | `piledriver` (`Carbon High -> Gemini 4 Argon High`, `READ_ONLY` advisory via `steamroller`) |
+| Planning, architecture, ambiguity, replan / `NEEDS_DEEP` | `piledriver` (`Gemini 4 Carbon High`, `READ_ONLY` advisory via `steamroller`) |
 | Alternate causal framing / second-leg recovery | `instinct` (`Claude Opus 5.5 Low`, `READ_ONLY` autonomous via `steamroller`) |
-| Independent summative verification | `zen` (`Claude Sonnet 5.5 High` / `Gemini 4 Argon High` quota fallback, non-mutating via `steamroller`) |
-| Linux desktop observation & bounded interaction | `navi` (`Gemini 4 Neon Medium` experimental / `Gemini 4 Argon Medium` fallback, isolated private HOME leaf via `steamroller`) |
+| Independent summative verification | `zen` (`Claude Sonnet 5.5 High` / `Gemini 4 Carbon High` quota fallback, non-mutating via `steamroller`) |
+| Linux desktop observation & bounded interaction | `navi` (`Gemini 4 Neon Medium` experimental / `Gemini 4 Carbon Medium` fallback, isolated private HOME leaf via `steamroller`) |
 
 ## Steamroller — interactive orchestrator & kernel owner
 
@@ -54,9 +54,9 @@ Steamroller operates as an interactive AGY orchestrator coupled with `LedgerKern
 
 **Authority Decoupling Invariant:** Dynamic model routing controls capability/intelligence only and **NEVER** expands a role's tool permissions, mutation authority, delegation authority, or verification requirements. This holds identically across `agy`, `google-ai-studio`, and `auto` providers: `resolveStudioRoute()` and `resolveRouteForProvider()` bind strictly to immutable `ROLE_AUTHORITY_TABLE` and reject authority-expansion fields with `AuthorityExpansionError`.
 
-**Selective Initial Piledriver Planning Pass (v2.1.2):** Before execution on a new `plan_version`, Steamroller evaluates `--piledriver <auto|always|never>` (default `auto`): it skips bounded, clear single-milestone Track S and Track L tasks, and invokes one bounded `READ_ONLY` Piledriver advisory pass (`Carbon High -> Argon High`) for Track M, multi-milestone/dependency plans, high-risk/architectural/ambiguous tasks, or explicit `always` / `requireInitialPlanning: true`. Both `COMPLETED` (invoked) and `SKIPPED` decisions are logged with explicit `invoked`, `decision_reason`, `decision_signals`, and `adopted: false` in `LedgerKernel` (`evidence.initial_planning[plan_version]`) and `LightweightLog` (`PLANNING_COMPLETED` / `PLANNING_SKIPPED`), keeping resumes, retries, and subsequent milestones idempotent per `plan_version`. Tactical/Material replans bump `plan_version` and re-evaluate initial planning. When invoked, unavailability of both Carbon High and Argon High fails closed (`PILEDRIVER_PLANNING_UNAVAILABLE`) without falsely recording completion; skipping initial planning keeps the `NEEDS_DEEP` escalation path intact.
+**Selective Initial Piledriver Planning Pass (v2.1.2):** Before execution on a new `plan_version`, Steamroller evaluates `--piledriver <auto|always|never>` (default `auto`): it skips bounded, clear single-milestone Track S and Track L tasks, and invokes one bounded `READ_ONLY` Piledriver advisory pass (`Gemini 4 Carbon High`) for Track M, multi-milestone/dependency plans, high-risk/architectural/ambiguous tasks, or explicit `always` / `requireInitialPlanning: true`. Both `COMPLETED` (invoked) and `SKIPPED` decisions are logged with explicit `invoked`, `decision_reason`, `decision_signals`, and `adopted: false` in `LedgerKernel` (`evidence.initial_planning[plan_version]`) and `LightweightLog` (`PLANNING_COMPLETED` / `PLANNING_SKIPPED`), keeping resumes, retries, and subsequent milestones idempotent per `plan_version`. Tactical/Material replans bump `plan_version` and re-evaluate initial planning. When invoked, unavailability of Carbon High fails closed (`PILEDRIVER_PLANNING_UNAVAILABLE`) without falsely recording completion; skipping initial planning keeps the `NEEDS_DEEP` escalation path intact.
 
-**Runtime Quota Failover Scope:** `scripts/runner.mjs::invoke()` performs lazy, transparent quota-exhaustion failover across `priorityCandidates` strictly for truly `READ_ONLY`, undelegating, non-ledger-writing roles (`piledriver`: `Carbon High -> Argon High`), skipping `argonBreaker`-blocked or ambiguous lower-priority entries without preflighting them before the primary runs. Cross-provider AGY -> Google AI Studio fallback distinguishes two distinct paths: (1) **Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):** when AGY catalog/slug discovery fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`) and a Studio API key is configured, no AGY subprocess has executed yet (no replay risk), so `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any Studio-supported role (`isStudioSupportedRole`, excluding `navi`) with `provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason` (no `fallback_from_slug`; `studioFallback: true` alone does not trigger this pre-invocation path). (2) **Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):** when an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED` (and a Studio API key is configured), **only** strictly read-only side-effect-free roles (`isStrictlyReadOnlyRole`: `piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio` with provenance (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`); effectful, delegating, shell-verifying, or desktop roles (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) are **never** blindly replayed on quota exhaustion or across providers and fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint` (and `fallback_candidate` on AGY intra-provider `steamroller` exhaustion), while interactive top-level AGY Steamroller sessions depend on host AGY model selection.
+**Runtime Quota Failover Scope:** `scripts/runner.mjs::invoke()` performs lazy, transparent quota-exhaustion failover across multi-entry `priorityCandidates` strictly for truly `READ_ONLY`, undelegating, non-ledger-writing roles, skipping `argonBreaker`-blocked or ambiguous lower-priority entries without preflighting them before the primary runs. Cross-provider AGY -> Google AI Studio fallback distinguishes two distinct paths: (1) **Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):** when AGY catalog/slug discovery fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`) and a Studio API key is configured, no AGY subprocess has executed yet (no replay risk), so `resolveRouteForProvider()`, `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any Studio-supported role (`isStudioSupportedRole`, excluding `navi`) with `provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason` (no `fallback_from_slug`; `studioFallback: true` alone does not trigger this pre-invocation path). (2) **Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):** when an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED` (and a Studio API key is configured), **only** strictly read-only side-effect-free roles (`isStrictlyReadOnlyRole`: `piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio` with provenance (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`); effectful, delegating, shell-verifying, or desktop roles (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) are **never** blindly replayed on quota exhaustion or across providers and fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint` (and `fallback_candidate` on AGY intra-provider `steamroller` exhaustion), while interactive top-level AGY Steamroller sessions depend on host AGY model selection.
 
 ## Valid `LedgerKernel` transitions
 
@@ -98,8 +98,8 @@ Any change to delivered files/diff digest, acceptance criteria, `plan_version`, 
 ## Bulldozer, workers & Strix Halo
 
 - **Bulldozer (`Gemini 4 Neon High`, `Neon XHigh` when needed)**: Accepts one current-version milestone packet, coordinates `jaguar`, `puma`, `bobcat`, and `strix-halo`, and holds **general `run_command` shell access** guarded universally across shell and file-mutation tools by `hooks/shell-safety-guard.py`. Leads root-cause failure recovery (replacing retired Excavator) alongside `instinct`. Cannot mutate protected ledger/hook/plugin paths, invoke Zen, or issue `result_ref`.
-- **Jaguar (`Gemini 3.8 Flash Low`)**: `READ_ONLY` codebase scout under Lightweight Worker Harness. Tasks needing deep cross-cutting reasoning reroute cleanly to `bobcat` / `bulldozer`.
-- **Puma (`Gemini 3.8 Flash Low`)**: Separate mechanical, formatting, and config worker under Lightweight Worker Harness (NOT merged into `bobcat`). Substantive code/state/test tasks reroute to `bobcat`.
+- **Jaguar (`Gemini 4 Hydrogen Low`)**: `READ_ONLY` codebase scout under Lightweight Worker Harness. Tasks needing deep cross-cutting reasoning reroute cleanly to `bobcat` / `bulldozer`.
+- **Puma (`Gemini 4 Hydrogen Low`)**: Separate mechanical, formatting, and config worker under Lightweight Worker Harness (NOT merged into `bobcat`). Substantive code/state/test tasks reroute to `bobcat`.
 - **Bobcat (`Gemini 4 Hydrogen Medium`)**: Substantive implementation, refactoring, stateful/API logic, bug fixes, and test authorship (`run_command` guarded; `invoke_subagent` limited to `strix-halo`).
 - **Strix Halo (`Gemini 4 Neon Medium`, `Neon High` when needed)**: `READ_ONLY` cross-caller reviewer (`steamroller`, `bulldozer`, `bobcat`) returning `ACCEPT | REVISE | ESCALATE`. Evaluates strictly from inspected artifacts and bound digests (never trusting caller summaries) and escalates to `Neon High` or heterogeneous `Zen` when risk warrants.
 
@@ -108,7 +108,7 @@ Any change to delivered files/diff digest, acceptance criteria, `plan_version`, 
 - **Layer 1 (Model-Common Calibration)**: Preserves native model family traits; targets only cross-model friction (evidence classification `OBSERVED`/`INFERRED`/`UNKNOWN`, interface clarity, no silent assumption filling).
 - **Layer 2 (Role-Specific Directives)**: Authoritative role boundaries, tool scopes, and Track L/S/M contracts without micro-management.
 - **Layer 3 (`ContextDigest` & Tool Optimization)**: Auto-injects `scope_map`, `git_diff_stat`, `changed_symbol_ranges`, `failure_summary`, and digest bindings into packets.
-- **Lightweight Worker Harness**: Bounds `jaguar`/`puma` (`3.8 Flash Low`) inputs, caps read contexts, enforces explicit fact/edit schemas, and emits clean reroute signals when tasks exceed Flash Low capacity.
+- **Lightweight Worker Harness**: Bounds `jaguar`/`puma` (`Hydrogen Low`) inputs, caps read contexts, enforces explicit fact/edit schemas, and emits clean reroute signals when tasks exceed Hydrogen Low capacity.
 - **Observation-first telemetry (`hooks/telemetry-guard.py`)**: Replaces retired hard-count `hooks/budget-guard.py` completely. Records telemetry in `.ntg/telemetry.jsonl` evaluating output novelty, `OBSERVED` workspace state change, task progress, and post-failure/edit retry context. Repetition count is never a count-only auto-block threshold. Orchestration-level milestone recovery caps (`LedgerKernel.max_recovery_retries`, default `3`) remain strictly at the milestone retry boundary.
 
 ## Universal mutation safety guard & sole writers
@@ -124,16 +124,16 @@ Any change to delivered files/diff digest, acceptance criteria, `plan_version`, 
 
 | Role | Model policy | Effort | Invocation |
 |---|---|---|---|
-| `steamroller` | `Gemini 4 Neon` -> `Carbon` (when exposed) -> `Gemini 4 Argon` (excludes `gemini-pro-orchestrator-g1-pro`, `gemini-pro-orchestrator-neon`) | `Medium` | Interactive / `ModelRouter` |
-| `piledriver` | `Carbon` (when exposed) -> `Gemini 4 Argon` | `High` | `ModelRouter` / runner |
+| `steamroller` | `Gemini 4 Neon` -> `Gemini 4 Carbon` (excludes `gemini-pro-orchestrator-g1-pro`, `gemini-pro-orchestrator-neon`) | `Medium` | Interactive / `ModelRouter` |
+| `piledriver` | `Gemini 4 Carbon` | `High` | `ModelRouter` / runner |
 | `bulldozer` | `Gemini 4 Neon` | `High` (`XHigh` when needed) | `ModelRouter` / runner |
 | `strix-halo` | `Gemini 4 Neon` | `Medium` (`High` when needed) | Native / cross-caller `ReviewRequest` |
 | `bobcat` | `Gemini 4 Hydrogen` | `Medium` | Native worker |
-| `jaguar` | `Gemini 3.8 Flash` | `Low` | Native worker (Lightweight Harness) |
-| `puma` | `Gemini 3.8 Flash` | `Low` | Native worker (Lightweight Harness) |
-| `zen` | `Claude Sonnet 5.5` (quota fallback: `Gemini 4 Argon`) | `High` | Native invocation (`NTG_ACTIVE_ROLE=zen`) |
+| `jaguar` | `Gemini 4 Hydrogen` | `Low` | Native worker (Lightweight Harness) |
+| `puma` | `Gemini 4 Hydrogen` | `Low` | Native worker (Lightweight Harness) |
+| `zen` | `Claude Sonnet 5.5` (quota fallback: `Gemini 4 Carbon`) | `High` | Native invocation (`NTG_ACTIVE_ROLE=zen`) |
 | `instinct` | `Claude Opus 5.5` | `Low` | `ModelRouter` / runner |
-| `navi` | `Gemini 4 Neon` (Experimental; legacy fallback: `Gemini 4 Argon` via `NTG_NAVI_EXPERIMENTAL_NEON=0` or `legacyFallback: true`) | `Medium` | Isolated desktop leaf |
+| `navi` | `Gemini 4 Neon` (Experimental; legacy fallback: `Gemini 4 Carbon` via `NTG_NAVI_EXPERIMENTAL_NEON=0` or `legacyFallback: true`) | `Medium` | Isolated desktop leaf |
 
 `listInstalledModels()` caches `agy models` at runner session scope (#230).
 
