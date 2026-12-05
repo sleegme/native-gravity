@@ -1027,6 +1027,204 @@ test('unhandled specialist parse failure durably fails the milestone before Zen'
   assert.ok(JSON.stringify(saved.evidence).includes('INVALID_RESPONSE_FORMAT'));
 });
 
+// Stage-2 measurement (5 of 12 NTG runs ended before Zen): packet shapes copied from the
+// recorded run transcripts. Puma answered a Bobcat-style DONE when re-invoked, Bobcat bound
+// candidate_artifact_ref as null / an object, and changes_made came back as plain strings.
+const stage2Packets = {
+  pumaReroute: {
+    status: 'REROUTE_REQUIRED', reroute_to: 'bobcat', reason: 'needs code awareness',
+    changes_made: [], verification_evidence: [],
+  },
+  bobcatReadyNullRef: (file, evidenceKey = 'classification') => ({
+    status: 'READY',
+    changes_made: [{ path: file, lines: '2-10', summary: 'fixed' }],
+    verification_evidence: [{ [evidenceKey]: 'OBSERVED', command: 'SKIP_LIVE_TESTS=1 npm test', exit_code: 0, summary: '3/3 tests passed' }],
+    candidate_artifact_ref: null, unresolved_unknowns: [], scope_deviations: [],
+  }),
+  bobcatDoneObjectRef: (file, evidenceKey = 'classification') => ({
+    milestone_id: 'm1', plan_version: 'v1', status: 'DONE', worker_role: 'bobcat',
+    changes_made: [file],
+    verification_evidence: [{ [evidenceKey]: 'OBSERVED', command: 'SKIP_LIVE_TESTS=1 npm test', exit_code: 0, summary: '3/3 tests passed' }],
+    unresolved_unknowns: [], scope_deviations: [],
+    candidate_artifact_ref: { base_commit: 'd702c08', files: { [file]: 'sha256:cca1856e' } },
+  }),
+  pumaDone: (file, evidenceKey = 'classification') => ({
+    milestone_id: 'm1', plan_version: 'v1', status: 'DONE', worker_role: 'bobcat',
+    changes_made: [{ path: file, lines: '2-10', summary: 'fixed' }],
+    verification_evidence: [{ [evidenceKey]: 'OBSERVED', command: 'SKIP_LIVE_TESTS=1 npm test', exit_code: 0, summary: '3/3 tests passed' }],
+    unresolved_unknowns: [], scope_deviations: [],
+    candidate_artifact_ref: 'sha256:d450b2cc5d6d16bd7d447e34e1d99a171e2fc0736a8077711419634111e31ebb',
+  }),
+};
+
+function directWorkerFixture(t, { objective, boundedScope, criterion, workerReply, zenVerdicts = ['GO'] }) {
+  const dir = mkdtempSync(join(tmpdir(), 'ntg-packet-correction-'));
+  for (const filePath of boundedScope) {
+    const fullPath = join(dir, filePath);
+    mkdirSync(join(fullPath, '..'), { recursive: true });
+    writeFileSync(fullPath, 'baseline\n');
+  }
+  const calls = [];
+  const controller = new SteamrollerController({
+    ledgerPath: join(dir, 'ledger.json'),
+    track: 'S',
+    cwd: dir,
+    acquireLock: true,
+    handleSignals: false,
+    modelRouter: new ModelRouter({
+      installedModels: [
+        { slug: 'gemini-4-carbon-medium', description: 'Gemini 4 Carbon (Medium)' },
+        { slug: 'gemini-4-hydrogen-low', description: 'Gemini 4 Hydrogen (Low)' },
+        { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
+      ],
+    }),
+    plan: {
+      goal: objective, constraints: [], decision_invariants: [], plan_version: 'v1', track: 'S',
+      milestones: [{
+        id: 'm1', title: 'm1', objective, bounded_scope: boundedScope,
+        acceptance_criteria: [criterion], non_goals: [], dependencies: [],
+      }],
+    },
+    requireInitialPlanning: false,
+    invokeSpecialist: async (role, packet) => {
+      calls.push(role);
+      return workerReply(role, packet);
+    },
+    invokeRole: async role => {
+      throw new Error(`unexpected native invocation of ${role}`);
+    },
+    invokeZen: async req => {
+      calls.push('zen');
+      const v = zenVerdicts.shift() ?? 'GO';
+      return {
+        milestone_id: req.milestone_id, plan_version: req.plan_version, result_ref: req.result_ref,
+        verdict: v,
+        verification_evidence: [{ classification: 'OBSERVED', criterion, result: 'verified live tree' }],
+      };
+    },
+  });
+  t.after(() => {
+    controller.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { controller, calls, dir, ledgerPath: join(dir, 'ledger.json') };
+}
+
+const criterionEvidence = (criterion, result) => [{ classification: 'OBSERVED', criterion, result }];
+
+test('stage-2 B-h1 packets: DONE from a lightweight role is re-asked once with the field, allowed status values and result array, then the run reaches Zen', async t => {
+  const replies = [stage2Packets.pumaReroute, stage2Packets.bobcatReadyNullRef('README.md'), stage2Packets.pumaDone('README.md')];
+  const corrections = [];
+  const f = directWorkerFixture(t, {
+    objective: 'Fix typo in README.md',
+    boundedScope: ['README.md'],
+    criterion: 'README typo fixed',
+    workerReply: (role, packet) => {
+      if (replies.length) return replies.shift();
+      corrections.push(packet);
+      return {
+        status: 'READY', changes_made: ['README.md'],
+        verification_evidence: criterionEvidence('README typo fixed', 'README read back after the edit'),
+      };
+    },
+  });
+
+  const result = await f.controller.runMilestone('m1');
+  assert.equal(result.verified, true);
+  assert.deepEqual(f.calls, ['puma', 'bobcat', 'puma', 'puma', 'zen']);
+  assert.equal(corrections.length, 1);
+  const [request] = corrections;
+  assert.equal(request.invalid_result.role, 'puma');
+  assert.equal(request.invalid_result.reason, 'Lightweight status must be READY, BLOCKED, or REROUTE_REQUIRED');
+  assert.equal(request.invalid_result.field, 'status');
+  assert.deepEqual(request.invalid_result.allowed, ['READY', 'BLOCKED', 'REROUTE_REQUIRED']);
+  assert.equal(request.invalid_result.packet.status, 'DONE');
+  // The correction leads the task and still carries the original assignment.
+  const firstLine = request.task.slice(0, request.task.indexOf('\n'));
+  assert.match(firstLine, /Invalid field: status; allowed: READY \| BLOCKED \| REROUTE_REQUIRED/);
+  assert.match(firstLine, /DONE is not a puma status/);
+  assert.ok(request.task.includes('Return a bare JSON result packet'));
+  // The accepted packet is frozen on the ledger record as payload; corrections ride with it.
+  const [cand] = f.controller.state.evidence.m1.candidates;
+  assert.equal(cand.payload.worker_role, 'puma');
+  assert.deepEqual(cand.payload.packet_corrections.map(c => [c.attempt, c.role, c.field, c.packet.status]), [[1, 'puma', 'status', 'DONE']]);
+});
+
+test('stage-2 B-h1 packets: DONE again after the one correction fails the milestone as before, with both attempts in the ledger', async t => {
+  const replies = [stage2Packets.pumaReroute, stage2Packets.bobcatReadyNullRef('README.md')];
+  const f = directWorkerFixture(t, {
+    objective: 'Fix typo in README.md',
+    boundedScope: ['README.md'],
+    criterion: 'README typo fixed',
+    workerReply: () => (replies.length ? replies.shift() : stage2Packets.pumaDone('README.md')),
+  });
+
+  await assert.rejects(
+    f.controller.runMilestone('m1'),
+    error => error instanceof InvalidResponseFormatError && /Lightweight status must be READY, BLOCKED, or REROUTE_REQUIRED/.test(error.message),
+  );
+  assert.deepEqual(f.calls, ['puma', 'bobcat', 'puma', 'puma']);
+  const disk = AuthoritativeLedger.load(f.ledgerPath).getState();
+  assert.equal(disk.current_milestone, null);
+  const failure = disk.evidence.m1.failure_evidence[0];
+  assert.equal(failure.status, 'INVOCATION_FAILURE');
+  assert.deepEqual(failure.evidence.failed_step, { tool: 'runner.invoke', args: { role: 'puma' } });
+  assert.equal(failure.evidence.attempts, 2);
+  assert.deepEqual(failure.evidence.packet_corrections.map(c => [c.attempt, c.role, c.field, c.packet.status]), [[1, 'puma', 'status', 'DONE']]);
+});
+
+test('a valid lightweight packet is accepted on the first call with no correction round-trip', async t => {
+  const f = directWorkerFixture(t, {
+    objective: 'Fix typo in README.md',
+    boundedScope: ['README.md'],
+    criterion: 'README typo fixed',
+    workerReply: () => ({
+      status: 'READY', changes_made: ['README.md'],
+      verification_evidence: criterionEvidence('README typo fixed', 'README read back after the edit'),
+    }),
+  });
+  const result = await f.controller.runMilestone('m1');
+  assert.equal(result.verified, true);
+  assert.deepEqual(f.calls, ['puma', 'zen']);
+  assert.equal('packet_corrections' in f.controller.state.evidence.m1.candidates[0].payload, false);
+});
+
+test('stage-2 B-h2 packets: each handoff correction names candidate_artifact_ref and its string shape until a bound packet passes', async t => {
+  const file = 'src/handler.mjs';
+  const replies = [stage2Packets.bobcatReadyNullRef(file), stage2Packets.bobcatDoneObjectRef(file, 'kind')];
+  const corrections = [];
+  let dir;
+  const f = directWorkerFixture(t, {
+    objective: 'Implement stateful API validation handler',
+    boundedScope: [file],
+    criterion: 'handler validates state transitions',
+    workerReply: (_role, packet) => {
+      if (packet.invalid_handoff) corrections.push(packet);
+      if (replies.length) return replies.shift();
+      return {
+        status: 'READY', changes_made: [file],
+        verification_evidence: criterionEvidence('handler validates state transitions', 'handler read back after the edit'),
+        candidate_artifact_ref: computeDeliveredTreeDigest([file], { cwd: dir }),
+      };
+    },
+  });
+  dir = f.dir;
+
+  const result = await f.controller.runMilestone('m1');
+  assert.equal(result.verified, true);
+  assert.equal(result.worker_role, 'bobcat');
+  assert.deepEqual(f.calls, ['bobcat', 'bobcat', 'bobcat', 'zen']);
+  assert.equal(corrections.length, 2);
+  for (const { invalid_handoff } of corrections) {
+    assert.equal(invalid_handoff.error, 'INVALID_HANDOFF_PACKET');
+    assert.match(invalid_handoff.reason, /DONE must bind immutable delivered artifact versions in candidate_artifact_ref/);
+    assert.match(invalid_handoff.reason, /string/);
+    assert.match(invalid_handoff.reason, /null|object/);
+  }
+  assert.equal(corrections[0].invalid_handoff.candidate.candidate_artifact_ref, null);
+  assert.equal(typeof corrections[1].invalid_handoff.candidate.candidate_artifact_ref, 'object');
+});
+
 test('specialists receive milestone packet slice and never ledger or global authority', async t => {
   let capturedPacket;
   const f = fixture(t, {

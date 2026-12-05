@@ -19,7 +19,9 @@ export { buildContextDigest } from "./context-digest.mjs";
 export {
   LIGHTWEIGHT_MAX_FILES,
   LIGHTWEIGHT_MAX_READ_LINES,
+  LIGHTWEIGHT_STATUS_VALUES,
   analyzeWorkSemantics,
+  describeLightweightCorrection,
   evaluateLightweightSuitability,
   isDocOrConfigFile,
   readBoundedRange,

@@ -277,27 +277,77 @@ export function readBoundedRange(filePath, { startLine = 1, endLine = LIGHTWEIGH
 }
 
 /**
- * Validates Jaguar / Puma structured lightweight worker outputs.
+ * Status vocabulary for Jaguar / Puma result packets. DONE is a Bobcat /
+ * Bulldozer status and is never accepted from a lightweight role.
+ */
+export const LIGHTWEIGHT_STATUS_VALUES = Object.freeze(["READY", "BLOCKED", "REROUTE_REQUIRED"]);
+const LIGHTWEIGHT_REROUTE_TARGETS = Object.freeze(["bobcat", "bulldozer"]);
+const LIGHTWEIGHT_RESULT_ARRAYS = Object.freeze({ jaguar: "facts", puma: "changes_made" });
+
+/**
+ * Validates Jaguar / Puma structured lightweight worker outputs. A failure also
+ * names the invalid `field` and its allowed values or shape so the same role can
+ * be asked once for a corrected packet (`describeLightweightCorrection`).
  */
 export function validateLightweightResult(role, result) {
   const normalized = String(role ?? "").trim().toLowerCase();
   if (!result || typeof result !== "object" || Array.isArray(result)) {
-    return { valid: false, reason: "Lightweight worker result must be an object" };
+    return { valid: false, reason: "Lightweight worker result must be an object", field: "result", allowed: ["object"] };
   }
   if (result.status === "REROUTE_REQUIRED") {
-    if (!["bobcat", "bulldozer"].includes(String(result.reroute_to || "").toLowerCase())) {
-      return { valid: false, reason: "REROUTE_REQUIRED must name reroute_to: bobcat | bulldozer" };
+    if (!LIGHTWEIGHT_REROUTE_TARGETS.includes(String(result.reroute_to || "").toLowerCase())) {
+      return {
+        valid: false,
+        reason: "REROUTE_REQUIRED must name reroute_to: bobcat | bulldozer",
+        field: "reroute_to",
+        allowed: [...LIGHTWEIGHT_REROUTE_TARGETS],
+      };
     }
     return { valid: true };
   }
   if (!["READY", "BLOCKED"].includes(result.status)) {
-    return { valid: false, reason: `Lightweight status must be READY, BLOCKED, or REROUTE_REQUIRED` };
+    return {
+      valid: false,
+      reason: `Lightweight status must be READY, BLOCKED, or REROUTE_REQUIRED`,
+      field: "status",
+      allowed: [...LIGHTWEIGHT_STATUS_VALUES],
+    };
   }
   if (normalized === "jaguar" && !Array.isArray(result.facts)) {
-    return { valid: false, reason: "Jaguar READY/BLOCKED result requires a facts array" };
+    return {
+      valid: false,
+      reason: "Jaguar READY/BLOCKED result requires a facts array",
+      field: "facts",
+      allowed: ["array"],
+    };
   }
   if (normalized === "puma" && !Array.isArray(result.changes_made)) {
-    return { valid: false, reason: "Puma READY/BLOCKED result requires a changes_made array" };
+    return {
+      valid: false,
+      reason: "Puma READY/BLOCKED result requires a changes_made array",
+      field: "changes_made",
+      allowed: ["array"],
+    };
   }
   return { valid: true };
+}
+
+/**
+ * Builds the one-shot correction instruction for a rejected Jaguar / Puma packet.
+ * It names the invalid field and its allowed values or shape, restates the role's
+ * status vocabulary, and requires the role's result array; the validator is not
+ * relaxed, so the corrected packet has to come from the model.
+ */
+export function describeLightweightCorrection(role, check) {
+  const normalized = String(role ?? "").trim().toLowerCase();
+  const resultArray = LIGHTWEIGHT_RESULT_ARRAYS[normalized];
+  const allowed = Array.isArray(check?.allowed) && check.allowed.length > 0 ? check.allowed.join(" | ") : null;
+  const sentences = [
+    `NTG rejected your previous ${normalized} result packet: ${check?.reason}.`,
+    `Invalid field: ${check?.field}${allowed ? `; allowed: ${allowed}` : ""}.`,
+    `Return a bare JSON result packet with status ${LIGHTWEIGHT_STATUS_VALUES.join(" | ")}` +
+      ` (DONE is not a ${normalized} status; report completed work as READY)`,
+  ];
+  if (resultArray) sentences.push(`and ${resultArray} as an array`);
+  return `${sentences.join(" ")}. Do not redo completed work; report the work already delivered.`;
 }
