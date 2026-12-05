@@ -38,6 +38,7 @@ import {
   buildHaloReviewRequest,
   composeModelAwareHarness,
   evaluateLightweightSuitability,
+  describeLightweightCorrection,
   validateLightweightResult,
 } from "../harness/index.mjs";
 import {
@@ -91,6 +92,7 @@ export {
 
 const NEEDS_ALT_MIN_ATTEMPTS = 3;
 const MAX_HANDOFF_CORRECTIONS = 2;
+const MAX_PACKET_CORRECTIONS = 1;
 
 export const SALVAGEABLE_ERRORS = Object.freeze([
   "TURN_ENDED_EARLY",
@@ -1313,22 +1315,25 @@ export class SteamrollerController {
         };
 
     return this.#step(failedStep, async () => {
-      let result;
-      if (this.#invokeSpecialist) {
-        result = await this.#invokeSpecialist(targetRole, packet, options);
-      } else if (this.#invokeRole && this.#invokeRole !== invoke) {
-        result = await this.#invokeRole(targetRole, packet, {
-          ...this.#runnerOptions,
-          ...options,
-        });
-      } else {
-        result = await this.#nativeSpecialistGate(targetRole, packet, options);
-      }
+      const requestPacket = async (requestSlice) => {
+        let result;
+        if (this.#invokeSpecialist) {
+          result = await this.#invokeSpecialist(targetRole, requestSlice, options);
+        } else if (this.#invokeRole && this.#invokeRole !== invoke) {
+          result = await this.#invokeRole(targetRole, requestSlice, {
+            ...this.#runnerOptions,
+            ...options,
+          });
+        } else {
+          result = await this.#nativeSpecialistGate(targetRole, requestSlice, options);
+        }
 
-      if (typeof result === "string") {
-        result = { ok: true, response: result };
-      }
-      if (result && typeof result === "object") {
+        if (typeof result === "string") {
+          result = { ok: true, response: result };
+        }
+        if (!result || typeof result !== "object") {
+          return result;
+        }
         if (result.ok === false) {
           const error = new Error(
             this.#redactText(`${targetRole} invocation failed: ${JSON.stringify(result)}`, options)
@@ -1343,40 +1348,77 @@ export class SteamrollerController {
           }
           throw error;
         }
-        let parsedPacket;
-        if (typeof result.response === "string") {
-          const parsed = parseResponsePacket(result);
-          if (!parsed.ok) {
-            throw new InvalidResponseFormatError(targetRole, parsed.error);
-          }
-          parsedPacket = deepFreeze(deepClone(parsed.packet));
-        } else {
-          parsedPacket = deepFreeze(deepClone(result));
+        if (typeof result.response !== "string") {
+          return deepFreeze(deepClone(result));
         }
-        if (
-          ["jaguar", "puma"].includes(targetRole) &&
-          parsedPacket &&
-          typeof parsedPacket === "object" &&
-          ("facts" in parsedPacket ||
-            "changes_made" in parsedPacket ||
-            parsedPacket.status === "REROUTE_REQUIRED")
-        ) {
-          const lwCheck = validateLightweightResult(targetRole, parsedPacket);
-          if (!lwCheck.valid) {
-            throw new InvalidResponseFormatError(targetRole, lwCheck.reason);
-          }
+        const parsed = parseResponsePacket(result);
+        if (!parsed.ok) {
+          throw new InvalidResponseFormatError(targetRole, parsed.error);
         }
-        if (
-          targetRole === "strix-halo" &&
-          activeMilestoneId &&
-          ["ACCEPT", "REVISE", "ESCALATE"].includes(parsedPacket?.verdict)
-        ) {
-          // Record pending Halo receipt unhydrated so fail-closed validation rejects incomplete receipts (#232).
-          this.#pendingHaloReviews.set(activeMilestoneId, { ...parsedPacket, caller: callerRole });
+        return deepFreeze(deepClone(parsed.packet));
+      };
+
+      const lightweightCheck = (resultPacket) =>
+        ["jaguar", "puma"].includes(targetRole) &&
+        resultPacket &&
+        typeof resultPacket === "object" &&
+        ("facts" in resultPacket ||
+          "changes_made" in resultPacket ||
+          resultPacket.status === "REROUTE_REQUIRED")
+          ? validateLightweightResult(targetRole, resultPacket)
+          : { valid: true };
+
+      // A malformed Jaguar / Puma packet is re-asked once with a precise correction
+      // instead of failing the run; only a second invalid packet is a failure.
+      let parsedPacket = await requestPacket(packet);
+      const packetCorrections = [];
+      let check = lightweightCheck(parsedPacket);
+      while (!check.valid) {
+        if (packetCorrections.length >= MAX_PACKET_CORRECTIONS) {
+          // The one correction was spent and the packet is still invalid: fail as before.
+          const error = new InvalidResponseFormatError(targetRole, check.reason);
+          error.attempts = packetCorrections.length + 1;
+          error.packet_corrections = packetCorrections;
+          throw error;
         }
-        return parsedPacket;
+        packetCorrections.push({
+          attempt: packetCorrections.length + 1,
+          role: targetRole,
+          reason: check.reason,
+          field: check.field,
+          packet: deepClone(parsedPacket),
+        });
+        parsedPacket = await requestPacket(
+          deepFreeze(
+            deepClone({
+              ...packet,
+              task:
+                `${describeLightweightCorrection(targetRole, check)}\n` +
+                (typeof packet.task === "string" ? packet.task : String(packet.objective ?? "")),
+              invalid_result: {
+                role: targetRole,
+                reason: check.reason,
+                field: check.field,
+                allowed: check.allowed,
+                packet: deepClone(parsedPacket),
+              },
+            })
+          )
+        );
+        check = lightweightCheck(parsedPacket);
       }
-      return result;
+      if (packetCorrections.length > 0 && parsedPacket && typeof parsedPacket === "object") {
+        parsedPacket = deepFreeze({ ...parsedPacket, packet_corrections: packetCorrections });
+      }
+      if (
+        targetRole === "strix-halo" &&
+        activeMilestoneId &&
+        ["ACCEPT", "REVISE", "ESCALATE"].includes(parsedPacket?.verdict)
+      ) {
+        // Record pending Halo receipt unhydrated so fail-closed validation rejects incomplete receipts (#232).
+        this.#pendingHaloReviews.set(activeMilestoneId, { ...parsedPacket, caller: callerRole });
+      }
+      return parsedPacket;
     });
   }
 
@@ -2273,6 +2315,9 @@ export class SteamrollerController {
           plan_version: activeContract.plan_version,
           status: "DONE",
           worker_role: executedRole,
+          ...(Array.isArray(workerResult.packet_corrections)
+            ? { packet_corrections: deepClone(workerResult.packet_corrections) }
+            : {}),
           changes_made: changesMade,
           verification_evidence: verificationEvidence,
           unresolved_unknowns: unresolvedUnknowns,
@@ -2445,8 +2490,12 @@ export class SteamrollerController {
               typeof candidate.candidate_artifact_ref !== "string" ||
               !candidate.candidate_artifact_ref.trim()
             ) {
+              const receivedRef = candidate.candidate_artifact_ref;
+              const receivedShape =
+                receivedRef === null ? "null" : Array.isArray(receivedRef) ? "array" : typeof receivedRef;
               throw new InvalidHandoffPacketError(
-                "DONE must bind immutable delivered artifact versions in candidate_artifact_ref"
+                "DONE must bind immutable delivered artifact versions in candidate_artifact_ref as a string; " +
+                  `received ${receivedShape}`
               );
             }
             coverageCwd = this.#resolveScopeCwd(contract.bounded_scope);
@@ -2675,10 +2724,19 @@ export class SteamrollerController {
             bytes.subarray(-previewBytes).toString("utf8");
           evidence.error_digest = `sha256:${digest}`;
         }
+        const attempts = error?.attempts;
+        const packetCorrections = Array.isArray(error?.packet_corrections)
+          ? deepClone(error.packet_corrections)
+          : null;
         this.#ledger.recordBlockedOrFailure({
           milestoneId,
           status: "INVOCATION_FAILURE",
-          evidence: error?.failedStep ? { ...evidence, failed_step: error.failedStep } : evidence,
+          evidence: {
+            ...evidence,
+            ...(error?.failedStep ? { failed_step: error.failedStep } : {}),
+            ...(attempts !== undefined ? { attempts } : {}),
+            ...(packetCorrections ? { packet_corrections: packetCorrections } : {}),
+          },
         });
         this.#saveLedger();
       }
