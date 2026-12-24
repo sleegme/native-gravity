@@ -97,4 +97,20 @@ irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/inst
 
 ## 라이선스
 
-[MIT + NO CLAUDE (MITNC-1.0)](../../LICENSE): Anthropic을 뺀 모두에게 MIT와 같은 조건으로 허용합니다. NTG를 쓸 때 어떤 도구를 함께 쓰든 상관없고, Claude도 괜찮습니다. 이미 MIT로 공개한 버전은 MIT 그대로입니다.
+NTG는 [MIT + NO CLAUDE (MITNC-1.0)](../../LICENSE) 조건으로 소스 코드를 공개합니다.
+독립 사용자는 자신의 작업에 Claude를 포함한 어떤 도구든 사용할 수 있습니다.
+제2조는 Anthropic과 조항에 명시된 대상에 사용 권한을 부여하지 않습니다.
+재배포 시에도 이 제외 조항을 유지해야 합니다. 기존 MIT 배포본은 MIT 조건을 따릅니다.
+
+### MITNC를 채택한 이유
+
+NTG에서는 개발자가 계획, 구현, 검토를 각각 어떤 모델에 맡길지 선택합니다.
+저는 이 선택권을 지키고 싶습니다. Anthropic은 [2026년 12월 발표한 정책](https://www.anthropic.com/news/expanding-safeguards-ai-research)에서
+공개 모델의 일부 LLM 연구 역량을 제한하면서 내부 연구 모델에는 같은 제한을 적용하지 않았습니다.
+저는 이 차이에 반대한다는 뜻으로 MITNC를 채택했습니다.
+
+> Anthropic은 자사의 기술에 대한 접근을 제한할 권리를 유보합니다.
+>
+> **저 역시 그럴 권리가 있습니다.**
+
+[채택 배경과 출처](../WHY-MITNC.md#한국어) · [English](../WHY-MITNC.md)
