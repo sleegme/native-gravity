@@ -265,7 +265,7 @@ test('package.json metadata completeness: required fields are present and valid'
   assert.equal(pkg.name, 'native-gravity');
   assert.match(pkg.version, /^\d+\.\d+\.\d+/);
   assert.equal(pkg.type, 'module');
-  assert.equal(pkg.license, 'MIT');
+  assert.equal(pkg.license, 'SEE LICENSE IN LICENSE');
   assert.equal(typeof pkg.bin, 'object');
   assert.equal(pkg.bin['native-gravity'], 'scripts/npm-install.mjs');
   assert.equal(pkg.bin['ntg'], 'scripts/npm-install.mjs');

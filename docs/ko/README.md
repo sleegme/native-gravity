@@ -94,3 +94,7 @@ irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/inst
 직접 Google AI Studio 또는 하이브리드 페일오버 모드를 사용하려면 `--provider <agy|google-ai-studio|auto>` 옵션을 지정하거나 `NTG_PROVIDER=auto` 및 `GOOGLE_AI_STUDIO_API_KEY=...` 환경 변수를 설정하세요(역할별 모델 매핑과 페일오버 규칙은 [docs/usage.md](../usage.md) 참고).
 
 자세한 사용법은 [docs/usage.md](../usage.md), NTG 2.0 아키텍처 개요는 [docs/architecture.md](../architecture.md), 현재 동작 상태와 검증 기록은 [docs/status.md](../status.md)에서 확인할 수 있습니다.
+
+## 라이선스
+
+[MIT + NO CLAUDE (MITNC-1.0)](../../LICENSE): Anthropic을 뺀 모두에게 MIT와 같은 조건으로 허용합니다. NTG를 쓸 때 어떤 도구를 함께 쓰든 상관없고, Claude도 괜찮습니다. 이미 MIT로 공개한 버전은 MIT 그대로입니다.

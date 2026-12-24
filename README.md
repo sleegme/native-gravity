@@ -94,3 +94,7 @@ Enter `/ntg` in an `agy` session:
 To route via direct Google AI Studio or hybrid AGY-with-failover mode, pass `--provider <agy|google-ai-studio|auto>` or set `NTG_PROVIDER` (default `agy`) along with `GOOGLE_AI_STUDIO_API_KEY=...` (see [docs/usage.md](docs/usage.md) for per-role model mapping and failover behavior).
 
 See [docs/usage.md](docs/usage.md) for detailed usage instructions, [docs/architecture.md](docs/architecture.md) for the Season 2 architecture overview, and [docs/status.md](docs/status.md) for current verification records.
+
+## License
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC. You can still use NTG with any tool, including Claude. Versions already released under MIT stay under MIT.

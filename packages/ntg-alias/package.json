@@ -11,7 +11,8 @@
   },
   "files": [
     "bin/",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
     "native-gravity": "^2.2.0"
@@ -22,7 +23,7 @@
   "engines": {
     "node": ">=18"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sleegme/native-gravity"
