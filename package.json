@@ -2,7 +2,7 @@
     "name": "native-gravity",
     "version": "2.2.0",
     "description": "A thin Antigravity-native orchestration plugin with delegated implementation and independent verification.",
-    "license": "MIT",
+    "license": "SEE LICENSE IN LICENSE",
     "type": "module",
     "bin": {
         "native-gravity": "scripts/npm-install.mjs",
