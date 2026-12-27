@@ -1609,10 +1609,13 @@ export async function main(argv, deps = {}) {
     ledgerOpen = true;
     switch (opts.command) {
       case 'begin': {
+        const undecided = controller.ledger.agy_cli_available === null;
         const handoff = controller.beginDirect(opts.milestone, {
           escalate: opts.escalate, onCliAvailable: deps.onCliAvailable,
         });
-        return { code: 0, out: { ...handoff, state: controller.state } };
+        const notify = undecided && controller.ledger.agy_cli_available === false;
+        return { code: 0, ...(notify ? { notice: 'Install the agy CLI to use Zen with Sonnet 5.5 High.' } : {}),
+          out: { ...handoff, state: controller.state } };
       }
       case 'assist': {
         const out = await controller.directAssistant(opts.role, opts);
@@ -1850,6 +1853,7 @@ export async function runCli(argv, io = {}) {
   try {
     result = await main(argv, deps);
     exitCode = typeof result?.code === 'number' ? result.code : 0;
+    if (result?.notice) stderr.write(`${result.notice}\n`);
     if (result?.out !== undefined) {
       stdout.write(JSON.stringify(result.out, null, 2) + '\n');
     }

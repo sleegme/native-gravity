@@ -53,7 +53,7 @@ else {
 }
 
 for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out']) {
-  test(`direct CLI provider: ${mode}`, t => {
+  test(`direct CLI notice and provider: ${mode}`, t => {
     const { cwd, agy, env, call, ok, install } = directCli(t);
     if (mode === 'installed') install();
     if (mode === 'opt-out') env.NTG_SUBAGENTS = '';
@@ -61,6 +61,8 @@ for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out
     for (const action of ['begin', 'status']) {
       const res = call(action);
       assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr, mode === 'missing' && action === 'begin'
+        ? 'Install the agy CLI to use Zen with Sonnet 5.5 High.\n' : '');
       const session = JSON.parse(res.stdout).state.direct_sessions.at(-1);
       if (mode === 'installed') assert.equal(session.agy_cli_available, true);
       if (mode !== 'missing') assert.equal(session.instinct, undefined);

@@ -144,7 +144,7 @@ function officialFixture(h, roles = 'strix-halo', { explicit = true } = {}) {
 
 for (const entry of ['ntg-command', 'ntg-vnext']) {
   for (const mode of ['missing', 'failed', 'timeout', 'stamped']) {
-    test(`installed direct flow probes once: ${entry} ${mode}`, async t => {
+    test(`installed direct flow probes and notifies once: ${entry} ${mode}`, async t => {
       const h = await setup(t);
       const replay = officialFixture(h, '', { explicit: false });
       const root = h.path('.ntg/node_modules/native-gravity');
@@ -167,10 +167,12 @@ for (const entry of ['ntg-command', 'ntg-vnext']) {
           mode === 'timeout' ? 'exec /bin/sleep 12' : 'exit 7'}\n`, { mode: 0o755 });
       }
       const calls = () => existsSync(log) ? readFileSync(log, 'utf8') : '';
+      const diagnostics = [];
       const run = (...args) => {
         const res = spawnSync(process.execPath, [join(root, `scripts/${entry}.mjs`), ...args, '--ledger', h.ledger],
           { cwd: h.cwd, env, encoding: 'utf8', timeout: 9000, killSignal: 'SIGKILL' });
         assert.equal(res.status, 0, `${args[0]}: ${res.error ?? res.stderr}`);
+        diagnostics.push(res.stderr);
         return JSON.parse(res.stdout);
       };
       const begin = run('begin');
@@ -189,6 +191,7 @@ for (const entry of ['ntg-command', 'ntg-vnext']) {
       assert.equal(done.global_completion.completed, true);
       assert.equal(initialCalls, mode === 'missing' ? '' : '--version\n');
       assert.equal(calls(), initialCalls);
+      assert.deepEqual(diagnostics, ['Install the agy CLI to use Zen with Sonnet 5.5 High.\n', '', '', '', '']);
     });
   }
 }
@@ -199,13 +202,13 @@ test('direct ledger reuses its first decision after recovery and on the next mil
   const agy = h.path('.ntg/agy');
   h.deps.runnerOptions.agyPath = agy;
   writeFileSync(agy, '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 1\n', { mode: 0o755 });
-  await h.cli('begin');
+  assert.ok((await h.cli('begin')).notice);
   await h.cli('recover', '--evidence', 'interrupted');
   h.put('.ntg/agy', '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 0\n');
-  await h.cli('begin');
+  assert.equal((await h.cli('begin')).notice, undefined);
   h.put('a.js', 'done');
   assert.equal((await h.submit()).out.status, 'STAGED');
-  await h.cli('begin');
+  assert.equal((await h.cli('begin')).notice, undefined);
   assert.equal(h.load().directSession().agy_cli_available, false);
   assert.equal(readFileSync(`${agy}.calls`, 'utf8'), '--version\n');
 });
@@ -226,7 +229,7 @@ for (const recorded of [undefined, false, true]) {
     const agy = h.path('.ntg/agy');
     writeFileSync(agy, '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 1\n', { mode: 0o755 });
     h.deps.runnerOptions.agyPath = agy;
-    await h.cli('begin');
+    assert.equal((await h.cli('begin')).notice, undefined);
     assert.equal(h.load().directSession().agy_cli_available, recorded);
     assert.equal(existsSync(`${agy}.calls`), false);
   });

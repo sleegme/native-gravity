@@ -46,6 +46,6 @@ Read-only Bobcat, Halo, Piledriver and Instinct can use `run_command` for bounde
 
 Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. A comma-separated list permits only named roles; an empty value keeps `agy --print`. Explicit Studio, `auto`, unattended runs and Navi retain their routes. An official failure never falls back to `agy --print`. Registration, Stop and transcript checks are local evidence, not protection against a same-user rewrite.
 
-The first eligible direct AGY `begin` checks `agy --version` once per ledger (five-second limit). A working CLI serves Zen and Instinct. If the check fails, Zen uses an official Gemini 4 Carbon High child and Instinct is skipped. `status`, retries and later milestones do not repeat the probe. Single and integrated reviews retain the same gate checks. See [Usage](usage.md) for the completion command.
+The first eligible direct AGY `begin` checks `agy --version` once per ledger (five-second limit). A working CLI serves Zen and Instinct. If the check fails, Zen uses an official Gemini 4 Carbon High child, Instinct is skipped, and that `begin` prints “Install the agy CLI to use Zen with Sonnet 5.5 High.” once. `status`, retries and later milestones neither probe nor repeat the notice. Single and integrated reviews retain the same gate checks. See [Usage](usage.md) for the completion command.
 
 For exact APIs, lock protocols, and test gates, see [Internals](internals.md) and [Status](status.md).
