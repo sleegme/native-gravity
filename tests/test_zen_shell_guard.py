@@ -228,7 +228,7 @@ class ZenShellGuardTests(unittest.TestCase):
         self.assertTrue(scalar["description"].strip())
         self.assertEqual(scalar["mainAgent"], "false")
         self.assertEqual(scalar["subagent"], "true")
-        self.assertEqual(scalar["model"], "inherit")
+        self.assertNotIn("model", scalar)
         self.assertEqual(scalar["commandExecutionPolicy"], "sandbox")
         tools = re.findall(r"^  - (\w+)$", frontmatter, re.MULTILINE)
         self.assertIn("run_command", tools)

@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { snapshotScope } from '../../scripts/coverage.mjs';
+import { decideReceiptOutcome } from './receipt-decision.mjs';
+import { redactStructuredValue } from './studio-tool-adapter.mjs';
+import { redactTelemetryValue } from '../../scripts/telemetry.mjs';
+import { requireHaloCaller } from '../harness/role-directives.mjs';
 
 export class LightweightLogError extends Error {
   constructor(message, details = {}) {
@@ -26,9 +30,29 @@ export function canonicalString(value) {
 /**
  * Computes a deterministic SHA-256 digest for a bounded file scope or diff payload.
  */
-export function computeDiffDigest(scopeOrPayload, { cwd } = {}) {
+export function computeDiffDigest(scopeOrPayload, { cwd, requireFiles = false } = {}) {
   if (Array.isArray(scopeOrPayload)) {
+    // Unlike a planned scope, worker-reported paths must each bind a delivered file.
+    if (requireFiles) {
+      const root = realpathSync(cwd ?? process.cwd());
+      if (!scopeOrPayload.length || !scopeOrPayload.every(path => {
+        if (typeof path !== 'string' || !path.trim() || path.includes('\0') || isAbsolute(path) ||
+            path.includes('\\') || path.split('/').includes('..')) return false;
+        const file = resolve(root, path);
+        try {
+          return statSync(file, { throwIfNoEntry: false })?.isFile() === true &&
+            realpathSync(file) === file;
+        } catch {
+          // Access denial is an incomplete fingerprint, not proof of absence.
+          return false;
+        }
+      })) return null;
+    }
     const snap = snapshotScope(scopeOrPayload, { cwd });
+    // A scoped file that exists but cannot be read must not collapse into the
+    // same digest as a missing/deleted file or an empty scope.
+    if (snap.unreadable?.length) return null;
+    if (requireFiles && !scopeOrPayload.every(path => Object.hasOwn(snap.files, path.replace(/^\.\//, '')))) return null;
     return `sha256:${createHash('sha256').update(canonicalString(snap.files), 'utf8').digest('hex')}`;
   }
   return `sha256:${createHash('sha256').update(canonicalString(scopeOrPayload ?? null), 'utf8').digest('hex')}`;
@@ -52,41 +76,80 @@ export function validateHaloReviewBinding(review, expected = {}) {
   if (!review || typeof review !== 'object' || Array.isArray(review)) {
     return { valid: false, reason: 'Halo review record must be an object' };
   }
-  if (!['ACCEPT', 'REVISE', 'ESCALATE'].includes(review.verdict)) {
-    return { valid: false, reason: `Invalid Halo verdict '${review.verdict}'` };
+  const decision = decideReceiptOutcome(review, { expected });
+  if (!decision.valid) {
+    return { valid: false, reason: decision.reason, failed_status: decision.failedStatus, conflict: decision.conflict };
   }
-  if (review.is_stale === true) {
-    return { valid: false, reason: 'Halo review is marked STALE' };
-  }
+  const receipt = decision.packet;
   for (const field of [
     'candidate_id_or_run_id',
     'reviewed_diff_digest',
     'acceptance_criteria_digest',
     'plan_version',
   ]) {
-    if (review[field] === undefined || review[field] === null || String(review[field]).trim() === '') {
+    if (receipt[field] === undefined || receipt[field] === null || String(receipt[field]).trim() === '') {
       return { valid: false, reason: `Halo review missing required binding field '${field}'` };
-    }
-    if (expected[field] !== undefined && expected[field] !== null && review[field] !== expected[field]) {
-      return {
-        valid: false,
-        reason: `Halo review '${field}' (${review[field]}) does not match current '${expected[field]}' (STALE)`,
-      };
     }
   }
   const hasEvidence =
-    (typeof review.evidence_basis === 'string' && review.evidence_basis.trim() !== '') ||
-    (Array.isArray(review.evidence_basis) && review.evidence_basis.length > 0) ||
-    (review.evidence_basis && typeof review.evidence_basis === 'object' && Object.keys(review.evidence_basis).length > 0);
+    (typeof receipt.evidence_basis === 'string' && receipt.evidence_basis.trim() !== '') ||
+    (Array.isArray(receipt.evidence_basis) && receipt.evidence_basis.length > 0) ||
+    (receipt.evidence_basis && typeof receipt.evidence_basis === 'object' && Object.keys(receipt.evidence_basis).length > 0);
   if (!hasEvidence) {
     return { valid: false, reason: 'Halo review missing non-empty evidence_basis' };
   }
   if (expected.evidence_basis !== undefined && expected.evidence_basis !== null) {
-    if (canonicalString(review.evidence_basis) !== canonicalString(expected.evidence_basis)) {
+    if (canonicalString(receipt.evidence_basis) !== canonicalString(expected.evidence_basis)) {
       return { valid: false, reason: 'Halo review evidence_basis changed after review (STALE)' };
     }
   }
-  return { valid: true };
+  return { valid: true, receipt };
+}
+
+// Mask diagnostic copies only. The decision must inspect the original bindings.
+export function redactReview(value, options) {
+  return redactTelemetryValue(redactStructuredValue(value, options));
+}
+
+function haloRefusal(decision, options) {
+  return new LightweightLogError(redactReview(decision.reason, options), {
+    failedStatus: redactReview(decision.failedStatus, options),
+    ...(decision.outcome === 'failed_status' ? { haloReview: redactReview(decision.packet, options) } : {}),
+    response_conflict: decision.conflict,
+    mismatch: decision.mismatch,
+    rejection: decision.outcome === 'conflict' ? decision.verdict : undefined,
+    outcome: decision.outcome,
+  });
+}
+
+// Public adapters also feed the next gate. A cycle marker or a substitution
+// inside serialized JSON must never turn an inspection refusal into a charge.
+export function publicHaloFailure(decision, options) {
+  if (decision.outcome !== 'failed_status' && decision.outcome !== 'uninspected') return null;
+  const copy = redactReview(decision.packet, options);
+  if (decideReceiptOutcome(copy).outcome !== decision.outcome) throw haloRefusal(decision, options);
+  return copy;
+}
+
+export function requireHaloReceipt(answer, options = {}) {
+  const decision = decideReceiptOutcome(answer, options);
+  if (!decision.valid) throw haloRefusal(decision, options);
+  return decision.packet;
+}
+
+// Only fresh model answers cross this boundary. A stored receipt already has
+// its host binding and must never be rebound to newer candidate evidence.
+export function bindHaloAnswer(answer, request, { handler = false, apiKey, env } = {}) {
+  const receipt = requireHaloReceipt(answer, { expected: request, handler, apiKey, env });
+  const check = validateHaloReviewBinding(receipt);
+  if (!check.valid) {
+    throw new LightweightLogError(check.reason);
+  }
+  return {
+    ...receipt,
+    reviewer_observations: structuredClone(receipt.evidence_basis),
+    evidence_basis: structuredClone(request.evidence_basis),
+  };
 }
 
 /**
@@ -132,22 +195,34 @@ export class LightweightLog {
 
     const status = entry.status || 'COMPLETED';
     const planVersion = entry.plan_version ?? 'v1';
+    let haloReceipt = entry.halo_review;
 
     if (status === 'COMPLETED') {
+      if (!entry.reviewed_diff_digest || !entry.acceptance_criteria_digest) {
+        throw new LightweightLogError('Track L completion requires both host digests');
+      }
       const expected = {
+        track: 'L',
+        caller: requireHaloCaller(entry.caller ?? 'steamroller'),
+        milestone_id: runId,
+        run_id: runId,
+        result_ref: entry.escalated_to_ledger?.result_ref ?? entry.result_ref,
+        delivered_tree_digest: entry.delivered_tree_digest,
         candidate_id_or_run_id: runId,
         reviewed_diff_digest: entry.reviewed_diff_digest,
         acceptance_criteria_digest: entry.acceptance_criteria_digest,
         plan_version: planVersion,
-        ...(entry.evidence_basis !== undefined ? { evidence_basis: entry.evidence_basis } : {}),
+        evidence_basis: entry.evidence_basis ?? entry.worker_result?.verification_evidence,
       };
       const binding = validateHaloReviewBinding(entry.halo_review, expected);
       if (!binding.valid) {
         throw new LightweightLogError(`Track L completion requires fresh bound Halo ACCEPT: ${binding.reason}`);
       }
-      if (entry.halo_review.verdict !== 'ACCEPT') {
+      haloReceipt = binding.receipt;
+      requireHaloCaller(haloReceipt.caller ?? expected.caller);
+      if (haloReceipt.verdict !== 'ACCEPT') {
         throw new LightweightLogError(
-          `Track L completion requires Halo verdict 'ACCEPT', got '${entry.halo_review.verdict}'`
+          `Track L completion requires Halo verdict 'ACCEPT', got '${haloReceipt.verdict}'`
         );
       }
     }
@@ -155,7 +230,8 @@ export class LightweightLog {
     const record = Object.freeze({
       run_id: runId,
       track: 'L',
-      assurance_badge: expectedBadge,
+      ...(status === 'COMPLETED' ? { assurance_badge: expectedBadge } : {}),
+      ...(entry.worker_result ? { worker_result: structuredClone(entry.worker_result) } : {}),
       status,
       plan_version: planVersion,
       goal: typeof entry.goal === 'string' ? entry.goal : '',
@@ -164,7 +240,7 @@ export class LightweightLog {
       reviewed_diff_digest: entry.reviewed_diff_digest ?? null,
       acceptance_criteria_digest: entry.acceptance_criteria_digest ?? null,
       ...(entry.planning_input_digest !== undefined ? { planning_input_digest: entry.planning_input_digest ?? null } : {}),
-      halo_review: entry.halo_review ? structuredClone(entry.halo_review) : null,
+      halo_review: haloReceipt ? structuredClone(haloReceipt) : null,
       ...(entry.planning_pass ? { planning_pass: structuredClone(entry.planning_pass) } : {}),
       ...(entry.supervisor_decision ? { supervisor_decision: structuredClone(entry.supervisor_decision) } : {}),
       escalated_to_ledger: entry.escalated_to_ledger ?? null,

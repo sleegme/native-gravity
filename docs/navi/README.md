@@ -10,9 +10,7 @@ by name. No agent frontmatter, plugin, global or workspace MCP configuration
 contains that server. Live evidence through the real runner is recorded in
 [live evidence](evidence.md).
 
-Bulldozer and its workers return desktop needs upstream instead of invoking
-Navi. This preserves AGENTS.md's shallow graph: one bounded leaf, no new
-coordinator, no child delegation, and no desktop tools on other roles.
+Only Steamroller requests Navi. Bobcat reports desktop needs to the controller rather than delegating. The [role chart](../architecture.md) separates this desktop task from implementation and final review. The native permission hook allows `call_mcp_tool` only for Navi with `ServerName=cu`. Navi cannot edit project files, run commands or delegate.
 
 ## Setup
 
@@ -34,8 +32,7 @@ is removed. Bubblewrap makes only the credential read-only (it binds `/` and
 `/dev` writable) and is not a full sandbox. Errors never carry configuration
 output, credential values or owner paths.
 
-The frontmatter model is `inherit`, not an exact slug or `pro`; native agent
-frontmatter cannot pin models. Runner policy resolves `gemini-4-neon-medium`
+Navi is not an official subagent. Its `model: inherit` metadata does not select the runner model. Runner policy resolves `gemini-4-neon-medium`
 (or `gemini-4-carbon-medium` with `legacyFallback: true` / `NTG_NAVI_EXPERIMENTAL_NEON=0`)
 against `agy models` with no silent fallback, and no native agent selection is used:
 the runner composes the Navi body into a bounded prompt for the default CLI

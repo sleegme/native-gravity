@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { legacyLedger } from "./fixtures/legacy-ledger.mjs";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -190,7 +191,7 @@ runTest("1.2: Plan validation rejects invalid plan configurations", () => {
 
 runTest("1.3: Initialized ledger rejects subsequent init() calls, preventing re-init from wiping state", () => {
   const plan = samplePlan();
-  const ledger = new AuthoritativeLedger(plan);
+  const ledger = legacyLedger(plan);
 
   // Advance state: complete M1
   ledger.delegate("M1");
@@ -235,7 +236,7 @@ runTest("1.3: Initialized ledger rejects subsequent init() calls, preventing re-
 // =============================================================================
 
 runTest("2.1: Delegation generates compliant Steamroller -> Bulldozer handoff packet", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
 
   const handoff = ledger.delegate("M1");
   assert.strictEqual(ledger.current_milestone, "M1");
@@ -276,7 +277,7 @@ runTest("2.2: Delegation rejects invalid transitions (double delegation, unmet d
 // =============================================================================
 
 runTest("3.1: Candidate reception assigns deterministic result_ref, persists evidence, and keeps milestone active", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   const candidate = sampleCandidate({
@@ -360,7 +361,7 @@ runTest("3.3: Candidate reception rejects mismatched milestone_id or stale plan_
 });
 
 runTest("3.4: Candidate reception rejects packets with missing or non-DONE status, preventing Zen GO promotion", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   // Missing status
@@ -596,7 +597,7 @@ runTest("3.7: Candidate immutable snapshot enforcement: deep clone and recursive
 // =============================================================================
 
 runTest("4.1: Zen GO verifies and promotes milestone, clears current_milestone, and updates next_action", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   const { result_ref } = ledger.receiveCandidate(
@@ -631,7 +632,7 @@ runTest("4.1: Zen GO verifies and promotes milestone, clears current_milestone, 
 });
 
 runTest("4.2: Zen NO-GO records verdict, clears current_milestone, leaves milestone incomplete", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   const { result_ref } = ledger.receiveCandidate(
@@ -663,7 +664,7 @@ runTest("4.2: Zen NO-GO records verdict, clears current_milestone, leaves milest
 });
 
 runTest("4.3: Zen verdict rejects mismatched result_ref (MismatchedResultRefError)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   ledger.receiveCandidate(sampleCandidate());
@@ -696,7 +697,7 @@ runTest("4.3: Zen verdict rejects mismatched result_ref (MismatchedResultRefErro
 });
 
 runTest("4.4: Zen verdict rejects stale plan_version (StaleVerdictError)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
 
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
@@ -751,7 +752,7 @@ runTest("4.5: Zen verdict fail-open removal - recordZenGo and recordZenNoGo stri
 });
 
 runTest("4.6: Zen verdict packet fail-closed required fields validation (milestone_id, plan_version, result_ref, non-empty verification_evidence)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
 
@@ -796,7 +797,7 @@ runTest("4.6: Zen verdict packet fail-closed required fields validation (milesto
 });
 
 runTest("4.6: Zen GO requires every acceptance criterion covered by criterion-linked OBSERVED evidence (#201 A6)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
 
@@ -842,7 +843,7 @@ runTest("4.6: Zen GO requires every acceptance criterion covered by criterion-li
 });
 
 runTest("4.7: restored completion requires criterion-covered Zen GO evidence (#201 A6)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
   ledger.recordZenGo(sampleVerdict({ result_ref }));
@@ -862,7 +863,7 @@ runTest("4.7: restored completion requires criterion-covered Zen GO evidence (#2
 });
 
 runTest("4.8: pre-#211 ledger without the coverage marker restores and resumes (#211 compat)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
   ledger.recordZenGo(sampleVerdict({ result_ref }));
@@ -892,7 +893,7 @@ runTest("4.8: pre-#211 ledger without the coverage marker restores and resumes (
 });
 
 runTest("4.9: new marker-bearing GO verdict lacking coverage still fails restore (#211 compat)", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
   ledger.recordZenGo(sampleVerdict({ result_ref }));
@@ -913,7 +914,7 @@ runTest("4.9: new marker-bearing GO verdict lacking coverage still fails restore
   );
 
   // Live promotion still rejects uncovered evidence before any record exists.
-  const live = new AuthoritativeLedger(samplePlan());
+  const live = legacyLedger(samplePlan());
   live.delegate("M1");
   const liveRef = live.receiveCandidate(sampleCandidate()).result_ref;
   assert.throws(
@@ -997,7 +998,7 @@ runTest("5.1.a: Relevant evidence caps each failure history at five without losi
 
 runTest("5.1.b: getRelevantEvidence projects evidence, omits superseded per-criterion records, bounds failures, and shrinks size", () => {
   const plan = samplePlan();
-  const ledger = new AuthoritativeLedger(plan);
+  const ledger = legacyLedger(plan);
 
   // 1. Accumulate >5 failures on M1 (8 failure entries)
   for (let attempt = 0; attempt < 8; attempt++) {
@@ -1219,7 +1220,7 @@ runTest("5.2: Blocker resolution requires observed evidence and never promotes m
 // =============================================================================
 
 runTest("6.1: Material replan monotonically increments plan_version, marks verdicts stale, clears completed milestones", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
 
   // Complete M1 under v1
   ledger.delegate("M1");
@@ -1301,7 +1302,7 @@ runTest("6.2: Version increment and parsing helper supports both 'vN' and intege
 });
 
 runTest("6.3: Material replan rejects active execution and non-monotonic / backward plan_version transitions", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
 
   // 1. Replan blocked while milestone is actively executing
   ledger.delegate("M1");
@@ -1457,7 +1458,7 @@ runTest("6.4: Material replan strictly rejects incompatible version formats, pre
 // =============================================================================
 
 runTest("7.1: Global completion strictly enforces all acceptance criteria", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
 
   // 1. Cannot complete on unstarted project
   assert.throws(() => ledger.declareGlobalCompletion(), InvariantViolationError);
@@ -1499,7 +1500,7 @@ runTest("8.1: Atomic persistence and fresh-context resume without conversational
   const testFile = join(tmpdir(), `ntg-ledger-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
 
   try {
-    const originalLedger = new AuthoritativeLedger(samplePlan());
+    const originalLedger = legacyLedger(samplePlan());
 
     // Complete M1 in original session
     originalLedger.delegate("M1");
@@ -2087,7 +2088,7 @@ runTest("8.7: Persistence save -> load roundtrip across all artifact_ref alias f
 
   try {
     // 8.7.a: artifact_ref only input -> save/load succeeds
-    const ledgerA = new AuthoritativeLedger(samplePlan());
+    const ledgerA = legacyLedger(samplePlan());
     ledgerA.delegate("M1");
     const candA = sampleCandidate({
       candidate_artifact_ref: undefined,
@@ -2101,7 +2102,7 @@ runTest("8.7: Persistence save -> load roundtrip across all artifact_ref alias f
     assert.strictEqual(loadedA.evidence[refA].candidate_artifact_ref, "scripts/runner.mjs");
 
     // 8.7.b: candidate_artifact_ref only input -> save/load succeeds
-    const ledgerB = new AuthoritativeLedger(samplePlan());
+    const ledgerB = legacyLedger(samplePlan());
     ledgerB.delegate("M1");
     const candB = sampleCandidate({
       candidate_artifact_ref: "scripts/runner.mjs",
@@ -2115,7 +2116,7 @@ runTest("8.7: Persistence save -> load roundtrip across all artifact_ref alias f
     assert.strictEqual(loadedB.evidence[refB].candidate_artifact_ref, "scripts/runner.mjs");
 
     // 8.7.c: Both aliases present with identical value -> save/load succeeds
-    const ledgerC = new AuthoritativeLedger(samplePlan());
+    const ledgerC = legacyLedger(samplePlan());
     ledgerC.delegate("M1");
     const candC = sampleCandidate({
       candidate_artifact_ref: "scripts/runner.mjs",
@@ -2472,7 +2473,7 @@ runTest("8.12: Persistence save -> load roundtrip happy path continues to succee
   const tmpFile = join(tmpdir(), `test-happy-roundtrip-${Date.now()}.json`);
   try {
     const plan = samplePlan();
-    const ledger = new AuthoritativeLedger(plan);
+    const ledger = legacyLedger(plan);
 
     // Complete M1
     ledger.delegate("M1");
@@ -2531,7 +2532,7 @@ runTest("8.12: Persistence save -> load roundtrip happy path continues to succee
 
 runTest("9.1: NO-GO then repaired candidate: projection shows repaired evidence, not stale Zen failure", () => {
   const plan = samplePlan();
-  const ledger = new AuthoritativeLedger(plan);
+  const ledger = legacyLedger(plan);
 
   ledger.delegate("M1");
   const cand1 = ledger.receiveCandidate(
@@ -2634,7 +2635,7 @@ runTest("9.2: Overlapping criteria 'Parse' and 'Parse errors' both keep their ow
 
 runTest("9.3: Superseded candidate verification_evidence and changes_made are omitted from projection while refs remain", () => {
   const plan = samplePlan();
-  const ledger = new AuthoritativeLedger(plan);
+  const ledger = legacyLedger(plan);
 
   ledger.delegate("M1");
   const cand1 = ledger.receiveCandidate(
@@ -2714,7 +2715,7 @@ runTest("9.3: Superseded candidate verification_evidence and changes_made are om
 
 runTest("9.4: Unresolved failures and repair_needs are still forwarded and bounded to 5", () => {
   const plan = samplePlan();
-  const ledger = new AuthoritativeLedger(plan);
+  const ledger = legacyLedger(plan);
 
   // Accumulate 7 failures
   for (let i = 0; i < 7; i++) {
@@ -2759,7 +2760,7 @@ runTest("9.4: Unresolved failures and repair_needs are still forwarded and bound
 // =============================================================================
 
 runTest("reopenLastCandidateReview re-binds the last persisted candidate after a review failure", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref } = ledger.receiveCandidate(sampleCandidate());
   ledger.recordBlockedOrFailure({
@@ -2804,7 +2805,7 @@ runTest("reopenLastCandidateReview refuses active milestones, missing candidates
 });
 
 runTest("reopenLastCandidateReview selects the most recent eligible candidate and skips completed milestones", () => {
-  const ledger = new AuthoritativeLedger(samplePlan());
+  const ledger = legacyLedger(samplePlan());
   ledger.delegate("M1");
   const { result_ref: m1Ref } = ledger.receiveCandidate(sampleCandidate());
   ledger.recordZenGo(sampleVerdict({ result_ref: m1Ref }));
@@ -2970,12 +2971,12 @@ runTest("NTG 2.0 (#201 A1/A3/A7): replan clears active_candidate, cwd binds deli
 
 runTest("NTG 2.0: tacticalReplan increments plan_version and marks ALL prior Zen GO verdicts and Halo receipts STALE", () => {
   const plan = samplePlan();
-  const kernel = new LedgerKernel(plan);
+  const kernel = legacyLedger(plan);
   kernel.delegate("M1");
   const cand = kernel.receiveCandidate(sampleCandidate({ milestone_id: "M1" }));
   const criteriaDigest = computeAcceptanceDigest(plan.milestones[0].acceptance_criteria);
   kernel.recordHaloReview({
-    caller: "bobcat",
+    caller: "steamroller",
     milestone_id: "M1",
     candidate_id_or_run_id: cand.result_ref,
     reviewed_diff_digest: "sha256:diff1",

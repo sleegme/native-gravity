@@ -1,9 +1,11 @@
 import process from "node:process";
 import { composeBoundedPrompt, loadNativeRoleBody } from "./runner.mjs";
+import { publicTransport, publicRoleError } from "../src/runtime/role-result.mjs";
 import {
   STUDIO_UNSUPPORTED_ROLES,
   isStudioSupportedRole,
   normalizeRoleName,
+  bobcatAccess,
   resolveStudioRoute,
 } from "../src/core/model-router.mjs";
 import {
@@ -264,6 +266,15 @@ function accumulateUsage(current, usageMetadata) {
  *          provider, attempts, turns?, toolCalls?, usage?} — same envelope conventions as invoke().
  */
 export async function invokeStudio(role, packet, opts = {}) {
+  try {
+    return publicTransport(normalizeRoleName(role), await requestStudio(role, packet, opts), opts);
+  } catch (error) {
+    throw publicRoleError(error, opts);
+  }
+}
+
+async function requestStudio(role, packet, opts) {
+  const access = bobcatAccess(opts.bobcatAccess);
   const apiKey = resolveStudioApiKey({ apiKey: opts.apiKey, env: opts.env });
   const model = opts.model;
   const redactOpts = { apiKey, env: opts.env };
@@ -326,7 +337,7 @@ export async function invokeStudio(role, packet, opts = {}) {
     }
 
     try {
-      tools = getGeminiToolsForRole(role);
+      tools = getGeminiToolsForRole(role, { bobcatAccess: access });
     } catch (err) {
       return {
         ok: false,
@@ -631,6 +642,7 @@ export async function invokeStudio(role, packet, opts = {}) {
 
           const fcName = typeof fc?.name === "string" ? fc.name : "";
           const rawResult = await executeStudioToolCall(role, fc, {
+            bobcatAccess: access,
             cwd: opts.cwd,
             env: opts.env,
             apiKey,
@@ -684,7 +696,7 @@ export async function invokeStudio(role, packet, opts = {}) {
       }
     }
 
-    const text = redactText(extractText(payload), redactOpts);
+    const text = extractText(payload);
     if (!text.trim()) {
       const reason = payload?.candidates?.[0]?.finishReason;
       return {

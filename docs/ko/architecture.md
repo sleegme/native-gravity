@@ -4,39 +4,46 @@
 
 ## 설계 의도
 
-Native Gravity 2.0(Season 2)은 정적인 headless 단일 러너 중심에서 **Antigravity 네이티브 인터랙티브 Steamroller 컨트롤 플레인** + 얇은 결정론적 **`LedgerKernel`** (`src/core/ledger-kernel.mjs`) + **`LightweightLog`** (`src/core/lightweight-log.mjs`) 구조로 진화했습니다. 사용자는 `/ntg <할 일>`로 자연어 목표나 플랜을 전달하고, 트랙 선택·내부 역할 조합·재라우팅은 Steamroller가 처리합니다.
+Steamroller가 요청을 받습니다. 원장을 쓰는 작업에서는 컨트롤러와 `LedgerKernel`이 순서, 증거 기록, 복구와 재개를 맡습니다. 전문 역할끼리 서로 호출하지 않습니다.
 
 Season 2 공식 명세는 [specs/ntg-2.0-architecture-contract.md](../specs/ntg-2.0-architecture-contract.md)이며 `feat/ntg-2.0.0`에서 기존 [specs/vnext-architecture-contract.md](../specs/vnext-architecture-contract.md)를 대체합니다.
 
-## 하이브리드 컨트롤 플레인과 트랙 라우팅
+## 조직도와 실행 경로
 
 ```text
-사용자 목표 (/ntg)
-  -> Steamroller (Gemini 4 Neon Medium -> Gemini 4 Carbon Medium)
-       ├─ Track L (HALO_LIGHTWEIGHT)  : 직접/경량 워커 -> Fresh Bound Strix Halo (ACCEPT) [고위험 시 Zen 에스컬레이션] -> .ntg/lightweight-runs.jsonl
-       ├─ Track S (ZEN_DURABLE)       : 최초 1회 승인 -> 직접/Bobcat (+ 조건부 Halo) -> 독립 Zen GO -> .ntg/ledger.json
-       └─ Track M (ZEN_DURABLE)       : 최초 1회 승인 -> Bulldozer (Neon High / XHigh) [Jaguar/Puma/Bobcat + 필수 Halo] -> 독립 Zen GO -> .ntg/ledger.json
+/ntg → Steamroller
+  일반 작업       현재 대화에서 수정·테스트 → 결과 보고
+  검수형 S/M     [begin → 현재 대화에서 수정·테스트 → submit → 검사 → 위험할 때만 Halo] × 마일스톤 수 → Zen
+  무인 실행       필요하면 컨트롤러가 Piledriver에 계획 자문 요청
+    L            Bobcat → 유효한 Halo ACCEPT → 위험도가 높아질 때만 Zen
+    S            Bobcat → 검사 → 조건부 Halo → Zen
+    M            [Bobcat → 검사 → 유효한 Halo ACCEPT] × 마일스톤 수 → Zen
 ```
 
-- **Track L**은 저위험·소규모 변경에 불필요한 절차를 덜어내면서도 `reviewed_diff_digest`, `acceptance_criteria_digest`, `plan_version`, `evidence_basis`에 묶인 Strix Halo 검증을 강제하며, 고위험 시 Steamroller 판단으로 Zen 검수로 에스컬레이션합니다.
-- **Track S / M**은 내구성 있는 `ZEN_DURABLE` 보증을 제공합니다. 정상 경로에서는 **최초 1회 평어 승인**만으로 연속 실행되며, 목표·완료 기준·불변식을 바꾸는 **Material Replan** 및 확인 게이트에서만 재승인을 요청합니다. 전략만 조정하는 **Tactical Replan**은 `plan_version`을 올리고 기존 판정을 전부 `STALE` 처리한 뒤 자율적으로 이어갑니다.
+화살표는 위임 권한이 아니라 실행 순서입니다. 일반 작업에는 원장, 독립 판정, 자동 재개가 없습니다. Track L은 `.ntg/lightweight-runs.jsonl`에 `HALO_LIGHTWEIGHT`로 기록합니다. S/M은 계획 승인 후 `.ntg/ledger.json`을 사용합니다(`ZEN_DURABLE`). 전술적 재계획은 전략을 바꾸며, 중요한 변경에는 다시 승인이 필요합니다. 둘 다 이전 판정을 무효화합니다.
+
+무인 M에서는 Halo가 승인해야 다음 마일스톤으로 넘어갑니다. Zen은 끝에 한 번만 통합 결과를 모든 인수 기준과 대조합니다. 초반 실수를 뒤늦게 발견할 수 있습니다. 수정 가능한 반려 사유는 해당 마일스톤에 연결하며, 수정 후 컨트롤러가 검사와 필요한 검수를 다시 요청합니다. 최종 검수만 남았다면 구현을 반복하지 않고 재개합니다.
+
+새 영구 원장에는 `execution_policy`가 `bobcat-final-gate-v1`로 기록됩니다. 이 표시가 없는 기존 원장은 이전 역할(Bulldozer, Jaguar, Puma)과 마일스톤별 Zen 검수를 유지합니다. 재개할 때 자동 변환하지 않습니다.
 
 ## 모델 역량(Capability)과 권한(Authority)의 분리
 
-`ModelRouter` (`src/core/model-router.mjs`)는 동적으로 모델 슬러그를 최적화할 수 있지만 `ROLE_AUTHORITY_TABLE`의 불변 권한 경계는 절대 변경할 수 없습니다.
+`ModelRouter`가 모델을 바꾸더라도 역할의 권한은 넓어지지 않습니다.
 
 - **Steamroller** (`Gemini 4 Neon Medium -> Gemini 4 Carbon Medium`; `gemini-pro-orchestrator-g1-pro`·`gemini-pro-orchestrator-neon`는 기본 라우팅 제외): 인터랙티브 오케스트레이터 및 `LedgerKernel` 소유자.
 - **Piledriver** (`Gemini 4 Carbon High`, `READ_ONLY`): 마일스톤 분해·설계 자문 및 `NEEDS_DEEP` / Tactical·Material replan 제안.
-- **Bulldozer** (`Gemini 4 Neon High`, 필요 시 `Neon XHigh`): 선택적 복합 마일스톤 조율기 겸 1차 복구 리더(은퇴한 Excavator를 Instinct와 함께 대체). `hooks/shell-safety-guard.py` 보호 아래 일반 `run_command` 권한 보유.
-- **Strix Halo** (`Gemini 4 Neon Medium`, 필요 시 `Neon High`, `READ_ONLY`): Steamroller·Bulldozer·Bobcat 모두가 `ReviewRequest`로 직접 호출할 수 있는 품질 리뷰어(`ACCEPT | REVISE | ESCALATE`). 단, Track S/M에서 Zen `GO`를 대체하지 않습니다.
-- **Bobcat** (`Gemini 4 Hydrogen Medium`): 핵심 코드·API·상태 로직·테스트 구현 및 로컬 검증.
-- **Jaguar** (`Gemini 4 Hydrogen Low`, `READ_ONLY`) 및 **Puma** (`Gemini 4 Hydrogen Low`, 독립된 기계적 편집 워커): Lightweight Worker Harness 적용 대상이며, 역량을 초과할 경우 `REROUTE_REQUIRED`로 `Bobcat` 또는 `Bulldozer`로 재라우팅됩니다.
+- **Bobcat**만 구현을 맡습니다. 조사에는 `read_only`, 단순 편집에는 `no_shell`(둘 다 Hydrogen Low), 일반 명령 실행까지 필요하면 `full`(Hydrogen Medium)을 씁니다. 어려운 수정에는 같은 권한으로 Neon High를 쓸 수 있습니다. 중단 후 보고서만 복구할 수도 있습니다.
+- **Strix Halo**(Neon Medium 또는 High)는 수정 없이 해당 결과의 증거를 확인합니다. 새 작업에서는 컨트롤러만 이 검토를 요청합니다.
 - **Instinct** (`Claude Opus 5.5 Low` / 에스컬레이션 시 `Claude Opus 5.5 High`, `READ_ONLY`): 온디맨드 대안 프레이밍(`NEEDS_ALT`) 및 2차 복구 자문.
-- **Zen** (`Claude Sonnet 5.5 High`, 쿼터 소진 시 `Gemini 4 Carbon High` 폴백): `NTG_ACTIVE_ROLE=zen`으로 셸과 파일 수정 도구를 모두 차단하는 비수정 독립 최종 검수자.
+- **Zen** (`Claude Sonnet 5.5 High`, 쿼터 소진 시 `Gemini 4 Carbon High` 폴백): 독립 최종 검수자입니다. `NTG_ACTIVE_ROLE=zen`에서는 허용 목록에 있는 읽기 전용 검증 명령만 실행할 수 있습니다. 파일 편집과 상태를 변경하는 명령은 차단합니다.
 - **Navi** (`Gemini 4 Neon Medium` 실험 / `Gemini 4 Carbon Medium` 레거시 폴백): 전용 `HOME`과 `cu` MCP만 사용하는 격리된 Linux 데스크톱 leaf(`NEEDS_CONFIRMATION` 준수).
 
 ## 모델 인식 하네스, 통합 안전 가드, 관측 텔레메트리
 
-`src/harness/`는 모델 고유의 강점을 보존하는 Layer 1 보정, 역할 지침(Layer 2), 자동 `ContextDigest` 주입(Layer 3)으로 구성됩니다. `hooks/shell-safety-guard.py`는 우회 마커나 셸 예외 없이 셸·파일 도구 양쪽을 보호하고, `hooks/telemetry-guard.py`는 횟수 기반 강제 차단 대신 관측 기록을 `.ntg/telemetry.jsonl`에 남깁니다.
+하네스는 모델 보정, 역할 지침과 문맥을 제공합니다. 텔레메트리는 관측 기록이며 권한을 부여하지 않습니다. NTG가 시작한 역할에는 `hooks/shell-safety-guard.py`가 매 도구 호출 전에 허용 목록을 적용합니다. `run_workflow`, `swarm`과 알 수 없는 도구는 거부합니다. `agy -p`에서는 에이전트의 `tools:` 목록만으로 권한을 제한할 수 없습니다. 사용자의 원래 대화는 도구를 그대로 쓰며 `run_workflow`가 `.ntg/ledger.json` 같은 보호 파일을 건드리는지 검사하지 않습니다. 권한 훅은 내부 예외를 거부로 처리합니다. 다만 사용자 또는 작업 공간 훅이 비정상 종료되거나 시간 제한을 넘기거나 `python3`가 없어 시작하지 못하면 AGY는 도구 호출을 계속할 수 있습니다.
+
+읽기 전용 Bobcat, Halo, Piledriver, Instinct는 `run_command`로 제한된 검색(`ls`, `rg --files`, grep, 허용된 Git 조회)을 할 수 있습니다. 테스트와 쓰기는 금지됩니다. `no_shell`과 보고서 복구는 명령을 실행할 수 없습니다. 사용자가 구현을 맡길 때는 `full` Bobcat을 사용합니다.
+
+AGY 공식 하위 에이전트는 `NTG_SUBAGENTS`가 없고 제공자가 `agy`일 때 대화형 직접 Bobcat, Strix Halo, Piledriver 호출의 기본 경로입니다. 새 직접 제출 세션에서 대화형으로만 호출합니다. AGY 시작 전 `NTG_SUBAGENTS`에 개별 검증을 마친 역할을 쉼표로 구분해 지정하면 해당 역할만 선택하고, 빈 문자열로 지정하면 공식 경로를 끄고 기존 `agy --print` 경로를 유지합니다. 명시적인 `google-ai-studio` 경로는 Studio를 사용하고, `auto`는 공식 하위 에이전트 대신 `agy --print`(또는 Studio)로 라우팅될 수 있습니다. 공식 호출을 사용할 수 없거나 실패하면 NTG가 조치 가능한 오류를 보고하며 `agy --print`로 대체하지 않습니다. 무인 실행과 Zen, Instinct, Navi는 기존 방식을 유지합니다. 등록 파일로 역할을 판별하며 식별할 수 없는 하위 에이전트는 NTG 역할로 보지 않고 검수 결과도 인정하지 않습니다. Stop 기록과 하위 대화 로그는 로컬 증거일 뿐 같은 사용자 권한으로 둘 다 변경하면 알아낼 수 없습니다.
 
 구현 세부 사항은 [내부 동작](../internals.md), 검증 기록은 [상태](status.md)를 참고하세요.

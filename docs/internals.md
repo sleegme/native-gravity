@@ -4,17 +4,13 @@ Implementation reference for maintainers. It covers NTG 2.0 module boundaries, m
 
 ## Core & Runtime Architecture
 
-```text
-User (/ntg, ntg-command, ntg-vnext)
-  -> SteamrollerController (src/runtime/steamroller-controller.mjs)
-       ├─ ModelRouter (src/core/model-router.mjs)         [capability only; immutable ROLE_AUTHORITY_TABLE]
-       ├─ TrackRunner (src/runtime/track-runner.mjs)      [Track L HALO_LIGHTWEIGHT vs Track S/M ZEN_DURABLE]
-       ├─ LedgerKernel (src/core/ledger-kernel.mjs)       [.ntg/ledger.json + lock-manager.mjs + v1-compat.mjs]
-       ├─ LightweightLog (src/core/lightweight-log.mjs)   [.ntg/lightweight-runs.jsonl + digest binding]
-       └─ Model-Aware Harness (src/harness/*.mjs)         [Layer 1/2/3 + Lightweight Worker Harness]
-```
+See the [organization chart](architecture.md). `SteamrollerController` and `TrackRunner` use the role policy in `ModelRouter`. Track L writes `LightweightLog`; durable work uses `LedgerKernel`. For clear, bounded work without an existing ledger or a separate review or execution request, edit and test in this conversation. There is no ledger, independent verdict or automatic resume. Clarify uncertain scope and get permission for destructive actions. For reviewed work, approve a plan, initialize the ledger, use `begin` before edits and `submit` afterward. Halo is required only for risky or explicitly escalated submissions.
 
-- **State ownership boundary:** Only `LedgerKernel` (`src/core/ledger-kernel.mjs`), `LightweightLog` (`src/core/lightweight-log.mjs`), and `v1-compat.mjs` (`src/core/v1-compat.mjs`) mutate `.ntg/ledger.json`, `.ntg/ledger.json.lock`, or `.ntg/lightweight-runs.jsonl`. Model-driven tool calls targeting those protected paths or `hooks.json` / `hooks/*.py` / `plugin.json` are blocked unconditionally by `hooks/shell-safety-guard.py`.
+Read-only Bobcat, Halo, Piledriver and Instinct can use `run_command` for bounded searches (`ls`, `rg --files`, grep and allowlisted Git inspection), not tests or writes. `no_shell` and report recovery cannot run commands. A user-selected implementation assignment uses full Bobcat instead.
+
+Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. Only interactive work inside a new direct session uses these calls. Set `NTG_SUBAGENTS` before starting AGY to a comma-separated list to opt in only individually checked roles, or set it to an empty string to opt out and keep `agy --print` routing. Explicit `google-ai-studio` routing stays on Studio; `auto` may route to `agy --print` (or Studio) instead of official children. If an official call is unavailable or fails, NTG reports an actionable error and never falls back to `agy --print`; unattended runs, Zen, Instinct and Navi keep their existing execution paths. Hook registration identifies roles; an unknown child is not treated as an NTG role and cannot supply a verified review. A Stop receipt and the child transcript are local evidence, not protection against a same-user rewrite.
+
+- **State ownership:** Controller and kernel APIs own authoritative records. Do not write protected state through model tools.
 - **Owner-token ledger lock:** `src/core/lock-manager.mjs` writes `<pid>\ntoken:<uuid>\n` exclusively via `O_CREAT | O_EXCL` (`wx`), tracks active owner tokens in-process, and validates dead-owner PIDs before stale-lock recovery (`breakStaleLedgerLock` uses `parseLockFileContent`).
 
 ## Role Ownership & Model Policy (`src/core/model-router.mjs`)
@@ -23,29 +19,28 @@ User (/ntg, ntg-command, ntg-vnext)
 |---|---|---|
 | `steamroller` | `Gemini 4 Neon (Medium)` -> `Gemini 4 Carbon (Medium)` (`gemini-pro-orchestrator-g1-pro`, `gemini-pro-orchestrator-neon` excluded) | Control-plane supervisor, Track L/S/M router, sole ledger writer |
 | `piledriver` | `Gemini 4 Carbon (High)` | `READ_ONLY` bounded architecture, planning, tactical/material replan advisor |
-| `bulldozer` | `Gemini 4 Neon (High)` (`Neon XHigh` when needed) | Selective coordinator & primary recovery lead (replacing retired Excavator); guarded general `run_command`; invokes Jaguar, Puma, Bobcat, Strix Halo |
-| `strix-halo` | `Gemini 4 Neon (Medium)` (`Neon High` when needed) | `READ_ONLY` unified cross-caller reviewer (`steamroller`, `bulldozer`, `bobcat`) via `ReviewRequest` |
-| `bobcat` | `Gemini 4 Hydrogen (Medium)` | Substantive code/API/state/test implementation + local verification + invokes `strix-halo` |
-| `jaguar` | `Gemini 4 Hydrogen (Low)` | `READ_ONLY` Lightweight Worker Harness scout (`REROUTE_REQUIRED` to Bobcat/Bulldozer on deep/code tasks) |
-| `puma` | `Gemini 4 Hydrogen (Low)` | Separate mechanical/formatting/config edits (`REROUTE_REQUIRED` to Bobcat/Bulldozer on substantive code/shell) |
+| `strix-halo` | Neon Medium or High | Read-only local review, requested by the controller |
+| `bobcat` | Hydrogen Low | `read_only` for discovery or `no_shell` for mechanical edits |
+| `bobcat` | Hydrogen Medium or Neon High for hard repairs | `full`: implementation, tests, guarded commands and repair; never delegates |
 | `zen` | `Claude Sonnet 5.5 (High)` (`Gemini 4 Carbon High` quota fallback) | Independent non-mutating summative verifier (`NTG_ACTIVE_ROLE=zen`); `GO \| NO-GO` |
 | `instinct` | `Claude Opus 5.5 (Low)` (`Claude Opus 5.5 High` on escalation) | `READ_ONLY` alternate causal framing (`NEEDS_ALT`) and second-leg recovery advisory |
 | `navi` | `Gemini 4 Neon (Medium)` (experimental; `Gemini 4 Carbon Medium` legacy fallback) | Isolated Linux desktop leaf using private per-process `HOME` with `cu` MCP (`NEEDS_CONFIRMATION`) |
 
-**Retired completely:** `Excavator` (`agents/excavator.md`, `scripts/excavator-agy.mjs`, `hooks/excavator-shell-guard.py`) and hard per-turn count blocks (`hooks/budget-guard.py`, `BULLDOZER_BUDGET_DEFAULTS`, `NTG_SALVAGE`) are permanently removed in NTG 2.0.
+Excavator and hard call-count blocking are retired. New durable ledgers record `bobcat-final-gate-v1` in `execution_policy`. Unmarked ledgers keep their old roles (Bulldozer, Jaguar and Puma) and per-milestone Zen procedure. Do not migrate them on resume.
 
 ## Track Gates, Digest Binding & Replanning
 
 - **Track L (`HALO_LIGHTWEIGHT`):** Requires a fresh Strix Halo `ACCEPT` bound to `candidate_id_or_run_id`, `reviewed_diff_digest`, `acceptance_criteria_digest`, `plan_version`, and `evidence_basis`. Zen is omitted by default unless Steamroller escalates for high risk.
-- **Track S / M (`ZEN_DURABLE`):** Track S keeps Strix Halo conditional + Zen required; Track M requires both fresh bound Halo `ACCEPT` and Zen `GO`. Halo `ACCEPT` alone never promotes a milestone.
+- **Halo records:** The reviewer echoes the first four fields and supplies independent, nonempty `evidence_basis`. The host stores that response field as `reviewer_observations`. The stored `evidence_basis` comes from the request, not the reviewer. Changed candidate evidence invalidates the receipt. Old records are never rebound.
+- **Durable gates:** Unattended S uses conditional Halo; M needs fresh ACCEPT on each milestone. `accepted_results` stages integrated work. `finalGateRequest` checks the plan and fingerprints before one Zen verdict covers every criterion. A changed file invalidates completion. Early defects can surface later.
 - **Tactical & Material Replans:** Both increment `plan_version` and mark all prior Zen `GO` and Halo verdicts `STALE` in `LedgerKernel` so retained milestones undergo fresh current-version review in dependency order.
-- **Recovery Safety Cap:** `SteamrollerController.recoverMilestone` coordinates `Bulldozer (Neon High / XHigh)` + on-demand `Instinct`, tracked by `LedgerKernel.recordRecoveryAttempt` against `max_recovery_retries = 3`.
+- **Recovery:** Preserve the first direct baseline across rejection or `recover` for the same plan version. For interrupted unattended delivery Bobcat can restore only the report. The controller can consult Instinct and allows at most two automatic repair rounds; a repeated rejection reason stops the loop. This is separate from the kernel recovery limit.
 
 ## Universal Safety Guard, Zen Non-Mutation & Telemetry
 
-- **`hooks/shell-safety-guard.py`:** Enforces protected state/config paths, `READ_ONLY` role write denials (`zen`, `strix-halo`, `jaguar`, `piledriver`, `instinct`), privilege escalation / `sudo -S` / destructive command blocks, and env-spoofing guards across BOTH `run_command` and file-mutation tools (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `write_file`, `edit_file`) with zero bypass markers or shell exceptions.
+- For NTG-launched roles, `hooks.json` sends every PreToolUse call to `hooks/shell-safety-guard.py`. Its role and Bobcat access lists deny unlisted and unknown tools, including `run_workflow` and `swarm`. Agent `tools:` metadata does not constrain `agy -p`. The owner’s unscoped conversation keeps its tools: `run_workflow` is not checked for protected files such as `.ntg/ledger.json`. The permission hooks return a denial on internal exceptions. If a user or workspace hook crashes, times out or cannot start (for example, missing `python3`), AGY can still execute the tool.
 - **`hooks/zen-shell-guard.py`:** Enforces strict read-only command validation for Zen under both runner-injected `NTG_ACTIVE_ROLE=zen` and `NTG_ZEN_VERIFY=1`, rejecting compound/chained/redirection/mutation tricks.
-- **`hooks/telemetry-guard.py`:** Observation-first telemetry logging to `.ntg/telemetry.jsonl`. High legitimate tool/read counts never auto-block; only confirmed non-progressing identical repetition triggers minimal loop-escape hints.
+- `hooks/telemetry-guard.py` records observations in `.ntg/telemetry.jsonl`. Pre/post state updates share a bounded lock (`flock` or Windows `msvcrt.locking`) and replace the state file atomically. Repetition alone never denies a call.
 
 ## Release & Compatibility Verification
 

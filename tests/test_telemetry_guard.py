@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Unit tests for observation-first telemetry guard (hooks/telemetry-guard.py)."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,107 @@ def run_telemetry(payload, env, session_start=False):
 
 
 class ObservationFirstTelemetryTests(unittest.TestCase):
+    def test_windows_lock_without_fcntl(self):
+        probe = """
+import errno, os, runpy, subprocess, sys, types
+sys.modules['fcntl'] = None
+calls = []
+def locking(fd, mode, size):
+    calls.append((os.lseek(fd, 0, os.SEEK_CUR), mode, size))
+    if len(calls) == 1:
+        raise OSError(errno.EACCES, 'busy')
+sys.modules['msvcrt'] = types.SimpleNamespace(locking=locking, LK_NBLCK=2)
+runpy.run_path(sys.argv.pop(), run_name='__main__')
+assert calls == [(0, 2, 1), (0, 2, 1)], calls
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, NTG_TELEMETRY_STATE_DIR=tmp, NTG_TELEMETRY_LOG=str(Path(tmp) / "log"))
+            proc = subprocess.run([sys.executable, "-c", probe, str(GUARD)], cwd=tmp, env=env,
+                                  input='{"conversationId":"win"}', text=True, capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["decision"], "allow")
+            self.assertEqual(json.loads((Path(tmp) / "win.json").read_text())["total_calls"], 1)
+
+    def test_locked_state_is_not_overwritten_and_wait_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, NTG_TELEMETRY_STATE_DIR=tmp, NTG_TELEMETRY_LOG=str(Path(tmp) / "log"))
+            with (Path(tmp) / "shared.lock").open("ab") as lock:
+                runpy.run_path(str(GUARD))["try_lock"](lock)
+                proc = subprocess.run([sys.executable, str(GUARD)], cwd=tmp, env=env, timeout=5,
+                                      input='{"conversationId":"shared"}', capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(proc.stdout)["decision"], "allow")
+                self.assertTrue(proc.stderr)
+                self.assertFalse((Path(tmp) / "shared.json").exists())
+
+    def test_replace_failure_cleans_up_temporary_file(self):
+        save = runpy.run_path(str(GUARD))["save_session_state"]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "state.json"
+            target.mkdir()
+            with self.assertRaises((IsADirectoryError, PermissionError)):
+                save(target, {})
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_parallel_hook_processes_keep_every_update(self):
+        # Synchronize the external workspace probe, not the state transaction.
+        # Previously every process had already read the same state at this point.
+        probe = """
+import runpy, sys
+main = runpy.run_path(sys.argv.pop())['main']
+control = sys.stdin
+import io
+sys.stdin = io.StringIO(control.readline())
+def fingerprint(cwd):
+    print('ready', flush=True)
+    assert control.readline() == 'start\\n'
+    return 'stable'
+main.__globals__['compute_workspace_fingerprint'] = fingerprint
+main()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "calls.jsonl"
+            env = dict(os.environ, NTG_TELEMETRY_LOG=str(log), NTG_TELEMETRY_STATE_DIR=tmp)
+            count = 8
+            for post in (False, True):
+                procs = []
+                readers = ThreadPoolExecutor(max_workers=count)
+                try:
+                    for i in range(count):
+                        payload = {"conversationId": "shared", "toolCall": {"name": "view_file", "args": {"id": i}}}
+                        if post:
+                            payload["toolResult"] = str(i)
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", probe, str(GUARD)],
+                            env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        )
+                        procs.append(proc)
+                        proc.stdin.write(json.dumps(payload) + "\n")
+                        proc.stdin.flush()
+                    ready = [readers.submit(proc.stdout.readline) for proc in procs]
+                    for signal in ready:
+                        self.assertEqual(signal.result(timeout=5), "ready\n")
+                    for proc in procs:
+                        proc.stdin.write("start\n")
+                        proc.stdin.close()
+                    for proc in procs:
+                        self.assertEqual(proc.wait(timeout=5), 0, proc.stderr.read())
+                        self.assertEqual(json.loads(proc.stdout.read()).get("decision"), None if post else "allow")
+                finally:
+                    for proc in procs:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait()
+                        proc.stdin.close()
+                        proc.stdout.close()
+                        proc.stderr.close()
+                    readers.shutdown()
+                state = json.loads((Path(tmp) / "shared.json").read_text())
+                self.assertEqual(state["total_calls"], count)
+            self.assertEqual(len(state["last_output_digest_by_signature"]), count)
+            self.assertEqual(len(log.read_text().splitlines()), 2 * count)
+            self.assertFalse(list(Path(tmp).glob("*.tmp")))
+
     def test_high_call_count_without_stagnation_never_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "telemetry.jsonl"

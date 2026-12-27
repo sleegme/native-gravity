@@ -36,10 +36,16 @@ export function resolveDagScript() {
   return process.env.NTG_DAG_SCRIPT || DEFAULT_DAG_SCRIPT;
 }
 
-const USAGE = `Usage: ntg-command <init|status|run|resume|review|graph|version> [options]
+const USAGE = `Usage: ntg-command <init|begin|assist|submit|finish-halo|status|run|resume|review|recover|graph|version> [options]
 
 Commands:
   init    --plan <path> [--ledger <path>]   Initialize ledger and plan
+  begin   [--milestone <id>] [--escalate]   Record a baseline before editing directly
+  assist --role <bobcat|piledriver> --task <text>  Start an assistant request
+  assist --role <bobcat|piledriver> --request-id <id> --conversation-id <child-id>  Finish the request
+  submit  --packet <path|-> [--milestone <id>]  Check direct work and request review
+  finish-halo --review-id <id> --conversation-id <child-id>  Verify the Halo child's review
+  recover --evidence <text>                 Close observed interruption without undoing edits
   status  [--ledger <path>]                 Display ledger status
   run     [--ledger <path>] [options]       Run runner milestones
   resume  [--ledger <path>] [options]       Check status and resume execution
@@ -71,7 +77,9 @@ function executeVnext(vnextScript, args, spawn, options, spawnEnv, errStream) {
   const stdio = options.stdio || 'inherit';
   const res = spawn(process.execPath, [vnextScript, ...args], {
     stdio,
-    env: spawnEnv,
+    // AGY gives the skill a PTY, not an owner who can consent to reporting.
+    // Keep stdin available for --packet -; suppress only the issue question.
+    env: { ...spawnEnv, NTG_NO_REPORT_PROMPT: '1' },
   });
   if (res.error) {
     if (errStream && typeof errStream.write === 'function') {
@@ -121,7 +129,7 @@ export function runNtgCommand(argv = [], options = {}) {
     return 0;
   }
 
-  if (!['init', 'status', 'run', 'resume', 'review', 'graph', 'version'].includes(command)) {
+  if (!['init', 'begin', 'assist', 'submit', 'finish-halo', 'status', 'run', 'resume', 'review', 'recover', 'graph', 'version'].includes(command)) {
     errStream.write(`Unknown command: ${command}\n\n${USAGE}`);
     return 1;
   }
@@ -190,6 +198,9 @@ export function runNtgCommand(argv = [], options = {}) {
   }
 
   const providerArgs = provider !== null ? ['--provider', provider] : [];
+  // `run`/`resume` accept --plan; preserve it exactly (including an
+  // explicitly blank value) so ntg-vnext can distinguish it from omission.
+  const planArgs = plan !== null ? ['--plan', plan] : [];
 
   if (command === 'init') {
     if (!plan) {
@@ -217,10 +228,14 @@ export function runNtgCommand(argv = [], options = {}) {
     );
   }
 
-  if (command === 'review') {
+  if (['begin', 'assist', 'submit', 'finish-halo', 'review', 'recover'].includes(command)) {
+    if (plan) {
+      errStream.write('Error: --plan is only valid for initialization or run\n');
+      return 1;
+    }
     return executeVnext(
       vnextScript,
-      ['review', '--ledger', ledger, ...providerArgs, ...passthrough],
+      [command, '--ledger', ledger, ...providerArgs, ...passthrough],
       spawn,
       options,
       spawnEnv,
@@ -235,7 +250,7 @@ export function runNtgCommand(argv = [], options = {}) {
         : { ...spawnEnv, NTG_REQUIRE_PLANNING_DECISION: '1' };
     return executeVnext(
       vnextScript,
-      ['run', '--ledger', ledger, ...providerArgs, ...passthrough],
+      ['run', '--ledger', ledger, ...providerArgs, ...planArgs, ...passthrough],
       spawn,
       options,
       runEnv,
@@ -262,7 +277,7 @@ export function runNtgCommand(argv = [], options = {}) {
         : { ...spawnEnv, NTG_REQUIRE_PLANNING_DECISION: '1' };
     return executeVnext(
       vnextScript,
-      ['run', '--ledger', ledger, '--all', ...providerArgs, ...runRest],
+      ['run', '--ledger', ledger, '--all', ...providerArgs, ...planArgs, ...runRest],
       spawn,
       options,
       resumeEnv,

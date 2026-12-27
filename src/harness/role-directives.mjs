@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { normalizeRoleName, ROLE_AUTHORITY_TABLE, ROLE_POLICY_TABLE } from "../core/model-router.mjs";
+import { getRoleAuthority, normalizeRoleName, ROLE_AUTHORITY_TABLE, ROLE_POLICY_TABLE } from "../core/model-router.mjs";
 import { buildLayer1Calibration } from "./model-calibration.mjs";
 
-export const HALO_CALLERS = Object.freeze(["steamroller", "bulldozer", "bobcat"]);
+export const HALO_CALLERS = ROLE_AUTHORITY_TABLE["strix-halo"].allowedCallers;
 export const HALO_VERDICTS = Object.freeze(["ACCEPT", "REVISE", "ESCALATE"]);
 export const HYDROGEN_POLICY_FAMILY = "Gemini 4 Hydrogen";
 export const HYDROGEN_LOCAL_SKILL_NAME = "agent-lib-snaps";
@@ -25,12 +25,12 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
     role: "piledriver",
     summary: "READ_ONLY bounded architect, milestone planner, and Tactical/Material replan advisor.",
     boundaries: Object.freeze([
-      "Advisory only: never edit files, execute shell commands, spawn subagents, or adopt plans.",
+      "Advisory only: never implement, delegate or adopt plans.",
     ]),
   }),
   bulldozer: Object.freeze({
     role: "bulldozer",
-    summary: "Selective execution coordinator and primary recovery lead (Neon High, XHigh when needed).",
+    summary: "Legacy ledger execution coordinator and recovery lead only.",
     boundaries: Object.freeze([
       "Coordinate Jaguar, Puma, Bobcat, and Strix Halo within the assigned milestone scope.",
       "General run_command access is governed across shell and file tools by hooks/shell-safety-guard.py.",
@@ -43,7 +43,7 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
     summary: "Substantive implementation and local verification worker (Hydrogen Medium).",
     boundaries: Object.freeze([
       "Implement substantive feature code, API/stateful logic, bug fixes, and unit tests within scope.",
-      "Only allowed subagent is strix-halo for formative quality review via ReviewRequest.",
+      "Implement and repair one milestone without delegation; the controller obtains Halo and final Zen review.",
       "Never mutate protected ledger, hook, or plugin paths.",
     ]),
   }),
@@ -51,9 +51,9 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
     role: "strix-halo",
     summary: "READ_ONLY cross-caller implementation reviewer and quality advisor (Neon Medium, High when needed).",
     boundaries: Object.freeze([
-      "Accept unified ReviewRequest from steamroller, bulldozer, or bobcat only.",
-      "Return ACCEPT | REVISE | ESCALATE bound to candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest, plan_version, and evidence_basis.",
-      "READ_ONLY: zero edits, zero shell commands, zero delegation.",
+      "Accept ReviewRequest from Steamroller (or legacy Bulldozer) only.",
+      "Return ACCEPT | REVISE | ESCALATE. Echo candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest and plan_version exactly. In evidence_basis report your own non-empty observations, not a copy of the submitted evidence.",
+      "READ_ONLY: no edits, tests or delegation.",
     ]),
   }),
   jaguar: Object.freeze({
@@ -84,7 +84,7 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
     role: "instinct",
     summary: "READ_ONLY autonomous alternate-framing advisor (Opus 5.5 Low).",
     boundaries: Object.freeze([
-      "Provide competing causal hypotheses and discriminating tests; never edit, run shell, or adopt plans.",
+      "Provide competing hypotheses and discriminating tests; never implement or adopt plans.",
     ]),
   }),
   navi: Object.freeze({
@@ -95,6 +95,16 @@ export const ROLE_DIRECTIVE_TABLE = Object.freeze({
     ]),
   }),
 });
+
+export function requireHaloCaller(caller) {
+  const normalizedCaller = normalizeRoleName(caller);
+  if (!HALO_CALLERS.includes(normalizedCaller)) {
+    throw new Error(
+      `Invalid Strix Halo caller '${caller}': must be one of ${HALO_CALLERS.join(", ")}`
+    );
+  }
+  return normalizedCaller;
+}
 
 /**
  * Builds and validates a unified caller-aware Strix Halo ReviewRequest.
@@ -114,13 +124,11 @@ export function buildHaloReviewRequest({
   review_attempt = null,
   previous_verdict = null,
 }) {
-  const normalizedCaller = normalizeRoleName(caller);
-  if (!HALO_CALLERS.includes(normalizedCaller)) {
-    throw new Error(
-      `Invalid Strix Halo caller '${caller}': must be one of ${HALO_CALLERS.join(", ")}`
-    );
-  }
-  if (!candidate_id_or_run_id || !reviewed_diff_digest || !acceptance_criteria_digest || !plan_version) {
+  const normalizedCaller = requireHaloCaller(caller);
+  // plan_version 0 is valid; only absent/empty values are missing. Keep the
+  // prior truthiness behavior for every other type.
+  if (!candidate_id_or_run_id || !reviewed_diff_digest || !acceptance_criteria_digest ||
+      (!plan_version && plan_version !== 0)) {
     throw new Error(
       "Halo ReviewRequest requires candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest, and plan_version"
     );
@@ -162,23 +170,31 @@ function readLocalSkillBody(skillPath) {
  */
 export function composeModelAwareHarness({
   role,
+  bobcatAccess,
   modelSlug,
   contextDigest = null,
   track = null,
   localSkillPath = null,
 }) {
   const normalized = normalizeRoleName(role);
-  const authority = ROLE_AUTHORITY_TABLE[normalized];
+  const authority = ROLE_AUTHORITY_TABLE[normalized] && getRoleAuthority(normalized, { bobcatAccess });
   const directive = ROLE_DIRECTIVE_TABLE[normalized];
   if (!authority || !directive) {
     throw new Error(`Unknown harness role '${role}'`);
   }
   const policy = ROLE_POLICY_TABLE[normalized];
-  const layer1 = buildLayer1Calibration(modelSlug || policy?.family || authority.harnessTier);
+  const { measuredSection, ...layer1 } = buildLayer1Calibration(
+    modelSlug || policy?.family || authority.harnessTier
+  );
 
   const promptSections = [
+    ...(measuredSection ? [measuredSection] : []),
+    ...(authority.searchOnly ? ["Use read_file or run_command for file inspection only (ls, cat, head, tail, wc, grep, rg, git ls-files, git diff HEAD, git show, git log, git status, git blame, git grep). No tests, writes, scripts or delegation."] : []),
+    ...(normalized === "bobcat" && !authority.canRunCommand
+      ? [`${authority.readOnly ? "Read only, no edits." : "Mechanical edits only."} No shell or delegation. Return REROUTE_REQUIRED if insufficient.`]
+      : []),
     `## Model Calibration (${layer1.family})\n${layer1.directives.map((d) => `- ${d}`).join("\n")}`,
-    `## Role Directives (${normalized})\n${directive.summary}\n${directive.boundaries.map((b) => `- ${b}`).join("\n")}`,
+    `## Role Directives (${normalized})\n${authority.readOnly && normalized === "bobcat" ? "Read-only discovery only." : [directive.summary, ...directive.boundaries].join("\n")}`,
   ];
 
   if (isHydrogenPolicyFamily(policy)) {

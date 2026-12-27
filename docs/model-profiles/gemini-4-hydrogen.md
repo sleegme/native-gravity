@@ -6,11 +6,11 @@
 ## Strengths
 - Tiered reasoning spectrum (`-low`, `-medium`, `-high`, `-xhigh`) aligned cleanly with NTG 2.2.0 worker responsibilities:
   - `gemini-4-hydrogen-medium`: **Bobcat** (substantive implementation, refactoring, stateful/API logic, bug fixes, and test authorship).
-  - `gemini-4-hydrogen-low`: **Jaguar** (`READ_ONLY` codebase scout and fact collector) and **Puma** (separate mechanical, formatting, and config worker) under the **Lightweight Worker Harness** (remapped from retired `gemini-3.8-flash-low` in #250).
-- Note: **Bulldozer** (`gemini-4-neon-high` / `xhigh`) and **Strix Halo** (`gemini-4-neon-medium` / `high`) moved to the **Gemini 4 Neon** family in v2.1.0.
+  - `gemini-4-hydrogen-low`: Bobcat discovery (`read_only`) and mechanical edits (`no_shell`).
+- [Current roles](../architecture.md): Strix Halo uses Neon. Bobcat can use Neon High for difficult repairs without any change to authority.
 
 ## Known biases / failure modes
-- `HYPOTHESIS`: On `-low` tier (Jaguar/Puma), bounded tasks exceeding lightweight scope should emit `REROUTE_REQUIRED` cleanly to Bobcat (`gemini-4-hydrogen-medium`) or Bulldozer (`gemini-4-neon-high`) rather than guessing.
+- A restricted worker must report insufficient access rather than escalating itself or dispatching another role.
 - Requires strict separation between formative Halo verdicts (`ACCEPT`/`REVISE`/`ESCALATE`) and independent summative Zen `GO`/`NO-GO` verdicts.
 
 ## Recommended role mapping (NTG 2.2.0 deployed via `ModelRouter`)
@@ -18,10 +18,10 @@
 | Role | Slug | Rationale |
 |---|---|---|
 | Bobcat | `gemini-4-hydrogen-medium` | Substantive code, API, state, and test implementation |
-| Jaguar | `gemini-4-hydrogen-low` | `READ_ONLY` factual discovery under Lightweight Worker Harness |
-| Puma | `gemini-4-hydrogen-low` | Separate mechanical, formatting, and config edits (no shell, no delegation) |
+| Bobcat `read_only` | `gemini-4-hydrogen-low` | Factual discovery |
+| Bobcat `no_shell` | `gemini-4-hydrogen-low` | Mechanical editing without commands |
 
 ## Calibration & Guardrails
 - Preserves native reasoning/tool-use traits via Layer 1 Model-Common Calibration.
-- Jaguar retains its strict `READ_ONLY` tool contract (`view_file`, `list_dir`, `find_by_name`, `grep_search`; zero edits, zero shell, zero delegation).
+- `read_only` permits search commands; only `full` permits general guarded commands. No Bobcat assignment may delegate.
 - Dynamic model overrides never expand role tool/mutation/delegation/verification permissions.

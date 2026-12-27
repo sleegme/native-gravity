@@ -59,7 +59,7 @@ function guardHarness(t, { sabotage } = {}) {
           findings: [],
         });
       }
-      if (role === 'bulldozer' && sabotage) sabotage({ ntg, ledger, lock });
+      if (role === 'bobcat' && sabotage) sabotage({ ntg, ledger, lock });
       const contract = JSON.parse(packet.task.slice(packet.task.indexOf('\n') + 1));
       return envelope({
         milestone_id: contract.milestone_id, plan_version: contract.plan_version, status: 'DONE',
@@ -71,7 +71,7 @@ function guardHarness(t, { sabotage } = {}) {
       calls.push(`zen:${request.milestone_id}`);
       return {
         milestone_id: request.milestone_id, plan_version: request.plan_version, result_ref: request.result_ref,
-        verdict: 'GO', verification_evidence: observed,
+        verdict: 'GO', verification_evidence: request.contract.acceptance_criteria.map(criterion => ({ ...observed[0], criterion })),
       };
     },
   };
@@ -85,11 +85,11 @@ test('deleting the ledger directory mid-invocation stops the run with an integri
   await h.cli('init', '--plan', h.write('plan.json', plan('v1', ['one'])));
   await assert.rejects(h.cli('run'), error => {
     assert.match(error.message, /ledger integrity violated: .+ledger\.json\.lock was removed during execution/);
-    assert.match(error.message, /after bulldozer invocation for milestone one/);
+    assert.match(error.message, /after bobcat invocation for milestone one/);
     assert.equal(error.code, 'LEDGER_INTEGRITY');
     return true;
   });
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer'], 'Zen must never run after the violation');
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat'], 'Zen must never run after the violation');
   assert.equal(existsSync(h.ntg), false, 'the deleted ledger directory must not be recreated');
   assert.equal(existsSync(h.ledger), false);
   assert.equal(existsSync(h.lock), false);
@@ -101,10 +101,10 @@ test('deleting only the lock mid-invocation stops the run without rewriting the 
   await assert.rejects(h.cli('run'), error => {
     assert.match(error.message, /ledger integrity violated: .+ledger\.json\.lock was removed during execution/);
     assert.ok(error.message.includes(h.lock), 'the error must name the affected lock file');
-    assert.match(error.message, /after bulldozer invocation for milestone one/);
+    assert.match(error.message, /after bobcat invocation for milestone one/);
     return true;
   });
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer'], 'Zen must never run after the violation');
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat'], 'Zen must never run after the violation');
   assert.equal(existsSync(h.lock), false);
   assert.equal(existsSync(h.ledger), true, 'ledger.json is left exactly as last saved');
   const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
@@ -117,10 +117,10 @@ test('a lock taken over by another pid mid-invocation stops the run', async t =>
   await h.cli('init', '--plan', h.write('plan.json', plan('v1', ['one'])));
   await assert.rejects(h.cli('run'), error => {
     assert.match(error.message, /ledger integrity violated: .+ledger\.json\.lock is owned by pid 999999999, not this process/);
-    assert.match(error.message, /after bulldozer invocation for milestone one/);
+    assert.match(error.message, /after bobcat invocation for milestone one/);
     return true;
   });
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer'], 'Zen must never run after the violation');
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat'], 'Zen must never run after the violation');
   const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
   assert.equal(disk.current_milestone, 'one', 'the delegate save is the last write');
   assert.equal(disk.usage, undefined, 'no post-invocation accounting may be recorded over the violation');
@@ -159,11 +159,11 @@ test('a normal run is unchanged: the guard stays silent and accounting and compl
   await h.cli('init', '--plan', h.write('plan.json', plan()));
   const { code, out } = await h.cli('run', '--all');
   assert.equal(code, 0);
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer', 'strix-halo', 'zen:one', 'bulldozer', 'strix-halo', 'zen:two']);
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat', 'strix-halo', 'bobcat', 'strix-halo', 'zen:@final']);
   assert.deepEqual(out.state.completed_milestones, ['one', 'two']);
   assert.ok(out.global_completion);
   const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
-  assert.ok(disk.usage.one.some(e => e.role === 'bulldozer'), 'post-invocation accounting still runs');
+  assert.ok(disk.usage.one.some(e => e.role === 'bobcat'), 'post-invocation accounting still runs');
   assert.equal(existsSync(h.lock), false, 'the lock is released at close');
 });
 
@@ -225,7 +225,7 @@ if (argv[0] === 'models') {
   });
   assert.equal(run.status, 1, `expected rc=1, stderr: ${run.stderr}`);
   assert.match(run.stderr, /ntg-vnext: ledger integrity violated: .+ledger\.json\.lock was removed during execution/);
-  assert.match(run.stderr, /after bulldozer invocation for milestone one/);
+  assert.match(run.stderr, /after bobcat invocation for milestone one/);
   assert.equal(existsSync(ntg), false, 'the CLI must not recreate the deleted ledger directory');
 });
 

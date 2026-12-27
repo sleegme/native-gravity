@@ -17,8 +17,8 @@
  * branch to detect that a dead coordinator session left in-scope changes.
  */
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 
 /** Directories never entered while expanding a bounded_scope entry. */
@@ -48,6 +48,35 @@ function normalizeEntry(entry) {
 }
 
 /**
+ * Normalizes bounded_scope to an array of non-empty strings. A single string
+ * is one scope entry, never a sequence of characters. Invalid entries fail
+ * closed instead of being silently dropped.
+ */
+export function normalizeBoundedScope(boundedScope) {
+  if (boundedScope === undefined || boundedScope === null) return [];
+  const entries = Array.isArray(boundedScope) ? boundedScope : [boundedScope];
+  return entries.map(entry => {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(
+        `bounded_scope must be a non-empty string or an array of non-empty strings; got ${JSON.stringify(entry)}`
+      );
+    }
+    return entry;
+  });
+}
+
+// Defines an own data property even for keys such as "__proto__", whose
+// assignment would otherwise invoke Object.prototype's legacy setter.
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/**
  * True when `path` lies inside `boundedScope`: it equals an entry, or an entry
  * is a directory prefix on a whole segment boundary. Pure string logic — no
  * filesystem access, so init can validate probes before any file exists.
@@ -64,21 +93,79 @@ export function isPathInScope(path, boundedScope) {
   return false;
 }
 
-function walkDirectory(dirRelative, { cwd }, out) {
+// A bounded snapshot alone cannot detect undeclared edits to the rest of the
+// project. Hash those files without storing their paths or contents in the ledger.
+export function directWorkspaceDigest(scope, { cwd, ledgerPath }) {
+  if (!scope.length) throw new Error('Direct work requires an explicit bounded_scope');
+  for (const item of scope) {
+    if (typeof item !== 'string' || !item.trim() || isAbsolute(item) || item.includes('\\') ||
+        normalizeEntry(item).trimmed.split('/').some(part => !part || part === '.' ||
+          part === '..' || SCOPE_IGNORE.has(part))) {
+      throw new Error(`Invalid direct scope path: ${item}`);
+    }
+  }
+  const ledger = resolve(ledgerPath);
+  const internal = new Set([ledger, `${ledger}.lock`, join(dirname(ledger), 'events.jsonl')]);
+  const digest = createHash('sha256');
+  function visit(dir) {
+    const children = readdirSync(join(cwd, dir), { withFileTypes: true });
+    for (const entry of children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      const path = dir ? `${dir}/${entry.name}` : entry.name;
+      const full = join(cwd, path);
+      const inside = isPathInScope(path, scope);
+      if (internal.has(full) || (entry.isDirectory() && SCOPE_IGNORE.has(entry.name))) {
+        if (inside) throw new Error(`Cannot include internal state in direct scope: ${path}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        visit(path);
+      } else if (entry.isSymbolicLink()) {
+        if (inside || scope.some(item => isPathInScope(item, [path]))) {
+          throw new Error(`Direct scope cannot traverse a symbolic link: ${path}`);
+        }
+        digest.update(JSON.stringify([path, 'link', readlinkSync(full)]));
+      } else if (entry.isFile() && !inside) {
+        const hash = createHash('sha256').update(readFileSync(full)).digest('hex');
+        digest.update(JSON.stringify([path, statSync(full).mode, hash]));
+      } else if (!entry.isFile()) {
+        throw new Error(`Cannot snapshot special file: ${path}`);
+      }
+    }
+  }
+  visit('');
+  return `sha256:${digest.digest('hex')}`;
+}
+
+function walkDirectory(dirRelative, { cwd }, out, unreadable) {
   let entries;
   const absolute = join(cwd, dirRelative);
   try {
     entries = readdirSync(absolute, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    // A directory that cannot be searched is not an absent directory. Keep
+    // it out of the file list, but report it so fingerprint callers can
+    // refuse the incomplete snapshot instead of treating it as empty.
+    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') {
+      unreadable.push(dirRelative);
+    }
     return;
   }
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (SCOPE_IGNORE.has(entry.name)) continue;
     const child = `${dirRelative}/${entry.name}`;
-    if (entry.isDirectory()) {
-      walkDirectory(child, { cwd }, out);
+    if (entry.isSymbolicLink()) {
+      // A scoped directory entry that is a link is not a regular file. Do
+      // not follow it: its presence must invalidate a snapshot rather than
+      // silently disappearing (which would look like an approved deletion).
+      unreadable.push(child);
+    } else if (entry.isDirectory()) {
+      walkDirectory(child, { cwd }, out, unreadable);
     } else if (entry.isFile()) {
       out.push(child);
+    } else {
+      // FIFO, socket, device and other non-regular entries cannot be read as
+      // delivered file bytes. Report them without opening them.
+      unreadable.push(child);
     }
   }
 }
@@ -90,7 +177,7 @@ function walkDirectory(dirRelative, { cwd }, out) {
  *
  * @param {string[]|string} boundedScope
  * @param {{ cwd?: string }} [opts]
- * @returns {{ files: string[], missing: string[] }}
+ * @returns {{ files: string[], missing: string[], unreadable: string[] }}
  */
 export function expandScopeFiles(boundedScope, opts = {}) {
   const cwd = opts.cwd ?? process.cwd();
@@ -98,35 +185,80 @@ export function expandScopeFiles(boundedScope, opts = {}) {
     .filter(entry => typeof entry === 'string' && entry.trim());
   const files = [];
   const missing = [];
+  const unreadable = [];
   for (const entry of entries) {
-    const { posix } = normalizeEntry(entry);
+    const { posix, trimmed } = normalizeEntry(entry);
+    // A trailing slash declares directory intent. If the entry itself is a
+    // non-directory, it must not be reported as a readable file: callers
+    // would lstat "name/" and turn the resulting ENOTDIR into an approved
+    // deletion (an unchanged empty-map digest).
+    const directoryIntent = posix.endsWith('/');
     let stats;
     try {
-      stats = statSync(join(cwd, posix));
-    } catch {
-      missing.push(posix);
+      // lstat, not stat, and inspect the entry itself before resolving a
+      // trailing slash as a directory. A scoped symlink must never be followed
+      // into an arbitrary target or mistaken for an approved deletion.
+      stats = lstatSync(join(cwd, trimmed || posix));
+    } catch (error) {
+      // ENOENT means the scoped path is genuinely absent, which is a
+      // legitimate deletion/creation path. ENOTDIR for a directory-style
+      // entry means a non-directory replaced a component of the scoped
+      // directory; that is changed/unreadable content, not a deletion.
+      // Access denial (EACCES and other stat failures) means the path may
+      // exist but cannot be inspected.
+      if (error?.code === 'ENOTDIR' && directoryIntent) unreadable.push(posix);
+      else if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') missing.push(posix);
+      else unreadable.push(posix);
       continue;
     }
-    if (stats.isFile()) {
-      files.push(posix);
+    if (stats.isSymbolicLink()) {
+      unreadable.push(posix);
+    } else if (stats.isFile()) {
+      if (directoryIntent) unreadable.push(posix);
+      else files.push(posix);
     } else if (stats.isDirectory()) {
-      walkDirectory(normalizeEntry(entry).trimmed, { cwd }, files);
+      walkDirectory(trimmed, { cwd }, files, unreadable);
+    } else {
+      // FIFO, socket, device and other non-regular entries cannot be read as
+      // delivered file bytes. Report them without opening them.
+      unreadable.push(posix);
     }
   }
   files.sort();
-  return { files: [...new Set(files)], missing: [...new Set(missing)] };
+  return {
+    files: [...new Set(files)],
+    missing: [...new Set(missing)],
+    unreadable: [...new Set(unreadable)],
+  };
 }
 
 /**
- * Reads a file as UTF-8 text, or null when it cannot be decoded (binary) or
- * does not exist. Missing scoped files are expected, not exceptional.
+ * Missing scoped files are expected, not exceptional. Only text analysis
+ * decodes UTF-8; delivery snapshots must preserve every byte.
  */
-function readTextFile(path, { cwd }) {
+function readFileBytesResult(path, { cwd }) {
+  const directoryIntent = typeof path === 'string' && path.endsWith('/');
   try {
-    return readFileSync(join(cwd, path), 'utf-8');
-  } catch {
-    return null;
+    // Never open a symlink, FIFO, socket or device: only regular file bytes
+    // belong in a delivered-tree digest.
+    const stats = lstatSync(join(cwd, path));
+    if (!stats.isFile()) return { unreadable: true };
+    return { bytes: readFileSync(join(cwd, path)) };
+  } catch (error) {
+    // ENOTDIR for a directory-style entry means a non-directory replaced the
+    // scoped directory. That is changed/unreadable content, not a deletion.
+    if (error?.code === 'ENOTDIR' && directoryIntent) return { unreadable: true };
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { missing: true };
+    return { unreadable: true };
   }
+}
+
+function readFileBytes(path, opts) {
+  return readFileBytesResult(path, opts).bytes ?? null;
+}
+
+function readTextFile(path, opts) {
+  return readFileBytes(path, opts)?.toString('utf8') ?? null;
 }
 
 /**
@@ -367,7 +499,7 @@ export function snapshotTestIntegrity(boundedScope, opts = {}) {
     if (!TEST_FILE_RE.test(path)) continue;
     const text = readTextFile(path, opts);
     if (text === null) continue; // deletions surface through the presence diff
-    snapshots[path] = testSuppressionLines(text);
+    setOwn(snapshots, path, testSuppressionLines(text));
   }
   return { files: snapshots };
 }
@@ -387,7 +519,7 @@ export function snapshotTestIntegrity(boundedScope, opts = {}) {
 export function checkTestIntegrity(boundedScope, before, opts = {}) {
   const beforeFiles = before?.files ?? {};
   const currentFiles = snapshotTestIntegrity(boundedScope, opts).files;
-  const deleted_files = Object.keys(beforeFiles).filter(path => !(path in currentFiles));
+  const deleted_files = Object.keys(beforeFiles).filter(path => !Object.hasOwn(currentFiles, path));
   const new_markers = [];
   for (const [path, markers] of Object.entries(currentFiles)) {
     const existing = new Set(beforeFiles[path] ?? []);
@@ -408,14 +540,28 @@ export function checkTestIntegrity(boundedScope, before, opts = {}) {
  * @returns {{ files: Record<string, string> }}
  */
 export function snapshotScope(boundedScope, opts = {}) {
-  const { files } = expandScopeFiles(boundedScope, opts);
+  const { files, unreadable: expansionUnreadable } = expandScopeFiles(boundedScope, opts);
   const digests = {};
+  const unreadable = [...expansionUnreadable];
   for (const path of files) {
-    const text = readTextFile(path, opts);
-    if (text === null) continue;
-    digests[path] = `sha256:${createHash('sha256').update(text).digest('hex')}`;
+    const result = readFileBytesResult(path, opts);
+    // An existing in-scope file that cannot be read is not a missing file.
+    // Keep it out of the digest, but report it so fingerprint callers can
+    // refuse the incomplete snapshot instead of treating it as empty.
+    if (result.unreadable) {
+      unreadable.push(path);
+      continue;
+    }
+    if (result.missing) continue;
+    setOwn(digests, path, `sha256:${createHash('sha256').update(result.bytes).digest('hex')}`);
   }
-  return { files: digests };
+  const snapshot = { files: digests };
+  // Digest integrity metadata, not part of the persisted snapshot shape.
+  Object.defineProperty(snapshot, 'unreadable', {
+    value: [...new Set(unreadable)],
+    enumerable: false,
+  });
+  return snapshot;
 }
 
 /**
@@ -432,11 +578,11 @@ export function scopeChanges(before, after) {
   const changed = [];
   const added = [];
   for (const [path, digest] of Object.entries(afterFiles)) {
-    if (!(path in beforeFiles)) added.push(path);
+    if (!Object.hasOwn(beforeFiles, path)) added.push(path);
     else if (beforeFiles[path] !== digest) changed.push(path);
   }
   for (const path of Object.keys(beforeFiles)) {
-    if (!(path in afterFiles)) changed.push(path);
+    if (!Object.hasOwn(afterFiles, path)) changed.push(path);
   }
   return { changed, added };
 }

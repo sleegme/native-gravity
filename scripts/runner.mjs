@@ -20,6 +20,7 @@ import {
   UnresolvedModelSlugError,
   VALID_PROVIDERS,
   assertNoAuthorityExpansion,
+  bobcatAccess,
   clearModelCatalogCache,
   getRoleAuthority,
   getStudioCredentialStatus,
@@ -42,6 +43,9 @@ import {
   validateDynamicOverride,
 } from "../src/core/model-router.mjs";
 import { invokeStudio } from "./studio-runner.mjs";
+import { isReceiptTransport } from "../src/core/receipt-decision.mjs";
+import { invokeProvider, publicTransport } from "../src/runtime/role-result.mjs";
+import { redactStructuredValue } from "../src/core/studio-tool-adapter.mjs";
 
 // Explicitly bounded to the runner roles; native specialists stay native.
 const ROLE_BODY_ROLES = Object.freeze(["steamroller", "piledriver", "bulldozer", "instinct", "navi"]);
@@ -87,21 +91,21 @@ export {
 };
 
 /**
- * Returns true ONLY for strictly read-only, side-effect-free, non-shell,
+ * Returns true ONLY for strictly read-only, side-effect-free, at most search-only,
  * non-ledger-writing, undelegating, non-desktop-leaf roles (`piledriver`,
  * `strix-halo`, `jaguar`, `instinct`). Only these roles are eligible for
  * transparent runtime quota failover; effectful or delegating roles
  * (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) must never
  * be blindly replayed across providers.
  */
-export function isStrictlyReadOnlyRole(role) {
+export function isStrictlyReadOnlyRole(role, opts = {}) {
   const normalized = normalizeRoleName(role);
-  const authority = ROLE_AUTHORITY_TABLE[normalized];
+  const authority = ROLE_AUTHORITY_TABLE[normalized] && getRoleAuthority(normalized, opts);
   return Boolean(
     authority &&
     authority.readOnly === true &&
     !authority.canMutateProjectFiles &&
-    !authority.canRunCommand &&
+    (!authority.canRunCommand || authority.searchOnly === true) &&
     !authority.canWriteLedger &&
     Array.isArray(authority.allowedDelegations) &&
     authority.allowedDelegations.length === 0 &&
@@ -536,7 +540,8 @@ export function parseResponseEnvelope(stdout, meta = {}) {
       };
     }
 
-    if (typeof parsed.response !== "string") {
+    if (typeof parsed.response !== "string" ||
+        (["zen", "strix-halo"].includes(role) && !isReceiptTransport(parsed))) {
       return {
         ok: false,
         error: "INVALID_OUTPUT",
@@ -578,14 +583,31 @@ export function parseResponseEnvelope(stdout, meta = {}) {
  * authority checks remain at the spine/ledger boundary, after extraction.
  * response and raw are never rewritten: they retain the original provenance.
  */
-export function parseResponsePacket(result) {
+export function parseResponsePacket(result, { strictObject = false } = {}) {
   if (!result.ok) return result;
   if (!result.response.trim()) return { ...result, ok: false, error: "EMPTY_RESPONSE" };
   let packet;
   let relayPreambleStripped = false;
   // A relay marker selects relay-tail semantics exclusively: narration
   // extraction must not bypass them, so there is no narrated fallback here.
-  if (SUBAGENT_RELAY_MARKER.test(result.response)) {
+  if (strictObject) {
+    // Official children must supply only the final object, not a narrated
+    // response, quoted relay, or a selection of possible packets.
+    const lines = result.response.trim().split(/\r?\n/);
+    while (lines.length) {
+      const line = lines.at(-1).trim();
+      if (line && !isFileLinkFooter(line)) break;
+      lines.pop();
+    }
+    const text = lines.join("\n").trimEnd();
+    const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+    try {
+      packet = JSON.parse(fenced ? fenced[1] : text);
+    } catch {
+      return { ...result, ok: false, error: "INVALID_RESPONSE_FORMAT",
+        ...strictPacketContext(fenced ? fenced[1] : text) };
+    }
+  } else if (SUBAGENT_RELAY_MARKER.test(result.response)) {
     packet = extractRelayTailObject(result.response);
     if (packet === undefined) {
       return { ...result, ok: false, error: "INVALID_RESPONSE_FORMAT" };
@@ -609,6 +631,38 @@ export function parseResponsePacket(result) {
     packet,
     ...(relayPreambleStripped ? { relayPreambleStripped: true } : {}),
   };
+}
+
+function isFileLinkFooter(line) {
+  const link = /^\[[^\[\]]+\]\((file:\/\/[^\s()<>]+)\)$/i.exec(line);
+  if (!link || /%(?![0-9a-f]{2})/i.test(link[1])) return false;
+  try {
+    return new URL(link[1]).protocol === "file:";
+  } catch {
+    return false;
+  }
+}
+
+// Diagnostics only. Never use an extracted fragment to accept a packet.
+function strictPacketContext(text) {
+  const start = text.search(/```|\{/);
+  if (start > 0 && text.slice(0, start).trim()) {
+    return { side: "before", extra: text.slice(0, start).trim() };
+  }
+  if (start < 0) return {};
+  if (text.startsWith("```", start)) {
+    const end = text.indexOf("\n```", start + 3);
+    return end < 0 ? {} : { side: "after", extra: text.slice(end + 4).trim() };
+  }
+  let depth = 0, quoted = false;
+  for (let i = start; i < text.length; i++) {
+    if (quoted && text[i] === "\\") { i++; continue; }
+    if (text[i] === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (text[i] === "{") depth++;
+    if (text[i] === "}" && --depth === 0) return { side: "after", extra: text.slice(i + 1).trim() };
+  }
+  return {};
 }
 
 /** One object surrounded by narration/fences, or undefined when ambiguous. */
@@ -829,8 +883,13 @@ export function invokeTransport(slugOrOpts, maybePrompt, maybeOpts) {
   }
 
   const request = { ...opts, slug, prompt };
+  const result = invokeProvider(() => runTransport(request, startTime), opts);
+  return publicTransport(normalizeRoleName(opts.role), result, opts);
+}
+
+function runTransport(request, startTime) {
   let result;
-  if (typeof opts.role !== "string" || opts.role.trim().toLowerCase() !== "navi") {
+  if (typeof request.role !== "string" || request.role.trim().toLowerCase() !== "navi") {
     result = invokeAgyTransport(request);
   } else {
     try {
@@ -950,6 +1009,7 @@ function invokeAgyTransport(opts, prefix = []) {
     ...(process.env.NTG_LIVE_TESTS === "1" ? {} : { SKIP_LIVE_TESTS: "1" }),
     ...(nextChain ? { NTG_RUNNER_CHAIN: nextChain } : {}),
     ...(normalizedRole ? { NTG_ACTIVE_ROLE: normalizedRole } : {}),
+    NTG_BOBCAT_ACCESS: bobcatAccess(opts.bobcatAccess),
   };
 
   // Exact-model roles use their composed body. Navi's MCP registration lives
@@ -1129,27 +1189,6 @@ function safeResolveStudioModel(role, routeOpts) {
   }
 }
 
-function redactStructured(value, redact, seen = new WeakSet()) {
-  if (typeof value === "string") {
-    return redact(value);
-  }
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-  if (seen.has(value)) {
-    return "[Circular]";
-  }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.map((item) => redactStructured(item, redact, seen));
-  }
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = redactStructured(v, redact, seen);
-  }
-  return out;
-}
-
 async function executeStudioInvocation({
   role,
   packet,
@@ -1176,8 +1215,8 @@ async function executeStudioInvocation({
       role,
       provider: PROVIDER_STUDIO,
       message: redact(err?.message ?? String(err)),
-      ...(err?.matches ? { matches: redactStructured(err.matches, redact) } : {}),
-      ...(err?.reason ? { reason: redactStructured(err.reason, redact) } : {}),
+      ...(err?.matches ? { matches: err.matches } : {}),
+      ...(err?.reason ? { reason: err.reason } : {}),
       ...(fallbackMeta || {}),
       ...(priorAttempts > 0 ? { attempts: priorAttempts } : {}),
       duration_ms: Math.max(0, Date.now() - startTime),
@@ -1190,6 +1229,7 @@ async function executeStudioInvocation({
     studioRes = await invokeStudio(role, packet, {
       model: studioRoute.model,
       enableTools: options.enableTools ?? true,
+      bobcatAccess: options.bobcatAccess,
       timeout,
       ...(typeof deadlineMs === "number" ? { deadlineMs } : {}),
       cwd: options.cwd,
@@ -1224,7 +1264,7 @@ async function executeStudioInvocation({
       model: studioRoute.model,
       slug: studioRoute.model,
       message: redact(err?.message ?? String(err)),
-      ...(err?.details !== undefined ? { details: redactStructured(err.details, redact) } : {}),
+      ...(err?.details !== undefined ? { details: err.details } : {}),
       ...(fallbackMeta || {}),
       attempts: priorAttempts + 1,
       duration_ms: Math.max(0, Date.now() - startTime),
@@ -1233,42 +1273,8 @@ async function executeStudioInvocation({
   }
 
   const normalizedUsage = normalizeStudioUsage(studioRes?.usage);
-  const sanitizedStudioRes =
-    studioRes && typeof studioRes === "object"
-      ? {
-          ...studioRes,
-          ...(studioRes.message !== undefined
-            ? { message: redactStructured(studioRes.message, redact) }
-            : {}),
-          ...(studioRes.response !== undefined
-            ? { response: redactStructured(studioRes.response, redact) }
-            : {}),
-          ...(studioRes.stderr !== undefined
-            ? { stderr: redactStructured(studioRes.stderr, redact) }
-            : {}),
-          ...(studioRes.stdout !== undefined
-            ? { stdout: redactStructured(studioRes.stdout, redact) }
-            : {}),
-          ...(studioRes.raw !== undefined ? { raw: redactStructured(studioRes.raw, redact) } : {}),
-          ...(studioRes.details !== undefined
-            ? { details: redactStructured(studioRes.details, redact) }
-            : {}),
-          ...(studioRes.denied_actions !== undefined
-            ? { denied_actions: redactStructured(studioRes.denied_actions, redact) }
-            : {}),
-          ...(studioRes.line !== undefined
-            ? { line: redactStructured(studioRes.line, redact) }
-            : {}),
-          ...(studioRes.body !== undefined
-            ? { body: redactStructured(studioRes.body, redact) }
-            : {}),
-          ...(studioRes.toolCalls !== undefined
-            ? { toolCalls: redactStructured(studioRes.toolCalls, redact) }
-            : {}),
-        }
-      : studioRes;
   return {
-    ...sanitizedStudioRes,
+    ...studioRes,
     role,
     provider: PROVIDER_STUDIO,
     model: studioRoute.model,
@@ -1292,8 +1298,19 @@ async function executeStudioInvocation({
  * @returns {object|Promise<object>} Structured result (sync for AGY, Promise when Studio executes)
  */
 export function invoke(role, packet, opts = {}) {
+  // Quota, retry and handoff policy must inspect the original attempt.
+  const result = invokeProvider(() => dispatch(role, packet, opts), opts);
+  if (result instanceof Promise) return result.then(value => redactStructuredValue(value, opts));
+  return publicTransport(normalizeRoleName(role), result, opts);
+}
+
+function dispatch(role, packet, opts) {
   const startTime = Date.now();
   const options = opts || {};
+  bobcatAccess(options.bobcatAccess);
+  if ([options.caller, process.env.NTG_ACTIVE_ROLE].some(caller => normalizeRoleName(caller) === "bobcat")) {
+    return { ok: false, error: "DELEGATION_TARGET_DENIED", role };
+  }
   if (options.outputFormat && options.outputFormat !== "json") {
     return {
       ok: false,
@@ -1476,14 +1493,14 @@ export function invoke(role, packet, opts = {}) {
     if (rem <= 0) {
       return makeDeadlineTimeout(PROVIDER_AGY, targetSlug, 0);
     }
-    return invokeTransport({
+    return runTransport({
       ...options,
       timeout: Math.max(1, rem),
       slug: targetSlug,
       prompt,
       role,
       outputFormat: "json",
-    });
+    }, Date.now());
   };
 
   // Transparent runtime quota failover is restricted strictly to truly READ_ONLY,
@@ -1494,7 +1511,7 @@ export function invoke(role, packet, opts = {}) {
   // quota failure and are NEVER transparently replayed; instead they fail closed
   // with a state-aware handoff hint so the supervisor can explicitly resume from
   // durable state.
-  const isStrictlyReadOnlySideEffectFree = isStrictlyReadOnlyRole(normalizedRole);
+  const isStrictlyReadOnlySideEffectFree = isStrictlyReadOnlyRole(normalizedRole, options);
   const hasPriorityPolicy = Boolean(
     Array.isArray(ROLE_POLICY_TABLE[normalizedRole]?.priorityCandidates) &&
     ROLE_POLICY_TABLE[normalizedRole].priorityCandidates.length > 1
@@ -1655,21 +1672,8 @@ export function invoke(role, packet, opts = {}) {
       usage: attempt.usage,
     };
   }
-  const sanitizedAttempt = {
-    ...attempt,
-    ...(attempt.message !== undefined ? { message: redactStructured(attempt.message, redact) } : {}),
-    ...(attempt.stderr !== undefined ? { stderr: redactStructured(attempt.stderr, redact) } : {}),
-    ...(attempt.stdout !== undefined ? { stdout: redactStructured(attempt.stdout, redact) } : {}),
-    ...(attempt.response !== undefined ? { response: redactStructured(attempt.response, redact) } : {}),
-    ...(attempt.raw !== undefined ? { raw: redactStructured(attempt.raw, redact) } : {}),
-    ...(attempt.details !== undefined ? { details: redactStructured(attempt.details, redact) } : {}),
-    ...(attempt.denied_actions !== undefined
-      ? { denied_actions: redactStructured(attempt.denied_actions, redact) }
-      : {}),
-    ...(attempt.line !== undefined ? { line: redactStructured(attempt.line, redact) } : {}),
-  };
   return {
-    ...sanitizedAttempt,
+    ...attempt,
     provider: PROVIDER_AGY,
     ...(failoverFrom ? { fallback_from: failoverFrom } : {}),
     ...(stateAwareHandoff ? stateAwareHandoff : {}),

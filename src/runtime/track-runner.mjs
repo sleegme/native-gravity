@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   InvalidTransitionError,
   LedgerKernel,
+  computeDeliveredTreeDigest,
   isEvidenceEmpty,
+  isReservedMilestoneId,
   validateZenVerdictPacket,
 } from "../core/ledger-kernel.mjs";
 import {
@@ -13,30 +15,67 @@ import {
   computeAcceptanceDigest,
   computeDiffDigest,
   validateHaloReviewBinding,
+  bindHaloAnswer,
+  requireHaloReceipt,
+  redactReview,
 } from "../core/lightweight-log.mjs";
 import {
   analyzeWorkSemantics,
   buildContextDigest,
   buildHaloReviewRequest,
   composeModelAwareHarness,
-  evaluateLightweightSuitability,
   validateLightweightResult,
 } from "../harness/index.mjs";
 import {
   normalizeProvider,
+  bobcatAccess,
+  workerAssignment,
   redactStudioKey,
   resolveProvider,
 } from "../core/model-router.mjs";
+import { expandScopeFiles, isPathInScope, normalizeBoundedScope } from "../../scripts/coverage.mjs";
 import { InvalidHandoffPacketError, parseResponsePacket } from "../../scripts/runner.mjs";
+import { redactStructuredValue } from "../core/studio-tool-adapter.mjs";
+import { confidential, decideReceiptOutcome, zenReceipt } from "../core/receipt-decision.mjs";
+import { invokeReview } from "./provider-review.mjs";
+import { ConfidentialResultError, invokeRoleResult, publicRoleResult } from "./role-result.mjs";
+import { hasBlockingProse } from "./planning-prose.mjs";
+import { requireHaloCaller } from "../harness/role-directives.mjs";
+import { verifyLedgerOwnership, verifyLedgerIntegrity } from "../core/lock-manager.mjs";
 
-function unwrapPacket(res) {
-  if (res && typeof res === "object" && typeof res.response === "string") {
-    const parsed = parseResponsePacket({ ok: res.ok !== false, response: res.response });
-    if (parsed.ok && parsed.packet && typeof parsed.packet === "object") {
-      return parsed.packet;
-    }
+export { hasBlockingProse };
+
+export function unwrapPacket(res) {
+  // parseResponseEnvelope returns {ok:true, response}; nativeSpecialist has
+  // already decoded that layer. A worker/reviewer decision is never a wrapper.
+  if (res?.ok !== true || Object.hasOwn(res, "status") || Object.hasOwn(res, "verdict")) return res;
+  if (typeof res.response === "string") {
+    const parsed = parseResponsePacket(res);
+    return parsed.ok ? parsed.packet : res;
   }
-  return res;
+  return res.response && typeof res.response === "object" ? res.response : res;
+}
+
+function hasWorkerResponseConflict(packet) {
+  // Worker result diagnostics only. Halo receipts use decideReceiptOutcome as
+  // the single conflict authority; this separate worker check stays because a
+  // worker is not a Halo receipt.
+  const nested = typeof packet?.response === "string"
+    ? parseResponsePacket({ ok: true, response: packet.response }).packet
+    : packet?.response;
+  return ["status", "verdict"].some(key => nested?.[key] !== undefined && nested[key] !== packet[key]);
+}
+
+// A review of the planned scope says nothing about a reported file that the
+// scope's fingerprint does not cover.
+function unreviewedChanges(changesMade, boundedScope, cwd) {
+  const { files } = expandScopeFiles(boundedScope, { cwd });
+  return [changesMade ?? []].flat().filter(entry => {
+    const path = typeof entry === "string" ? entry : entry?.file ?? entry?.path ?? entry?.filename;
+    if (typeof path !== "string" || path.split(/[\\/]/).includes("..") || !isPathInScope(path, boundedScope)) return true;
+    return existsSync(join(cwd, path)) && !statSync(join(cwd, path)).isDirectory() &&
+      !files.includes(path.replace(/^\.\//, ""));
+  });
 }
 
 export class InitialPlanningRequiredError extends Error {
@@ -422,39 +461,6 @@ export function validatePiledriverAdvisory(advice, context = {}) {
   return advice;
 }
 
-const DIRECT_BLOCKING_PHRASE_RE =
-  /\b(?:do\s+not\s+proceed|don['’]t\s+proceed|must\s+not\s+proceed|cannot\s+proceed|can['’]t\s+proceed|should\s+not\s+proceed|stop\s+before)\b/i;
-
-const NEGATABLE_BLOCKING_TERM_RE =
-  /\b(?:replan|halt|abort|reject|unsafe|blocking\s+(?:issue|defect|risk|gap)s?)\b/gi;
-
-const CLAUSE_BOUNDARY_RE =
-  /(?:[.!?;:\n]|,\s*(?:but|however|yet|except)\b|\b(?:but|however|yet|except)\b)/i;
-
-const NEGATION_PREFIX_RE =
-  /\b(?:no|not|never|without|zero|none|neither|nor|free\s+of|avoid(?:s|ed|ing)?|resolved?|eliminated?|cleared?|do\s+not|don['’]t|does\s+not|doesn['’]t|need\s+not|needn['’]t|no\s+need\s+to|no\s+reason\s+to)(?:\s+[a-z0-9'’-]+){0,3}\s*$/i;
-
-/**
- * Conservative, negation-aware prose safety detector. Intended strictly as a
- * fail-closed safety guard beneath Steamroller's own supervisory decision.
- */
-export function hasBlockingProse(text) {
-  if (typeof text !== "string" || !text.trim()) return false;
-  if (DIRECT_BLOCKING_PHRASE_RE.test(text)) return true;
-  const clauses = text.split(CLAUSE_BOUNDARY_RE);
-  for (const clause of clauses) {
-    NEGATABLE_BLOCKING_TERM_RE.lastIndex = 0;
-    let match;
-    while ((match = NEGATABLE_BLOCKING_TERM_RE.exec(clause)) !== null) {
-      const prefix = clause.slice(0, match.index);
-      if (!NEGATION_PREFIX_RE.test(prefix)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 /**
  * Inspects a validated Piledriver advisory for blocking plan defects, blocking
  * status/action, or non-negated blocking prose recommendations as a fail-closed
@@ -495,6 +501,7 @@ export function inspectPlanningAdvisory(advice) {
  */
 export async function resolveSupervisorPlanningDecision({
   record,
+  credentials,
   advisoryDigest = null,
   reviewPlanningAdvice = null,
   planningDecision = null,
@@ -508,11 +515,11 @@ export async function resolveSupervisorPlanningDecision({
     computeAdvisoryDigest(record?.advice, { planVersion: context.plan_version ?? record?.plan_version ?? 1 });
 
   if (typeof reviewPlanningAdvice === "function") {
-    const custom = await reviewPlanningAdvice(record, {
+    const custom = await invokeRoleResult(() => reviewPlanningAdvice(record, {
       ...context,
       advisory_digest: digest,
       inspection,
-    });
+    }), credentials);
     const rawDecision =
       custom?.decision !== undefined && custom?.decision !== null
         ? String(custom.decision).trim().toUpperCase()
@@ -638,10 +645,12 @@ export class TrackRunner {
   #piledriverMode;
   #provider;
   #runnerOptions;
+  #saveOwnedLedger;
 
   constructor({
     ledger = null,
     ledgerPath = null,
+    saveOwnedLedger = null,
     lightweightLog = null,
     lightweightLogPath = ".ntg/lightweight-runs.jsonl",
     invokePlanner = null,
@@ -656,6 +665,7 @@ export class TrackRunner {
   } = {}) {
     this.ledger = ledger;
     this.ledgerPath = ledgerPath;
+    this.#saveOwnedLedger = saveOwnedLedger;
     this.lightweightLog = lightweightLog ?? new LightweightLog(lightweightLogPath);
     this.#invokePlanner = invokePlanner;
     this.#invokeWorker = invokeWorker;
@@ -704,6 +714,7 @@ export class TrackRunner {
     goal = "",
     workerRole = null,
     modelSlug = null,
+    bobcatAccess: requestedAccess,
     workerResult = null,
     haloReview = null,
     boundedScope = [],
@@ -735,6 +746,16 @@ export class TrackRunner {
     if (!runId || typeof runId !== "string" || !runId.trim()) {
       throw new Error("Track L execution requires a non-empty runId");
     }
+    // A planless run id becomes a ledger milestone key on escalation. Refuse
+    // reserved Object.prototype names before any provider call or write.
+    if (isReservedMilestoneId(runId)) {
+      throw new InvalidTransitionError(
+        `Milestone id '${runId}' is reserved and cannot be used as a ledger key`
+      );
+    }
+    // A scalar scope is one entry, never a character spread. Normalize before
+    // packets, review digests and durable escalation all consume it.
+    boundedScope = normalizeBoundedScope(boundedScope);
 
     const redactOpts = { apiKey: this.#runnerOptions?.apiKey, env: this.#runnerOptions?.env };
     const redact = (text) => redactStudioKey(text, redactOpts);
@@ -756,6 +777,7 @@ export class TrackRunner {
       acceptanceCriteria,
       planVersion,
     });
+    if (confidential([planningPass, evidenceBasis], redactOpts)) throw new ConfidentialResultError();
     let resolvedPlanningPass = planningPass;
     const persistedPlanningPass = this.lightweightLog.getPlanningPass(runId, planVersion, {
       planningInputDigest,
@@ -826,7 +848,7 @@ export class TrackRunner {
         let rawPlan;
         try {
           rawPlan = unwrapPacket(
-            await this.#invokePlanner({
+            await invokeRoleResult(() => this.#invokePlanner({
               run_id: runId,
               track: "L",
               task: task || goal,
@@ -835,7 +857,7 @@ export class TrackRunner {
               acceptance_criteria: acceptanceCriteria,
               plan_version: planVersion,
               ...providerField,
-            })
+            }), redactOpts)
           );
         } catch (err) {
           if (err instanceof InitialPlanningRequiredError) throw err;
@@ -894,6 +916,7 @@ export class TrackRunner {
       }
       supervisorDecision = await resolveSupervisorPlanningDecision({
         record: resolvedPlanningPass,
+        credentials: redactOpts,
         advisoryDigest,
         reviewPlanningAdvice,
         planningDecision,
@@ -967,29 +990,10 @@ export class TrackRunner {
       requiresCoordinator,
       highRisk: highRiskEscalation,
     });
-    let effectiveRole = workerRole
-      ? String(workerRole).trim().toLowerCase()
-      : semantics.recommendedRole;
-    let reroutedFrom = null;
-    let rerouteReason = null;
-
-    const suitability = evaluateLightweightSuitability({
-      role: effectiveRole,
-      task,
-      targetFiles: boundedScope,
-      requiresMutation,
-      requiresShell,
-      requiresSubstantiveCode,
-      isMechanicalEdit,
-      crossFileDependency,
-      requiresCoordinator,
-      highRisk: highRiskEscalation,
-    });
-    if (!suitability.suitable && suitability.rerouteTo) {
-      reroutedFrom = effectiveRole;
-      effectiveRole = suitability.rerouteTo;
-      rerouteReason = suitability.reason;
-    }
+    const assignment = workerAssignment(workerRole || semantics.recommendedRole);
+    const effectiveRole = assignment.role === "bulldozer" ? "bobcat" : assignment.role;
+    const access = bobcatAccess(semantics.bobcatAccess, assignment.bobcatAccess, requestedAccess);
+    const profile = access === "full" ? null : access === "no_shell" ? "puma" : "jaguar";
 
     const contextDigest = buildContextDigest({
       boundedScope,
@@ -997,17 +1001,18 @@ export class TrackRunner {
       acceptanceCriteria,
     });
 
-    let resolvedWorkerResult = workerResult;
+    let resolvedWorkerResult = publicRoleResult(workerResult, redactOpts);
     let observedProvider = explicitProvider;
     let observedFallbackFrom = undefined;
     if (resolvedWorkerResult === null && typeof this.#invokeWorker === "function") {
       const harness = composeModelAwareHarness({
         role: effectiveRole,
+        bobcatAccess: access,
         modelSlug,
         track: "L",
         contextDigest,
       });
-      const rawWorkerResp = await this.#invokeWorker(effectiveRole, {
+      resolvedWorkerResult = await invokeRoleResult(() => this.#invokeWorker(effectiveRole, {
         run_id: runId,
         track: "L",
         task,
@@ -1019,76 +1024,73 @@ export class TrackRunner {
           : {}),
         ...providerField,
         harness,
+      }, { bobcatAccess: access }), redactOpts);
+    }
+    const envelope = resolvedWorkerResult;
+    resolvedWorkerResult = unwrapPacket(envelope);
+    observedProvider = resolvedWorkerResult?.provider || envelope?.provider || observedProvider;
+    observedFallbackFrom = resolvedWorkerResult?.fallback_from || envelope?.fallback_from;
+
+    const stopWorker = (worker_result, { recordStatus = worker_result.status } = {}) => {
+      const { status } = worker_result;
+      const record = this.lightweightLog.recordRun({
+        run_id: runId, track: "L", plan_version: planVersion, goal: goal || task, caller,
+        status: recordStatus, worker_role: effectiveRole, worker_result,
+        acceptance_criteria_digest: acceptanceCriteriaDigest,
+        ...(resolvedPlanningPass ? { planning_pass: resolvedPlanningPass } : {}),
       });
-      if (rawWorkerResp?.provider) observedProvider = rawWorkerResp.provider;
-      if (rawWorkerResp?.fallback_from) observedFallbackFrom = rawWorkerResp.fallback_from;
-      resolvedWorkerResult = unwrapPacket(rawWorkerResp);
-      if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
-      if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
-      if (resolvedWorkerResult?.ok === false) {
-        throw new Error(
-          redact(`Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`)
-        );
+      return {
+        track: "L", run_id: runId, status, verified: false,
+        worker_role: effectiveRole, bobcat_access: access, worker_result, record,
+        ...(resolvedPlanningPass ? { planning_pass: resolvedPlanningPass } : {}),
+      };
+    };
+    const status = resolvedWorkerResult?.status;
+    if (resolvedWorkerResult?.ok === false && (!status || status === "READY")) {
+      throw new Error(redact(`Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`));
+    }
+    const conflict = hasWorkerResponseConflict(resolvedWorkerResult);
+    if (status !== "READY" || conflict) {
+      // COMPLETED and planning receipts belong to the controller, never the worker.
+      const worker = { status: typeof status === "string" && status.trim() &&
+        status !== "READY" && status !== "COMPLETED" && !status.startsWith("PLANNING_") ? redact(status) : "INVALID_WORKER_RESULT" };
+      if (conflict) worker.response_conflict = true;
+      for (const key of ["blockers", "escalation_needs", "unresolved_unknowns", "reroute_to", "reason"]) {
+        const value = resolvedWorkerResult?.[key];
+        if (value !== undefined) worker[key] = redactStructuredValue(value, redactOpts);
       }
-      if (resolvedWorkerResult?.status === "REROUTE_REQUIRED") {
-        const nextRole = String(resolvedWorkerResult.reroute_to || "bobcat").trim().toLowerCase();
-        if (!["bobcat", "bulldozer"].includes(nextRole)) {
-          throw new Error(`Invalid REROUTE_REQUIRED target '${nextRole}' from '${effectiveRole}'`);
-        }
-        reroutedFrom = effectiveRole;
-        effectiveRole = nextRole;
-        rerouteReason = resolvedWorkerResult.reason ?? "worker signaled REROUTE_REQUIRED";
-        const nextHarness = composeModelAwareHarness({
-          role: effectiveRole,
-          modelSlug: null,
-          track: "L",
-          contextDigest,
-        });
-        const rawReroutedResp = await this.#invokeWorker(effectiveRole, {
-          run_id: runId,
-          track: "L",
-          task,
-          rerouted_from: reroutedFrom,
-          bounded_scope: boundedScope,
-          acceptance_criteria: acceptanceCriteria,
-          plan_version: planVersion,
-          ...providerField,
-          harness: nextHarness,
-        });
-        if (rawReroutedResp?.provider) observedProvider = rawReroutedResp.provider;
-        if (rawReroutedResp?.fallback_from) observedFallbackFrom = rawReroutedResp.fallback_from;
-        resolvedWorkerResult = unwrapPacket(rawReroutedResp);
-        if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
-        if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
-        if (resolvedWorkerResult?.ok === false) {
-          throw new Error(
-            redact(`Track L worker '${effectiveRole}' failed: ${resolvedWorkerResult.error || "FAILED"}`)
-          );
-        }
-      }
-    } else if (resolvedWorkerResult !== null) {
-      if (resolvedWorkerResult?.provider) observedProvider = resolvedWorkerResult.provider;
-      if (resolvedWorkerResult?.fallback_from) observedFallbackFrom = resolvedWorkerResult.fallback_from;
-      resolvedWorkerResult = unwrapPacket(resolvedWorkerResult);
+      return stopWorker(worker);
     }
 
     if (
-      ["jaguar", "puma"].includes(effectiveRole) &&
+      profile &&
       resolvedWorkerResult &&
       typeof resolvedWorkerResult === "object" &&
-      ("facts" in resolvedWorkerResult ||
-        "changes_made" in resolvedWorkerResult ||
-        resolvedWorkerResult.status === "REROUTE_REQUIRED")
+      ("facts" in resolvedWorkerResult || "changes_made" in resolvedWorkerResult)
     ) {
-      const lwCheck = validateLightweightResult(effectiveRole, resolvedWorkerResult);
+      const lwCheck = validateLightweightResult(profile, resolvedWorkerResult);
       if (!lwCheck.valid) {
         throw new Error(`Invalid lightweight worker result from '${effectiveRole}': ${lwCheck.reason}`);
       }
     }
 
-    const reviewedDiffDigest = computeDiffDigest(boundedScope, { cwd: this.cwd });
+    const changes = resolvedWorkerResult?.changes_made;
+    const unreviewed = boundedScope.length ? unreviewedChanges(changes, boundedScope, this.cwd) : [];
+    if (unreviewed.length) {
+      return stopWorker({ status: "BLOCKED",
+        blockers: [redact(`changes_made declares paths outside the reviewed scope: ${JSON.stringify(unreviewed)}`)] });
+    }
+    const reviewScope = boundedScope.length ? [...boundedScope]
+      : Array.isArray(changes) ? [...changes] : typeof changes === "string" ? [changes] : [];
+    const measureFiles = () => computeDiffDigest(reviewScope, {
+      cwd: this.cwd, requireFiles: !boundedScope.length,
+    });
+    const reviewedDiffDigest = measureFiles();
+    if (!reviewedDiffDigest) {
+      return stopWorker({ status: "BLOCKED", blockers: ["Track L requires a bounded scope or readable changed files"] });
+    }
 
-    const resolvedEvidence =
+    const currentEvidence = () =>
       evidenceBasis !== undefined && evidenceBasis !== null
         ? evidenceBasis
         : resolvedWorkerResult?.verification_evidence ??
@@ -1096,16 +1098,20 @@ export class TrackRunner {
           resolvedWorkerResult?.changes_made ??
           (task ? [task] : ["completed"]);
 
+    const resolvedEvidence = currentEvidence();
+    if (haloReview && resolvedWorkerResult.redacted_evidence) {
+      throw new InvalidTransitionError("Redacted worker evidence requires a fresh Halo review");
+    }
     const reviewRequest = buildHaloReviewRequest({
       caller,
       candidate_id_or_run_id: runId,
       reviewed_diff_digest: reviewedDiffDigest,
       acceptance_criteria_digest: acceptanceCriteriaDigest,
       plan_version: planVersion,
-      evidence_basis: resolvedEvidence,
+      evidence_basis: structuredClone(resolvedEvidence),
       track: "L",
       acceptance_criteria: acceptanceCriteria,
-      context_digest: contextDigest,
+      context_digest: buildContextDigest({ boundedScope: reviewScope, cwd: this.cwd, acceptanceCriteria }),
       escalate: Boolean(escalateHalo || highRiskEscalation),
       high_risk: Boolean(highRiskEscalation),
       review_attempt: reviewAttempt,
@@ -1120,29 +1126,45 @@ export class TrackRunner {
       const haloCallReq = explicitProvider !== undefined
         ? { ...reviewRequest, provider: explicitProvider }
         : reviewRequest;
-      const rawHaloResp = await this.#invokeHalo(haloCallReq);
+      const rawHaloResp = await invokeReview(this.#invokeHalo, structuredClone(haloCallReq), redactOpts);
       if (rawHaloResp?.provider && !observedProvider) observedProvider = rawHaloResp.provider;
       if (rawHaloResp?.fallback_from && !observedFallbackFrom) {
         observedFallbackFrom = rawHaloResp.fallback_from;
       }
-      rawHalo = unwrapPacket(rawHaloResp);
-      if (rawHalo?.ok === false) {
-        throw new Error(redact(`Strix Halo invocation failed: ${rawHalo.error || "FAILED"}`));
-      }
+      rawHalo = rawHaloResp;
     }
+    const expectedReview = { ...reviewRequest, milestone_id: runId, run_id: runId };
+    const decision = decideReceiptOutcome(rawHalo, { ...redactOpts, expected: expectedReview });
+    if (decision.failedStatus) {
+      const status = redactStructuredValue(decision.failedStatus, redactOpts);
+      return stopWorker(
+        { status, blockers: [redact(decision.reason)] },
+        { recordStatus: status === "COMPLETED" ? "BLOCKED" : status }
+      );
+    }
+    if (decision.outcome !== "accept") {
+      throw Object.assign(new Error(redact(`Track L Halo review rejected: ${decision.reason}`)),
+        { response_conflict: decision.conflict });
+    }
+    rawHalo = haloReview ? decision.packet : bindHaloAnswer(decision.packet, expectedReview, redactOpts);
 
+    const requireReviewedFiles = () => {
+      if (measureFiles() !== reviewedDiffDigest) {
+        throw new Error("Track L Halo review is STALE: delivered files changed; request a fresh review");
+      }
+    };
+    requireReviewedFiles();
     const bindingCheck = validateHaloReviewBinding(rawHalo, {
+      ...(Object.hasOwn(rawHalo, "delivered_tree_digest")
+        ? { delivered_tree_digest: computeDeliveredTreeDigest(reviewScope, { cwd: this.cwd }) } : {}),
       candidate_id_or_run_id: runId,
       reviewed_diff_digest: reviewedDiffDigest,
       acceptance_criteria_digest: acceptanceCriteriaDigest,
       plan_version: planVersion,
-      evidence_basis: resolvedEvidence,
+      evidence_basis: currentEvidence(),
     });
     if (!bindingCheck.valid) {
       throw new Error(`Track L Halo review rejected: ${bindingCheck.reason}`);
-    }
-    if (rawHalo.verdict !== "ACCEPT") {
-      throw new Error(`Track L requires Strix Halo verdict ACCEPT, received '${rawHalo.verdict}'`);
     }
 
     let zenVerdict = null;
@@ -1155,10 +1177,20 @@ export class TrackRunner {
         ? resolve(this.ledgerPath)
         : join(this.cwd, ".ntg", "ledger.json");
       let releaseLock = null;
-      if (!this.ledger) {
+      if (!this.ledger || !this.#saveOwnedLedger) {
         releaseLock = LedgerKernel.acquireLock(targetLedgerPath, { handleSignals: false });
       }
       try {
+        let initial = !existsSync(targetLedgerPath);
+        const save = () => {
+          if (!releaseLock) return this.#saveOwnedLedger(durableLedger);
+          const verify = initial ? verifyLedgerOwnership : verifyLedgerIntegrity;
+          verify(targetLedgerPath, { expectedToken: releaseLock.ownerToken });
+          durableLedger.save(targetLedgerPath);
+          initial = false;
+        };
+        const objective = task || goal || `Execute ${runId}`;
+        const reportedScope = boundedScope.length ? {} : { reported_scope: true };
         let durableLedger = this.ledger;
         if (!durableLedger) {
           if (existsSync(targetLedgerPath)) {
@@ -1172,8 +1204,9 @@ export class TrackRunner {
                 {
                   id: runId,
                   title: goal || task || runId,
-                  objective: task || goal || `Execute ${runId}`,
-                  bounded_scope: Array.isArray(boundedScope) ? [...boundedScope] : [],
+                  objective,
+                  bounded_scope: [...reviewScope],
+                  ...reportedScope,
                   acceptance_criteria: Array.isArray(acceptanceCriteria)
                     ? [...acceptanceCriteria]
                     : [],
@@ -1181,22 +1214,45 @@ export class TrackRunner {
                   dependencies: [],
                 },
               ],
-            });
+            }, { lightweightEscalation: true });
           }
-          this.ledger = durableLedger;
         }
-        if (!durableLedger.milestones.some((m) => m.id === runId)) {
-          durableLedger.milestones.push({
+        if (durableLedger.execution_policy && !durableLedger.lightweightEscalation) {
+          throw new InvalidTransitionError("Cannot append an unrelated Track L run to an approved durable plan");
+        }
+        const existing = durableLedger.milestones.find(m => m.id === runId);
+        if (!existing) {
+          const appendedMilestone = {
             id: runId,
             title: goal || task || runId,
-            objective: task || goal || `Execute ${runId}`,
+            objective,
             acceptance_criteria: Array.isArray(acceptanceCriteria) ? [...acceptanceCriteria] : [],
             non_goals: [],
             dependencies: [],
-            bounded_scope: Array.isArray(boundedScope) ? [...boundedScope] : [],
+            bounded_scope: [...reviewScope],
+            ...reportedScope,
             coverage: [],
             verify: [],
-          });
+          };
+          if (typeof durableLedger.appendMilestone === "function") {
+            durableLedger.appendMilestone(appendedMilestone);
+          } else {
+            // Duck-typed test ledgers may not expose the kernel helper; the
+            // runId guard above still prevents a reserved id here.
+            durableLedger.milestones.push(appendedMilestone);
+          }
+        } else if (durableLedger.lightweightEscalation &&
+                   !durableLedger.completed_milestones.includes(runId)) {
+          if (existing.objective !== objective) {
+            throw new InvalidTransitionError(`Run '${runId}' was started for a different task; use a new run ID`);
+          }
+          if (existing.reported_scope && !boundedScope.length) {
+            // A planless retry keeps the same run ID, not necessarily the same
+            // delivery. Bind this attempt's Halo-reviewed scope before delegation.
+            existing.bounded_scope = [...reviewScope];
+          } else if (canonicalString([...existing.bounded_scope].sort()) !== canonicalString([...reviewScope].sort())) {
+            throw new InvalidTransitionError(`Run '${runId}' was started with a different scope; restore it or use a new run ID`);
+          }
         }
         durableLedger.track = durableLedger.track || "S";
         durableLedger.assurance_badge = "ZEN_DURABLE";
@@ -1240,18 +1296,19 @@ export class TrackRunner {
             resolvedWorkerResult?.artifact_ref ??
             reviewedDiffDigest,
         };
+        const deliveredTreeDigest = computeDeliveredTreeDigest(reviewScope, { cwd: this.cwd });
         const { result_ref: escalatedResultRef, candidate_record: escalatedCandidate } =
-          durableLedger.receiveCandidate(candidatePacket, { cwd: this.cwd });
+          durableLedger.receiveCandidate(candidatePacket, { ...redactOpts, cwd: this.cwd, deliveredTreeDigest });
         durableLedger.recordHaloReview({
           ...rawHalo,
           milestone_id: runId,
           caller: rawHalo.caller ?? caller,
         });
-        durableLedger.save(targetLedgerPath);
+        save();
 
         try {
-          zenVerdict = unwrapPacket(
-            await this.#invokeZen({
+          zenVerdict = zenReceipt(
+            await invokeReview(this.#invokeZen, {
               milestone_id: runId,
               run_id: runId,
               result_ref: escalatedResultRef,
@@ -1259,7 +1316,7 @@ export class TrackRunner {
               escalated_for_high_risk: true,
               plan_version: durableLedger.plan_version,
               task,
-              bounded_scope: boundedScope,
+              bounded_scope: [...reviewScope],
               acceptance_criteria: acceptanceCriteria,
               candidate: escalatedCandidate,
               halo_review: rawHalo,
@@ -1267,7 +1324,10 @@ export class TrackRunner {
               ...(escalatedCandidate.delivered_tree_digest
                 ? { delivered_tree_digest: escalatedCandidate.delivered_tree_digest }
                 : {}),
-            })
+            }, redactOpts), InvalidTransitionError, InvalidTransitionError, {
+              run_id: runId, candidate_id_or_run_id: runId, reviewed_diff_digest: reviewedDiffDigest,
+              acceptance_criteria_digest: acceptanceCriteriaDigest, delivered_tree_digest: deliveredTreeDigest,
+            }, redactOpts
           );
         } catch (zenError) {
           if (zenError?.code !== "LEDGER_INTEGRITY" && durableLedger.current_milestone === runId) {
@@ -1280,19 +1340,20 @@ export class TrackRunner {
                 result_ref: escalatedResultRef,
               },
             });
-            durableLedger.save(targetLedgerPath);
+            save();
           }
           throw zenError;
         }
 
         try {
+          requireReviewedFiles();
           validateZenVerdictPacket(zenVerdict, {
             expectedMilestone: runId,
             expectedPlanVersion: durableLedger.plan_version,
             expectedResultRef: escalatedResultRef,
             expectedCriteria: acceptanceCriteria,
             candidateTreeDigest: escalatedCandidate.delivered_tree_digest ?? null,
-            expectedTreeDigest: escalatedCandidate.delivered_tree_digest ?? null,
+            expectedTreeDigest: deliveredTreeDigest,
             errorClass: InvalidTransitionError,
           });
         } catch (validationError) {
@@ -1302,25 +1363,25 @@ export class TrackRunner {
               status: "INVOCATION_FAILURE",
               evidence: {
                 classification: "OBSERVED",
-                error: String(validationError?.message ?? validationError),
+                error: redact(String(validationError?.message ?? validationError)),
                 result_ref: escalatedResultRef,
               },
             });
-            durableLedger.save(targetLedgerPath);
+            save();
           }
           throw validationError;
         }
 
         if (zenVerdict.verdict === "NO-GO") {
           durableLedger.recordZenNoGo(zenVerdict);
-          durableLedger.save(targetLedgerPath);
+          save();
           throw new Error("High-risk Track L Zen escalation failed with verdict 'NO-GO'");
         }
 
         durableLedger.recordZenGo(zenVerdict, {
-          expectedTreeDigest: escalatedCandidate.delivered_tree_digest,
+          expectedTreeDigest: deliveredTreeDigest,
         });
-        durableLedger.save(targetLedgerPath);
+        save();
         escalatedLedgerMeta = {
           escalated: true,
           ledger_path: targetLedgerPath,
@@ -1358,8 +1419,9 @@ export class TrackRunner {
       assurance_badge: assuranceBadge,
       run_id: runId,
       worker_role: effectiveRole,
-      rerouted_from: reroutedFrom,
-      reroute_reason: rerouteReason,
+      bobcat_access: access,
+      rerouted_from: null,
+      reroute_reason: null,
       ...(observedProvider ? { provider: observedProvider } : {}),
       ...(observedFallbackFrom ? { fallback_from: observedFallbackFrom } : {}),
       ...(resolvedPlanningPass ? { planning_pass: resolvedPlanningPass } : {}),
@@ -1382,9 +1444,10 @@ export class TrackRunner {
     contract,
     haloReview = null,
     requireHalo = track === "M",
+    prepareHalo = null,
     invokeHalo = null,
     invokeZen = null,
-    caller = "bulldozer",
+    caller = "steamroller",
     currentDiffDigest = null,
     highRisk = false,
     escalateHalo = false,
@@ -1402,6 +1465,11 @@ export class TrackRunner {
     const planVersion = contract.plan_version ?? this.ledger?.plan_version ?? "v1";
     const expectedDiffDigest =
       currentDiffDigest ?? computeDiffDigest(contract.bounded_scope ?? [], { cwd: this.cwd });
+    if (!expectedDiffDigest) {
+      throw new InvalidTransitionError(
+        `Cannot fingerprint unreadable in-scope files for milestone '${milestoneId}'`
+      );
+    }
     const expectedCriteriaDigest = computeAcceptanceDigest(contract.acceptance_criteria ?? []);
     const candidateRef =
       candidate?.candidate_artifact_ref ?? candidate?.artifact_ref ?? candidate?.result_ref ?? milestoneId;
@@ -1411,8 +1479,10 @@ export class TrackRunner {
     const expectedTreeDigest = currentDiffDigest ?? candidate?.delivered_tree_digest ?? null;
 
     let activeHalo = null;
+    const { apiKey, env } = this.#runnerOptions;
     const haloFn = invokeHalo ?? this.#invokeHalo;
     if (requireHalo || haloReview) {
+      caller = requireHaloCaller(caller);
       let rawHalo = haloReview;
       if (!rawHalo && typeof haloFn === "function") {
         const req = buildHaloReviewRequest({
@@ -1421,7 +1491,7 @@ export class TrackRunner {
           reviewed_diff_digest: expectedDiffDigest,
           acceptance_criteria_digest: expectedCriteriaDigest,
           plan_version: planVersion,
-          evidence_basis: expectedEvidenceBasis,
+          evidence_basis: structuredClone(expectedEvidenceBasis),
           track: normalizedTrack,
           acceptance_criteria: contract.acceptance_criteria ?? [],
           escalate: Boolean(escalateHalo || highRisk),
@@ -1429,9 +1499,17 @@ export class TrackRunner {
           review_attempt: reviewAttempt,
           previous_verdict: previousVerdict,
         });
-        rawHalo = unwrapPacket(await haloFn(req));
-        if (rawHalo?.ok === false) {
-          throw new Error(`Strix Halo invocation failed: ${rawHalo.error || "FAILED"}`);
+        const pending = prepareHalo?.(req);
+        if (pending) return { pending };
+        const haloResponse = await invokeReview(haloFn, structuredClone(req), this.#runnerOptions);
+        try {
+          rawHalo = bindHaloAnswer(haloResponse, { ...req, milestone_id: milestoneId, run_id: milestoneId,
+            result_ref: expectedResultRef, delivered_tree_digest: candidate?.delivered_tree_digest }, { apiKey, env });
+        } catch (error) {
+          if (error.mismatch && !["milestone_id", "caller"].includes(error.mismatch)) {
+            this.ledger?.invalidateHaloBinding(milestoneId);
+          }
+          throw error;
         }
       }
       if (!rawHalo && requireHalo) {
@@ -1441,35 +1519,37 @@ export class TrackRunner {
         if (typeof rawHalo !== "object" || Array.isArray(rawHalo)) {
           throw new Error(`Halo review for '${milestoneId}' rejected: response must be an object`);
         }
-        const normalizedPacket = {
-          milestone_id: rawHalo.milestone_id ?? milestoneId,
-          caller: rawHalo.caller ?? caller,
-          candidate_id_or_run_id: rawHalo.candidate_id_or_run_id,
-          reviewed_diff_digest: rawHalo.reviewed_diff_digest,
-          acceptance_criteria_digest: rawHalo.acceptance_criteria_digest,
-          plan_version: rawHalo.plan_version,
-          evidence_basis: rawHalo.evidence_basis,
-          verdict: rawHalo.verdict,
-          findings: rawHalo.findings ?? [],
-          is_stale: rawHalo.is_stale === true,
-        };
         const expectedBinding = {
+          caller, milestone_id: milestoneId, run_id: milestoneId,
+          result_ref: expectedResultRef, delivered_tree_digest: candidate?.delivered_tree_digest,
           candidate_id_or_run_id: candidateRef,
           reviewed_diff_digest: expectedDiffDigest,
           acceptance_criteria_digest: expectedCriteriaDigest,
           plan_version: planVersion,
-          evidence_basis: expectedEvidenceBasis,
+          evidence_basis: candidate?.verification_evidence ?? [],
         };
+        const receipt = haloReview ? requireHaloReceipt(rawHalo, {
+          expected: expectedBinding, apiKey, env,
+        }) : rawHalo;
+        const normalizedPacket = { milestone_id: milestoneId, caller, ...receipt };
+        const check = validateHaloReviewBinding(normalizedPacket, expectedBinding);
+        if (!check.valid) {
+          if (!haloReview) this.ledger?.invalidateHaloBinding(milestoneId);
+          throw new Error(`Halo review for '${milestoneId}' rejected: ${check.reason}`);
+        }
         if (this.ledger) {
           this.ledger.recordHaloReview(normalizedPacket);
           const fresh = this.ledger.isHaloReviewFresh(milestoneId, expectedBinding);
           if (!fresh.fresh) {
-            throw new Error(`Halo review for '${milestoneId}' rejected: ${fresh.reason}`);
+            const error = new Error(`Halo review for '${milestoneId}' rejected: ${fresh.reason}`);
+            if (fresh.review && !fresh.review.is_stale && fresh.review.verdict !== "ACCEPT") {
+              error.haloReview = redactReview(fresh.review, this.#runnerOptions);
+            }
+            throw error;
           }
           activeHalo = fresh.review;
         } else {
-          const check = validateHaloReviewBinding(normalizedPacket, expectedBinding);
-          if (!check.valid || normalizedPacket.verdict !== "ACCEPT") {
+          if (normalizedPacket.verdict !== "ACCEPT") {
             throw new Error(
               `Halo review for '${milestoneId}' rejected: ${check.reason ?? normalizedPacket.verdict}`
             );
@@ -1479,6 +1559,12 @@ export class TrackRunner {
       }
     }
 
+    if (this.ledger?.integrated) {
+      if (!activeHalo && this.ledger.directHaloPolicy(milestoneId, candidate) !== false) {
+        throw new InvalidTransitionError("Integrated milestones require Halo ACCEPT");
+      }
+      return { halo_status: activeHalo ? "ACCEPTED" : "OMITTED", halo_review: activeHalo, verified: false };
+    }
     const zenFn = invokeZen ?? this.#invokeZen;
     if (typeof zenFn !== "function") {
       throw new Error(
@@ -1487,8 +1573,8 @@ export class TrackRunner {
     }
 
     const { harness: _ignoredContractHarness, ...zenContract } = contract;
-    const zenVerdict = unwrapPacket(
-      await zenFn({
+    const zenVerdict = zenReceipt(
+      await invokeReview(zenFn, {
         milestone_id: milestoneId,
         plan_version: planVersion,
         result_ref: expectedResultRef,
@@ -1497,7 +1583,10 @@ export class TrackRunner {
         contract: zenContract,
         halo_review: activeHalo,
         ...(expectedTreeDigest ? { delivered_tree_digest: expectedTreeDigest } : {}),
-      })
+      }, this.#runnerOptions), InvalidTransitionError, InvalidTransitionError, {
+        run_id: milestoneId, candidate_id_or_run_id: candidateRef, reviewed_diff_digest: expectedDiffDigest,
+        acceptance_criteria_digest: expectedCriteriaDigest, delivered_tree_digest: expectedTreeDigest,
+      }, { apiKey, env }
     );
 
     validateZenVerdictPacket(zenVerdict, {

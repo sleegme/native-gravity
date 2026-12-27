@@ -272,8 +272,7 @@ test('NTG 2.0 m2 hook wiring and legacy Excavator/budget disposition check', () 
   assert.ok(hooksConfig['observation-telemetry-boundary']);
 
   const safetyMatchers = hooksConfig['universal-mutation-safety-boundary'].PreToolUse.map(e => e.matcher);
-  assert.ok(safetyMatchers.some(m => m.includes('run_command')));
-  assert.ok(safetyMatchers.some(m => m.includes('write_to_file') && m.includes('replace_file_content') && m.includes('write_file') && m.includes('edit_file')));
+  assert.deepEqual(safetyMatchers, ['.*']);
 
   // Retired Excavator, legacy guard, budget, and obsolete test files are absent
   for (const retiredFile of [

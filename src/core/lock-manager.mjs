@@ -56,7 +56,16 @@ function defaultIsProcessAlive(pid) {
  * record this process as owner (PID and owner token when tracked), and
  * ledger.json must still exist.
  */
-export function verifyLedgerIntegrity(ledgerPath, { role = null, milestoneId = null, invocationError, expectedToken } = {}) {
+export function verifyLedgerIntegrity(ledgerPath, options = {}) {
+  const { path, where, details } = verifyLedgerOwnership(ledgerPath, options);
+  if (!existsSync(path)) {
+    throw new LedgerIntegrityError(
+      `ledger integrity violated: ${path} was removed during execution${where}`, details);
+  }
+}
+
+// Initial creation has a lock but no ledger file yet.
+export function verifyLedgerOwnership(ledgerPath, { role = null, milestoneId = null, invocationError, expectedToken } = {}) {
   const path = resolve(ledgerPath);
   const where = role ? ` (after ${role} invocation${milestoneId ? ` for milestone ${milestoneId}` : ''})` : '';
   const details = { ledgerPath: path, lockPath: `${path}.lock`, role, milestoneId };
@@ -94,10 +103,7 @@ export function verifyLedgerIntegrity(ledgerPath, { role = null, milestoneId = n
       `ledger integrity violated: ${lockPath} owner token mismatch during execution${where}`,
       details);
   }
-  if (!existsSync(path)) {
-    throw new LedgerIntegrityError(
-      `ledger integrity violated: ${path} was removed during execution${where}`, details);
-  }
+  return { path, where, details };
 }
 
 /**

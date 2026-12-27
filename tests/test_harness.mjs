@@ -19,38 +19,38 @@ import {
   composeModelAwareHarness,
   evaluateLightweightSuitability,
   readBoundedRange,
-  resolveCalibrationProfile,
   validateLightweightResult,
 } from "../src/harness/index.mjs";
 
-test("Layer 1 calibration preserves native traits across model families", () => {
-  const hydro = buildLayer1Calibration("gemini-4-hydrogen-xhigh");
-  assert.equal(hydro.layer, "model-common-calibration");
-  assert.equal(hydro.family, "Gemini 4 Hydrogen");
-  assert.equal(hydro.preserveNativeTraits, true);
-  assert.ok(hydro.directives.some((line) => line.includes("OBSERVED")));
+test("Layer 1 calibration shares common directives and adds the measured section to Neon XHigh only", () => {
+  const common = buildLayer1Calibration("custom-unknown-model");
+  assert.equal(common.layer, "model-common-calibration");
+  assert.equal(common.family, "custom-unknown-model");
+  assert.ok(common.directives.length > 0);
 
-  const neon = resolveCalibrationProfile("gemini-4-neon-high");
-  assert.equal(neon.family, "Gemini 4 Neon");
+  for (const [model, family] of [
+    ["gemini-4-neon-high", "Gemini 4 Neon"],
+    ["gemini-4-neon-medium", "Gemini 4 Neon"],
+    ["gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen"],
+    ["Gemini 4 Carbon High", "Gemini 4 Carbon"],
+    ["claude-sonnet-5-5-high", "Claude Sonnet 5.5"],
+    ["claude-opus-5-5-high", "Claude Opus 5.5"],
+  ]) {
+    const layer1 = buildLayer1Calibration(model);
+    assert.equal(layer1.family, family);
+    assert.deepEqual(layer1.directives, common.directives);
+    assert.equal(layer1.measuredSection, null);
+  }
 
-  const carbon = resolveCalibrationProfile("Gemini 4 Carbon High");
-  assert.equal(carbon.family, "Gemini 4 Carbon");
-
-  const hydroLow = resolveCalibrationProfile("gemini-4-hydrogen-low");
-  assert.equal(hydroLow.family, "Gemini 4 Hydrogen");
-
-  const sonnet = resolveCalibrationProfile("claude-sonnet-5-5-high");
-  assert.equal(sonnet.family, "Claude Sonnet 5.5");
-
-  const opus = resolveCalibrationProfile("claude-opus-5-5-high");
-  assert.equal(opus.family, "Claude Opus 5.5");
-
-  const generic = resolveCalibrationProfile("custom-unknown-model");
-  assert.equal(generic.preserveNativeTraits, true);
+  for (const model of ["gemini-4-neon-xhigh", "Gemini 4 Neon XHigh"]) {
+    const layer1 = buildLayer1Calibration(model);
+    assert.deepEqual(layer1.directives, common.directives);
+    assert.ok(layer1.measuredSection);
+  }
 });
 
 test("Halo ReviewRequest enforces authorized callers and required digest bindings", () => {
-  assert.deepEqual(HALO_CALLERS, ["steamroller", "bulldozer", "bobcat"]);
+  assert.deepEqual(HALO_CALLERS, ["steamroller", "bulldozer"]);
   for (const caller of HALO_CALLERS) {
     const req = buildHaloReviewRequest({
       caller,
@@ -65,7 +65,7 @@ test("Halo ReviewRequest enforces authorized callers and required digest binding
     assert.equal(req.plan_version, 2);
   }
 
-  for (const denied of ["jaguar", "puma", "zen", "piledriver", "instinct"]) {
+  for (const denied of ["bobcat", "jaguar", "puma", "zen", "piledriver", "instinct"]) {
     assert.throws(
       () =>
         buildHaloReviewRequest({
@@ -82,7 +82,7 @@ test("Halo ReviewRequest enforces authorized callers and required digest binding
   assert.throws(
     () =>
       buildHaloReviewRequest({
-        caller: "bobcat",
+        caller: "steamroller",
         candidate_id_or_run_id: "cand-1",
         reviewed_diff_digest: "",
         acceptance_criteria_digest: "sha256:def",
@@ -105,6 +105,12 @@ test("composeModelAwareHarness binds Layer 1 + Layer 2 + Layer 3 without expandi
   assert.deepEqual(envelope.layer2.authority.allowedDelegations, []);
   assert.equal(envelope.layer2.track, "L");
   assert.deepEqual(envelope.layer3, { delivered_diff_digest: "sha256:123" });
+
+  const { measuredSection } = buildLayer1Calibration("gemini-4-neon-xhigh");
+  const xhigh = composeModelAwareHarness({ role: "bulldozer", modelSlug: "gemini-4-neon-xhigh" });
+  assert.ok(xhigh.prompt.startsWith(measuredSection));
+  const high = composeModelAwareHarness({ role: "bulldozer", modelSlug: "gemini-4-neon-high" });
+  assert.ok(!high.prompt.includes(measuredSection));
 
   const jaguarDefault = composeModelAwareHarness({ role: "jaguar", track: "L" });
   assert.equal(jaguarDefault.layer1.family, "Gemini 4 Hydrogen");
@@ -168,14 +174,14 @@ test("Lightweight Worker Harness suitability routing, bounded reads, and output 
     targetFiles: Array.from({ length: LIGHTWEIGHT_MAX_FILES + 1 }, (_, i) => `f${i}.json`),
   });
   assert.equal(tooManyFiles.suitable, false);
-  assert.equal(tooManyFiles.rerouteTo, "bulldozer");
+  assert.equal(tooManyFiles.rerouteTo, "bobcat");
 
   const deepArch = evaluateLightweightSuitability({
     role: "puma",
     task: "Architectural concurrency refactor",
   });
   assert.equal(deepArch.suitable, false);
-  assert.equal(deepArch.rerouteTo, "bulldozer");
+  assert.equal(deepArch.rerouteTo, "bobcat");
 
   const dir = mkdtempSync(join(tmpdir(), "ntg-lwh-"));
   try {
@@ -206,11 +212,13 @@ test("Lightweight Worker Harness suitability routing, bounded reads, and output 
 test("analyzeWorkSemantics routes by capability and effect without lexical filename false-promotions (#235)", () => {
   // 1-file docs typo / config edit -> puma, Track L
   const docsEdit = analyzeWorkSemantics({ task: "Fix typo in README.md", targetFiles: ["README.md"] });
-  assert.equal(docsEdit.recommendedRole, "puma");
+  assert.equal(docsEdit.recommendedRole, "bobcat");
+  assert.equal(docsEdit.bobcatAccess, "no_shell");
   assert.equal(docsEdit.recommendedTrack, "L");
 
   const configEdit = analyzeWorkSemantics({ task: "Update timeout in config.json", targetFiles: ["config.json"] });
-  assert.equal(configEdit.recommendedRole, "puma");
+  assert.equal(configEdit.recommendedRole, "bobcat");
+  assert.equal(configEdit.bobcatAccess, "no_shell");
   assert.equal(configEdit.recommendedTrack, "L");
 
   // 1-file substantive state/API change -> bobcat, Track S
@@ -226,7 +234,8 @@ test("analyzeWorkSemantics routes by capability and effect without lexical filen
     task: "Locate all callers of saveLedger",
     targetFiles: ["src/core/ledger-kernel.mjs", "scripts/ntg-vnext.mjs"],
   });
-  assert.equal(inspect.recommendedRole, "jaguar");
+  assert.equal(inspect.recommendedRole, "bobcat");
+  assert.equal(inspect.bobcatAccess, "read_only");
   assert.equal(inspect.recommendedTrack, "L");
 
   // 5-file trivial mechanical rename -> puma, never promoted to Bulldozer by keyword alone
@@ -235,7 +244,8 @@ test("analyzeWorkSemantics routes by capability and effect without lexical filen
     targetFiles: ["a.mjs", "b.mjs", "c.mjs", "d.mjs", "e.mjs"],
     isMechanicalEdit: true,
   });
-  assert.equal(rename5.recommendedRole, "puma");
+  assert.equal(rename5.recommendedRole, "bobcat");
+  assert.equal(rename5.bobcatAccess, "no_shell");
   assert.equal(rename5.recommendedTrack, "L");
 
   // architecture.md doc edit -> stays lightweight (puma / Track L)
@@ -243,7 +253,8 @@ test("analyzeWorkSemantics routes by capability and effect without lexical filen
     task: "Fix formatting and wording in docs/architecture.md",
     targetFiles: ["docs/architecture.md"],
   });
-  assert.equal(archDocEdit.recommendedRole, "puma");
+  assert.equal(archDocEdit.recommendedRole, "bobcat");
+  assert.equal(archDocEdit.bobcatAccess, "no_shell");
   assert.equal(archDocEdit.recommendedTrack, "L");
 
   // Genuine cross-cutting migration -> bulldozer / Track M
@@ -252,7 +263,7 @@ test("analyzeWorkSemantics routes by capability and effect without lexical filen
     targetFiles: ["src/db.mjs", "src/runtime.mjs", "src/storage.mjs"],
     crossFileDependency: true,
   });
-  assert.equal(migration.recommendedRole, "bulldozer");
+  assert.equal(migration.recommendedRole, "bobcat");
   assert.equal(migration.recommendedTrack, "M");
 });
 

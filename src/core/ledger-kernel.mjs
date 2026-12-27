@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join, resolve } from "node:path";
 
 import { redactTelemetryValue } from "../../scripts/telemetry.mjs";
-import { snapshotScope, validateCoverage } from "../../scripts/coverage.mjs";
+import { isPathInScope, scopeChanges, snapshotScope, validateCoverage } from "../../scripts/coverage.mjs";
 import { acquireLedgerLock, recoverStaleLock, verifyLedgerIntegrity } from "./lock-manager.mjs";
 import { computeAcceptanceDigest, validateHaloReviewBinding } from "./lightweight-log.mjs";
+import { confidential, decideReceiptOutcome, zenReceipt } from "./receipt-decision.mjs";
 
 /**
  * Structured error classes for authoritative ledger transitions and invariant enforcement.
@@ -71,7 +72,10 @@ export class BlockerNotFoundError extends Error {
 }
 
 export const DEFAULT_MAX_RECOVERY_RETRIES = 3;
-export const HALO_ALLOWED_CALLERS = Object.freeze(["steamroller", "bulldozer", "bobcat"]);
+export const MAX_REPAIR_ATTEMPTS = 2;
+const EXECUTION_POLICY = "bobcat-final-gate-v1";
+const LIGHTWEIGHT_ESCALATIONS = "independent-lightweight-escalations-v1";
+export const HALO_ALLOWED_CALLERS = Object.freeze(["steamroller", "bulldozer"]);
 export const INITIAL_PLANNING_STATUSES = Object.freeze(["COMPLETED", "SKIPPED"]);
 
 export function deepFreeze(obj) {
@@ -95,6 +99,33 @@ export function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
+// Milestone ids become keys of plain ledger objects. Names inherited from
+// Object.prototype (constructor, toString, ...) and the legacy __proto__
+// setter must never be mistaken for own ledger entries.
+export const RESERVED_MILESTONE_IDS = Object.freeze(["__proto__", "prototype", "constructor"]);
+
+export function isReservedMilestoneId(id) {
+  return typeof id === "string" && RESERVED_MILESTONE_IDS.includes(id);
+}
+
+function hasOwn(target, key) {
+  return target !== null && typeof target === "object" && Object.hasOwn(target, key);
+}
+
+function own(target, key) {
+  return hasOwn(target, key) ? target[key] : undefined;
+}
+
+function setOwn(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  return value;
+}
+
 export function canonicalJson(obj) {
   if (obj === null || typeof obj !== "object") {
     return JSON.stringify(obj);
@@ -111,6 +142,15 @@ export function canonicalJson(obj) {
  */
 export function computeDeliveredTreeDigest(boundedScope, { cwd } = {}) {
   const snap = snapshotScope(Array.isArray(boundedScope) ? boundedScope : [], { cwd });
+  return snapshotDigest(snap);
+}
+
+function snapshotDigest(snap) {
+  if (snap.unreadable?.length) {
+    throw new StaleVerdictError(
+      `Cannot fingerprint unreadable in-scope file(s): ${snap.unreadable.join(", ")}`
+    );
+  }
   return `sha256:${createHash("sha256").update(JSON.stringify(snap.files)).digest("hex")}`;
 }
 
@@ -273,6 +313,16 @@ export function validateCandidateSemantics(packet, opts = {}) {
   return true;
 }
 
+function zenIdentity(id, criteria, candidate, lightweight = false, halo = null) {
+  return {
+    run_id: id,
+    candidate_id_or_run_id: lightweight ? id : candidate?.candidate_artifact_ref ?? candidate?.result_ref,
+    reviewed_diff_digest: lightweight ? halo?.reviewed_diff_digest : candidate?.delivered_tree_digest,
+    acceptance_criteria_digest: computeAcceptanceDigest(criteria),
+    delivered_tree_digest: candidate?.delivered_tree_digest,
+  };
+}
+
 export function validateZenGoSemantics(verRecord, opts = {}) {
   const ErrorClass = opts.errorClass || InvariantViolationError;
 
@@ -286,6 +336,11 @@ export function validateZenGoSemantics(verRecord, opts = {}) {
 
   if (verRecord.is_stale) {
     throw new ErrorClass("Zen GO verification record cannot be stale");
+  }
+  const record = zenReceipt(verRecord, ErrorClass, ErrorClass, opts.identity);
+  if (verRecord.details?.verdict !== undefined &&
+      zenReceipt(verRecord.details, ErrorClass, ErrorClass, { ...opts.identity, ...record }).verdict !== "GO") {
+    throw new ErrorClass("Zen GO verification details contradict the recorded verdict");
   }
 
   const milestoneId = verRecord.milestone_id ?? verRecord.milestoneId;
@@ -361,6 +416,8 @@ export function validateZenVerdictPacket(verdict, opts = {}) {
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict)) {
     throw new ErrorClass("Verdict packet must be an object");
   }
+
+  verdict = zenReceipt(verdict, ErrorClass, StaleErrorClass);
 
   const milestoneId = verdict.milestone_id ?? verdict.milestoneId;
   if (typeof milestoneId !== "string" || !milestoneId.trim()) {
@@ -734,6 +791,11 @@ export function validatePlan(plan) {
     if (!m.id || typeof m.id !== "string" || !m.id.trim()) {
       throw new InvariantViolationError("Milestone must have a non-empty string 'id'");
     }
+    if (isReservedMilestoneId(m.id)) {
+      throw new InvariantViolationError(
+        `Milestone id '${m.id}' is reserved and cannot be used as a ledger key`
+      );
+    }
     if (seenIds.has(m.id)) {
       throw new InvariantViolationError(`Duplicate milestone ID '${m.id}' in plan`);
     }
@@ -788,8 +850,12 @@ export function validatePlan(plan) {
   }
 }
 
-function normalizeMilestones(milestones) {
+function normalizeMilestones(milestones, plan = {}) {
   return milestones.map((m) => ({
+    ...([plan, m].some(item => item.high_risk || item.highRisk || item.requires_halo || item.halo_required ||
+      item.requireHalo || item.destructive || item.irreversible ||
+      [item.risk_class, item.riskClass, item.risk].some(value =>
+        ["high", "critical"].includes(String(value).trim().toLowerCase()))) ? { high_risk: true } : {}),
     id: m.id,
     title: m.title || m.id,
     objective: m.objective || "",
@@ -809,10 +875,13 @@ function normalizeMilestones(milestones) {
       : m.bounded_scope
       ? [m.bounded_scope]
       : [],
+    // Track L escalation without a plan: the worker's report set this scope.
+    ...(m.reported_scope === true ? { reported_scope: true } : {}),
     coverage: Array.isArray(m.coverage) ? deepClone(m.coverage) : [],
     verify: Array.isArray(m.verify) ? [...m.verify] : [],
     ...(m.worker_role !== undefined ? { worker_role: m.worker_role } : {}),
     ...(m.requires_shell !== undefined ? { requires_shell: Boolean(m.requires_shell) } : {}),
+    ...(m.requires_mutation !== undefined ? { requires_mutation: Boolean(m.requires_mutation) } : {}),
     ...(m.requires_substantive_code !== undefined
       ? { requires_substantive_code: Boolean(m.requires_substantive_code) }
       : {}),
@@ -833,7 +902,21 @@ function normalizeMilestones(milestones) {
  * Only LedgerKernel mutates `.ntg/ledger.json` via internal host-process Node FS APIs.
  */
 export class LedgerKernel {
-  constructor(initialPlan = null) {
+  execution_policy = null;
+  accepted_results = {};
+  accepted_files = {};
+  final_gate = null;
+  repair_queue = [];
+  repair_attempted = [];
+  repairs_used = 0;
+  pending_review = null;
+  direct_sessions = [];
+
+  get integrated() {
+    return this.execution_policy === EXECUTION_POLICY && this.milestones.length > 1;
+  }
+
+  constructor(initialPlan = null, { lightweightEscalation = false } = {}) {
     this.goal = "";
     this.constraints = [];
     this.plan_version = "v1";
@@ -860,12 +943,17 @@ export class LedgerKernel {
 
     if (initialPlan) {
       this.init(initialPlan);
+      if (lightweightEscalation) this.execution_policy = LIGHTWEIGHT_ESCALATIONS;
     }
   }
 
   static acquireLock = acquireLedgerLock;
   static verifyIntegrity = verifyLedgerIntegrity;
   static recoverStaleLock = recoverStaleLock;
+
+  get lightweightEscalation() {
+    return this.execution_policy === LIGHTWEIGHT_ESCALATIONS;
+  }
 
   init(initialPlan) {
     if (this._initialized) {
@@ -874,11 +962,12 @@ export class LedgerKernel {
       );
     }
     validatePlan(initialPlan);
+    this.execution_policy = EXECUTION_POLICY;
 
     this.goal = String(initialPlan.goal || "").trim();
     this.constraints = Array.isArray(initialPlan.constraints) ? [...initialPlan.constraints] : [];
     this.plan_version = initialPlan.plan_version !== undefined ? initialPlan.plan_version : "v1";
-    this.milestones = normalizeMilestones(initialPlan.milestones);
+    this.milestones = normalizeMilestones(initialPlan.milestones, initialPlan);
     this.current_milestone = null;
     this.completed_milestones = [];
     this.evidence = initialPlan.evidence ? { ...initialPlan.evidence } : {};
@@ -916,7 +1005,432 @@ export class LedgerKernel {
     return this;
   }
 
-  delegate(milestoneId) {
+  /**
+   * Appends one milestone with the same validation as plan initialization.
+   * Callers must not bypass validatePlan by mutating `milestones` directly.
+   */
+  appendMilestone(milestone) {
+    if (!milestone || typeof milestone !== "object" || Array.isArray(milestone)) {
+      throw new InvariantViolationError("Milestone entry must be an object");
+    }
+    if (isReservedMilestoneId(milestone.id)) {
+      throw new InvariantViolationError(
+        `Milestone id '${milestone.id}' is reserved and cannot be used as a ledger key`
+      );
+    }
+    // R11-4: validate the raw entry with the same rules init uses, then
+    // normalize. Normalizing first silently turned invalid verify/coverage/
+    // dependencies into empty arrays and let a check-free milestone complete.
+    validatePlan({
+      goal: this.goal || "Ledger",
+      milestones: [...this.milestones, milestone],
+    });
+    const normalized = normalizeMilestones([milestone], this)[0];
+    this.milestones.push(normalized);
+    return normalized;
+  }
+
+  nextMilestone() {
+    const done = this.integrated ? Object.keys(this.accepted_results) : this.completed_milestones;
+    return this.repair_queue[0] ?? this.milestones.find(m =>
+      !done.includes(m.id) && (m.dependencies ?? []).every(id => done.includes(id)))?.id ?? null;
+  }
+
+  directSession(id = this.current_milestone) {
+    return this.direct_sessions.findLast(session =>
+      session.milestone_id === id && session.plan_version === this.plan_version);
+  }
+
+  // The direct invocation currently under review, if any. An unattended
+  // candidate or an older ABANDONED/BEGUN session is not the active direct
+  // invocation and must not be charged with its failure.
+  activeDirectInvocation(id = this.current_milestone) {
+    const session = this.directSession(id);
+    const candidate = own(this._active_candidates, id);
+    if (!session || session.status !== "SUBMITTED" || !candidate) return null;
+    if (session.result_ref !== candidate.result_ref) return null;
+    if (candidate.payload?.author !== "current_conversation") return null;
+    return session;
+  }
+
+  haloInvocation(id, request, resultRef) {
+    const milestone = this.milestones.find(m => m.id === id);
+    if (!milestone || computeAcceptanceDigest(milestone.acceptance_criteria) !== request.acceptance_criteria_digest ||
+        (request.acceptance_criteria.length &&
+          computeAcceptanceDigest(request.acceptance_criteria) !== request.acceptance_criteria_digest)) return null;
+    const candidates = own(this.evidence, id)?.candidates;
+    const candidate = candidates?.findLast(candidate =>
+      candidate.milestone_id === id && candidate.plan_version === request.plan_version &&
+      (resultRef === undefined || candidate.result_ref === resultRef) &&
+      (candidate.candidate_artifact_ref ?? candidate.result_ref) === request.candidate_id_or_run_id &&
+      candidate.delivered_tree_digest === request.reviewed_diff_digest &&
+      canonicalJson(candidate.verification_evidence) === canonicalJson(request.evidence_basis));
+    if (!candidate) return null;
+    // Reload reconstructs history and active records separately. Resolve once
+    // at dispatch, then compare object identity, not the deterministic hash.
+    const active = own(this._active_candidates, id);
+    const current = candidate === candidates.at(-1) && active?.result_ref === candidate.result_ref;
+    return {
+      candidate, active: current ? active : null, session: current ? this.activeDirectInvocation(id) : null,
+      result_ref: resultRef ?? candidate.result_ref, candidate_index: candidates.indexOf(candidate),
+    };
+  }
+
+  isCurrentHaloInvocation(invocation) {
+    const id = invocation.candidate.milestone_id;
+    return Boolean(invocation.active && this.current_milestone === id &&
+      invocation.active.result_ref === invocation.result_ref &&
+      invocation.candidate.result_ref === invocation.result_ref &&
+      own(this.evidence, id)?.candidates?.at(-1) === invocation.candidate &&
+      own(this._active_candidates, id) === invocation.active && this.activeDirectInvocation(id) === invocation.session);
+  }
+
+  recordHaloFailure(invocation, status, evidence, childFailed) {
+    const { candidate, result_ref: resultRef, candidate_index, session } = invocation;
+    const id = candidate.milestone_id;
+    const history = own(this.evidence, id);
+    if (history?.candidates?.[candidate_index] !== candidate || candidate.result_ref !== resultRef) {
+      throw new InvalidTransitionError("Unknown Halo invocation");
+    }
+    const failure = { ...evidence, result_ref: resultRef, child_failed: childFailed, candidate_index,
+      ...(session ? { direct_session_index: this.direct_sessions.indexOf(session) } : {}) };
+    if (!this.isCurrentHaloInvocation(invocation)) {
+      // A late reply belongs in history but cannot end a different invocation.
+      (history.failure_evidence ??= []).push({
+        status, evidence: redactTelemetryValue(failure), escalation_needs: null, timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+    this.recordBlockedOrFailure({ milestoneId: id, status, evidence: failure, invocation });
+    if (session && childFailed) this.releaseFailedHalo(id, { resultRef, session });
+  }
+
+  #directContract(id) {
+    return canonicalJson({
+      goal: this.goal, constraints: this.constraints, decision_invariants: this.decision_invariants,
+      milestone: this.milestones.find(m => m.id === id),
+    });
+  }
+
+  beginDirect(id, baseline, requireHalo, cwd) {
+    if (this.execution_policy !== EXECUTION_POLICY || this.pending_review || id !== this.nextMilestone()) {
+      throw new InvalidTransitionError("Direct work requires the next milestone of a new durable ledger");
+    }
+    const previous = this.directSession(id);
+    if (previous && previous.contract !== this.#directContract(id)) {
+      throw new InvalidTransitionError("Direct contract changed; restore the files or approve a revised plan");
+    }
+    const contract = this.delegate(id, { cwd });
+    this.direct_sessions.push({
+      author: "current_conversation", milestone_id: id, plan_version: this.plan_version,
+      status: "BEGUN", started_at: new Date().toISOString(),
+      halo_required: Boolean(requireHalo || previous?.halo_required ||
+        this.milestones.find(m => m.id === id).high_risk),
+      contract: this.#directContract(id), baseline: previous ? previous.baseline : baseline,
+    });
+    this.next_action = `Awaiting direct submission for '${id}'`;
+    return contract;
+  }
+
+  prepareDirectSubmission(id, raiseRisk) {
+    const session = this.directSession(id);
+    if (this.execution_policy !== EXECUTION_POLICY || id !== this.current_milestone ||
+        session?.status !== "BEGUN" || session.contract !== this.#directContract(id) ||
+        !session.baseline?.scope?.files || !session.baseline?.tests?.files ||
+        typeof session.halo_required !== "boolean") {
+      throw new InvalidTransitionError("No matching direct begin under this plan and milestone");
+    }
+    if (raiseRisk) session.halo_required = true;
+    return session;
+  }
+
+  directHaloPolicy(id, candidate) {
+    const session = this.directSession(id);
+    if (!session || session.status !== "SUBMITTED" || session.result_ref !== candidate?.result_ref) {
+      if (candidate?.payload?.author === "current_conversation") {
+        throw new InvalidTransitionError("Missing author and risk binding for direct candidate");
+      }
+      return null;
+    }
+    if (candidate.is_stale || session.contract !== this.#directContract(id) || session.author !== candidate.payload.author ||
+        typeof session.halo_required !== "boolean" || session.halo_required !== candidate.payload.halo_required) {
+      throw new StaleVerdictError("Direct submission policy changed");
+    }
+    return session.halo_required;
+  }
+
+  pendingDirectHalo(reviewId, cwd) {
+    const id = this.current_milestone;
+    const session = this.directSession(id);
+    const ticket = session?.halo_ticket;
+    const candidate = own(this._active_candidates, id);
+    if (this.execution_policy !== EXECUTION_POLICY || !ticket || ticket.used ||
+        ticket.id !== reviewId || ticket.milestone_id !== id || ticket.call?.TypeName !== "strix-halo" ||
+        ticket.result_ref !== session.result_ref || !candidate || !this.directHaloPolicy(id, candidate)) {
+      throw new InvalidTransitionError("Missing, mismatched or already consumed Halo review ID");
+    }
+    if (canonicalJson(ticket.request.evidence_basis) !== canonicalJson(candidate.verification_evidence)) {
+      throw new StaleVerdictError("Halo review evidence_basis changed after request (STALE)");
+    }
+    verifyCandidateIntegrity(candidate, ticket.result_ref, {
+      expectedMilestone: id, expectedPlanVersion: this.plan_version,
+    });
+    const contract = this.buildMilestoneHandoffPacket(id);
+    const treeDigest = computeDeliveredTreeDigest(contract.bounded_scope, { cwd });
+    if (treeDigest !== candidate.delivered_tree_digest || treeDigest !== ticket.request.reviewed_diff_digest ||
+        ticket.request.plan_version !== this.plan_version) {
+      throw new StaleVerdictError("Files or plan changed after Halo request");
+    }
+    const invocation = this.haloInvocation(id, ticket.request, ticket.result_ref);
+    if (!invocation || invocation.session !== session || !this.isCurrentHaloInvocation(invocation)) {
+      throw new StaleVerdictError("Halo ticket no longer identifies the active direct invocation");
+    }
+    return { session, ticket, candidate, contract, treeDigest, invocation };
+  }
+
+  startRepair(id) {
+    const firstInRound = this.repair_attempted.length === 0;
+    if (this.repair_queue[0] !== id || this.current_milestone !== id ||
+        this.repair_attempted.includes(id) || (firstInRound && this.repairs_used >= MAX_REPAIR_ATTEMPTS)) {
+      throw new InvalidTransitionError("Unexpected or exhausted automatic repair");
+    }
+    const rejection = this.integrated ? this.final_gate : own(this.verification, id);
+    if (rejection?.verdict !== "NO-GO" || rejection.plan_version !== this.plan_version) {
+      throw new InvalidTransitionError("Repair requires current rejection");
+    }
+    // Reserve the target before dispatch. Only a fresh rejection opens another round.
+    if (firstInRound) this.repairs_used++;
+    this.repair_attempted.push(id);
+    return {
+      attempt: this.repairs_used,
+      repair_needs: rejection.repair_needs,
+      findings: rejection.findings ?? rejection.details?.findings ?? [],
+      verification_evidence: rejection.verification_evidence,
+      prior_result_ref: rejection.result_ref,
+    };
+  }
+
+  #requireHalo(id, candidate) {
+    const halo = this.isHaloReviewFresh(id, {
+      result_ref: candidate.result_ref,
+      delivered_tree_digest: candidate.delivered_tree_digest,
+      candidate_id_or_run_id: candidate.candidate_artifact_ref ?? candidate.result_ref,
+      reviewed_diff_digest: candidate.delivered_tree_digest,
+      evidence_basis: candidate.verification_evidence,
+    });
+    if (!halo.fresh || halo.review.caller !== "steamroller" ||
+        halo.review.milestone_id !== id || candidate.is_stale) {
+      throw new StaleVerdictError(`Missing fresh Halo ACCEPT for '${id}'`);
+    }
+  }
+
+  stageSingleReview(requireHalo) {
+    const id = this.current_milestone;
+    const candidate = own(this._active_candidates, id);
+    if (this.integrated || !candidate) throw new InvalidTransitionError("Missing single candidate");
+    const direct = this.directHaloPolicy(id, candidate);
+    requireHalo = requireHalo || direct === true;
+    if (requireHalo) this.#requireHalo(id, candidate);
+    if (direct !== null) this.directSession(id).halo_status = requireHalo ? "ACCEPTED" : "OMITTED";
+    this.pending_review = { milestone_id: id, result_ref: candidate.result_ref, requireHalo };
+  }
+
+  // A queue entry authorizes future edits, not pre-dispatch drift. A prior
+  // delivery in this rejection round is the only newer baseline for a retry.
+  #repairBaseline(id) {
+    if (!this.integrated || this.repair_queue[0] !== id) return null;
+    const candidate = own(this.evidence, id)?.candidates?.at(-1);
+    const delivery = candidate?.repair_delivery;
+    if (delivery && delivery.round === this._verification_history.length) {
+      verifyCandidateIntegrity(candidate, candidate.result_ref, {
+        expectedMilestone: id, expectedPlanVersion: this.plan_version,
+        expectedTreeDigest: snapshotDigest(delivery),
+      });
+      return delivery.files;
+    }
+    const scope = this.milestones.find(m => m.id === id).bounded_scope;
+    return Object.fromEntries(Object.entries(this.accepted_files).filter(([path]) => isPathInScope(path, scope)));
+  }
+
+  repairChanges(id, snapshot) {
+    const files = this.#repairBaseline(id);
+    if (!files) return [];
+    const { changed, added } = scopeChanges({ files }, snapshot);
+    return [...changed, ...added];
+  }
+
+  // A Halo receipt certifies the historical candidate, not the final product.
+  // Later milestones can legitimately edit overlapping files within their own scope.
+  #checkAccepted(cwd, editing = null, baseline = this.accepted_files) {
+    const scope = [];
+    const candidates = [];
+    for (const m of this.milestones) {
+      if (!Object.hasOwn(this.accepted_results, m.id)) {
+        if (this.repair_queue.includes(m.id)) scope.push(...m.bounded_scope);
+        continue;
+      }
+      const ref = this.accepted_results[m.id];
+      const candidate = own(this.evidence, m.id)?.candidates?.at(-1);
+      const expected = { expectedMilestone: m.id, expectedPlanVersion: this.plan_version };
+      verifyCandidateIntegrity(candidate, ref, expected);
+      verifyCandidateIntegrity(own(this.evidence, ref), ref, expected);
+      if (this.directHaloPolicy(m.id, candidate) !== false) this.#requireHalo(m.id, candidate);
+      scope.push(...m.bounded_scope);
+      candidates.push(candidate);
+    }
+    const current = cwd ? snapshotScope(scope, { cwd }) : null;
+    // An accepted deletion must not hide a path that has since become
+    // unreadable: an incomplete current fingerprint is not proof that the
+    // accepted tree is unchanged. Refuse it here so final-gate validation
+    // and global completion (including after reload) fail like the
+    // standalone delivered-tree digest does.
+    if (current?.unreadable?.length) {
+      throw new StaleVerdictError(
+        `Cannot fingerprint unreadable in-scope file(s): ${current.unreadable.join(", ")}`
+      );
+    }
+    const live = current ? current.files : null;
+    if (live) {
+      for (const path of new Set([...Object.keys(live), ...Object.keys(baseline)])) {
+        const liveDigest = hasOwn(live, path) ? live[path] : undefined;
+        const acceptedDigest = hasOwn(baseline, path) ? baseline[path] : undefined;
+        if (liveDigest !== acceptedDigest && !(editing && isPathInScope(path, editing))) {
+          throw new StaleVerdictError(`Accepted file '${path}' changed outside the active scope; restore the files or approve a revised plan`);
+        }
+      }
+    }
+    return { candidates, live };
+  }
+
+  checkRepairSiblings(id, cwd) {
+    // Only the integrated NO-GO queue has a complete snapshot of all plan
+    // scopes, including the other queued repairs and any intervening stages.
+    if (!this.integrated || this.repair_queue[0] !== id ||
+        !this.milestones.every(m => this.repair_queue.includes(m.id) ||
+          Object.hasOwn(this.accepted_results, m.id))) return false;
+    this.#checkAccepted(cwd, this.milestones.find(m => m.id === id).bounded_scope);
+    return true;
+  }
+
+  acceptMilestone({ cwd = process.cwd() } = {}) {
+    const id = this.current_milestone;
+    const candidate = own(this._active_candidates, id);
+    if (!this.integrated || !candidate || id !== this.nextMilestone()) {
+      throw new InvalidTransitionError("Expected the next active milestone candidate");
+    }
+    const scope = this.milestones.find(m => m.id === id).bounded_scope;
+    if (candidate.delivered_tree_digest !== computeDeliveredTreeDigest(scope, { cwd })) {
+      throw new StaleVerdictError("Candidate changed during Halo review");
+    }
+    setOwn(this.accepted_results, id, candidate.result_ref);
+    try {
+      this.accepted_files = this.#checkAccepted(cwd, scope).live;
+    } catch (err) {
+      delete this.accepted_results[id];
+      throw err;
+    }
+    const direct = this.directHaloPolicy(id, candidate);
+    if (direct !== null) this.directSession(id).halo_status = direct ? "ACCEPTED" : "OMITTED";
+    delete this._active_candidates[id];
+    this.current_milestone = null;
+    if (this.repair_queue[0] === id) {
+      this.repair_queue.shift();
+      if (!this.repair_queue.length) {
+        this.repair_attempted = [];
+        this.final_gate = null;
+      }
+    }
+    this.next_action = this.nextMilestone()
+      ? `Staged '${id}'; ready for '${this.nextMilestone()}'`
+      : "All milestones staged; awaiting integrated Zen review";
+  }
+
+  finalGateRequest(cwd = process.cwd()) {
+    if (!this.integrated || this.current_milestone !== null || this.nextMilestone() ||
+        this.blockers.length || this.repair_queue.length) {
+      throw new InvalidTransitionError("Integrated review requires all milestones staged and no blockers");
+    }
+    const { candidates } = this.#checkAccepted(cwd);
+    if (candidates.length !== this.milestones.length) {
+      throw new InvalidTransitionError("Missing milestone acceptance");
+    }
+    const contract = {
+      goal: this.goal, constraints: this.constraints, decision_invariants: this.decision_invariants,
+      milestones: this.milestones,
+      bounded_scope: [...new Set(this.milestones.flatMap(m => m.bounded_scope))],
+      acceptance_criteria: this.milestones.flatMap(m =>
+        m.acceptance_criteria.map(criterion => `[${m.id}] ${criterion}`)),
+    };
+    const binding = {
+      milestone_id: "@final", plan_version: this.plan_version, contract,
+      accepted_results: this.accepted_results,
+      ...(candidates.some(candidate => candidate.payload.author === "current_conversation") ? {
+        milestone_reviews: candidates.map(candidate => ({
+          milestone_id: candidate.milestone_id,
+          author: candidate.payload.author ?? candidate.payload.worker_role,
+          halo_status: this.directHaloPolicy(candidate.milestone_id, candidate) === false ? "OMITTED" : "ACCEPTED",
+        })),
+      } : {}),
+      delivered_tree_digest: `sha256:${createHash("sha256").update(canonicalJson(this.accepted_files)).digest("hex")}`,
+    };
+    return deepFreeze(deepClone({
+      ...binding, result_ref: generateResultRef(binding), candidates, halo_reviews: this.halo_reviews,
+    }));
+  }
+
+  recordFinalGate(verdict, cwd) {
+    if (this.final_gate) throw new InvalidTransitionError("Final gate already decided");
+    const request = this.finalGateRequest(cwd);
+    verdict = this.#validateFinalGate(verdict, request);
+    const rejected = verdict.verdict === "NO-GO";
+    const targets = rejected ? verdict.repair_milestones ??
+      verdict.findings?.map(f => f?.milestone_id).filter(Boolean) ?? [] : [];
+    if (!Array.isArray(targets) || targets.some(id => !Object.hasOwn(this.accepted_results, id))) {
+      throw new InvalidTransitionError("Invalid final gate repair targets");
+    }
+    this.final_gate = deepFreeze(deepClone({
+      ...verdict, delivered_tree_digest: request.delivered_tree_digest,
+      accepted_results: this.accepted_results, timestamp: new Date().toISOString(), is_stale: false,
+    }));
+    this._verification_history.push(this.final_gate);
+    if (rejected) {
+      // Keep repair order topological even for numeric IDs or reversed findings.
+      const pending = new Set(targets);
+      while (pending.size) {
+        const next = this.milestones.find(m =>
+          pending.has(m.id) && m.dependencies.every(id => !pending.has(id)));
+        this.repair_queue.push(next.id);
+        pending.delete(next.id);
+      }
+      for (const id of this.repair_queue) {
+        delete this.accepted_results[id];
+        if (hasOwn(this.halo_reviews, id)) {
+          setOwn(this.halo_reviews, id, { ...this.halo_reviews[id], is_stale: true });
+        }
+      }
+      this.next_action = "Integrated Zen NO-GO: repair or replan required";
+    } else {
+      this.completed_milestones = this.milestones.map(m => m.id);
+      this.next_action = "Integrated Zen GO; ready to declare global completion";
+    }
+    return this.final_gate;
+  }
+
+  #validateFinalGate(verdict, request) {
+    verdict = zenReceipt(verdict, InvalidTransitionError, StaleVerdictError, {
+      ...zenIdentity(request.milestone_id, request.contract.acceptance_criteria, request),
+      milestone_id: request.milestone_id,
+      accepted_results: request.accepted_results, accepted_files: this.accepted_files,
+    });
+    validateZenVerdictPacket(verdict, {
+      expectedMilestone: request.milestone_id, expectedPlanVersion: request.plan_version,
+      expectedResultRef: request.result_ref, expectedCriteria: request.contract.acceptance_criteria,
+      candidateTreeDigest: request.delivered_tree_digest,
+    });
+    return verdict;
+  }
+
+  delegate(milestoneId, { cwd = process.cwd() } = {}) {
     if (!milestoneId || typeof milestoneId !== "string") {
       throw new InvalidTransitionError("milestoneId must be a non-empty string");
     }
@@ -932,8 +1446,23 @@ export class LedgerKernel {
     if (this.completed_milestones.includes(milestoneId)) {
       throw new InvalidTransitionError(`Milestone '${milestoneId}' is already completed`);
     }
+    if (this.integrated) {
+      if (this.nextMilestone() !== milestoneId) {
+        throw new InvalidTransitionError(`Milestone '${milestoneId}' is out of order`);
+      }
+      const repair = this.#repairBaseline(milestoneId);
+      // No editing exemption at dispatch. Replace just this target's part of
+      // the accepted snapshot, including deletions, with its last delivery.
+      const baseline = repair ? {
+        ...Object.fromEntries(Object.entries(this.accepted_files)
+          .filter(([path]) => !isPathInScope(path, milestone.bounded_scope))),
+        ...repair,
+      } : this.accepted_files;
+      this.#checkAccepted(cwd, null, baseline);
+    }
     const dependencies = milestone.dependencies || [];
-    const unmet = dependencies.filter((dep) => !this.completed_milestones.includes(dep));
+    const unmet = dependencies.filter((dep) => this.integrated
+      ? !Object.hasOwn(this.accepted_results, dep) : !this.completed_milestones.includes(dep));
     if (unmet.length > 0) {
       throw new InvalidTransitionError(
         `Cannot delegate milestone '${milestoneId}': unmet dependencies [${unmet.join(", ")}]`
@@ -941,7 +1470,7 @@ export class LedgerKernel {
     }
 
     this.current_milestone = milestoneId;
-    this.next_action = `Executing milestone '${milestoneId}' via Bulldozer`;
+    this.next_action = `Executing milestone '${milestoneId}'${this.execution_policy ? "" : " via Bulldozer"}`;
     return this.buildMilestoneHandoffPacket(milestoneId);
   }
 
@@ -967,13 +1496,13 @@ export class LedgerKernel {
 
   getRelevantEvidence(milestoneId) {
     const targets = [];
-    if (this.evidence[milestoneId]) {
+    if (hasOwn(this.evidence, milestoneId)) {
       targets.push({ mId: milestoneId, entry: this.evidence[milestoneId] });
     }
     const milestone = this.milestones.find((m) => m.id === milestoneId);
     if (milestone && milestone.dependencies) {
       for (const dep of milestone.dependencies) {
-        if (this.evidence[dep] && !targets.some((t) => t.mId === dep)) {
+        if (hasOwn(this.evidence, dep) && !targets.some((t) => t.mId === dep)) {
           targets.push({ mId: dep, entry: this.evidence[dep] });
         }
       }
@@ -995,7 +1524,7 @@ export class LedgerKernel {
         projected.failure_evidence = entry.failure_evidence.slice(-MAX_RELEVANT_FAILURES);
       }
 
-      const repairNeeds = this.verification[mId]?.repair_needs ?? entry.repair_needs;
+      const repairNeeds = own(this.verification, mId)?.repair_needs ?? entry.repair_needs;
       if (repairNeeds !== undefined && repairNeeds !== null) {
         projected.repair_needs = repairNeeds;
       }
@@ -1269,6 +1798,11 @@ export class LedgerKernel {
     if (!candidatePacket || typeof candidatePacket !== "object" || Array.isArray(candidatePacket)) {
       throw new InvalidTransitionError("Candidate packet must be an object");
     }
+    // Callers prepare feedback before review. Never rewrite a packet here:
+    // supplied references and receipts may already bind its original bytes.
+    if (confidential(candidatePacket, opts)) {
+      throw new InvalidTransitionError("Confidential candidate requires fresh evidence");
+    }
 
     if (this.current_milestone === null) {
       throw new InvalidTransitionError("No active milestone to receive candidate for");
@@ -1283,13 +1817,37 @@ export class LedgerKernel {
     });
 
     const clonedPacket = deepClone(normalizeCandidateArtifactRef(candidatePacket));
+    const direct = this.directSession();
+    if (direct?.status === "BEGUN") {
+      if (!opts.direct || !opts.cwd) throw new InvalidTransitionError("Direct work requires submit");
+      this.prepareDirectSubmission(this.current_milestone, false);
+      clonedPacket.author = direct.author;
+      clonedPacket.halo_required = direct.halo_required;
+    } else if (opts.direct || candidatePacket.author === "current_conversation") {
+      throw new InvalidTransitionError("Direct author requires a matching begin");
+    }
     const effectiveArtifactRef = clonedPacket.candidate_artifact_ref;
 
     // #201 A3: code-computed delivered_tree_digest binding
     let computedTreeDigest = opts.deliveredTreeDigest ?? clonedPacket.delivered_tree_digest;
+    const repair = this.integrated && this.repair_queue[0] === this.current_milestone;
+    if (repair && !opts.cwd) throw new InvalidTransitionError("Repair delivery requires a workspace");
+    let repairDelivery;
     if (opts.cwd) {
       const milestone = this.milestones.find((m) => m.id === this.current_milestone);
-      const scopeDigest = computeDeliveredTreeDigest(milestone?.bounded_scope ?? [], { cwd: opts.cwd });
+      const snapshot = snapshotScope(milestone.bounded_scope, { cwd: opts.cwd });
+      const scopeDigest = snapshotDigest(snapshot);
+      if (repair) {
+        const reported = new Set([clonedPacket.changes_made].flat().map(entry => {
+          const path = typeof entry === "string" ? entry : entry?.file ?? entry?.path ?? entry?.filename;
+          return typeof path === "string" ? path.replace(/^\.\//, "") : null;
+        }));
+        const missing = this.repairChanges(milestone.id, snapshot).filter(path => !reported.has(path));
+        if (missing.length) {
+          throw new InvalidTransitionError(`Unreported repair change(s) missing from changes_made: ${missing.join(", ")}`);
+        }
+        repairDelivery = { round: this._verification_history.length, files: snapshot.files };
+      }
       if (
         opts.deliveredTreeDigest !== undefined &&
         opts.deliveredTreeDigest !== null &&
@@ -1326,7 +1884,7 @@ export class LedgerKernel {
     clonedPacket.result_ref = computedRef;
 
     const canonicalPayload = canonicalJson(clonedPacket);
-    if (this._known_candidates_by_ref[computedRef]) {
+    if (hasOwn(this._known_candidates_by_ref, computedRef)) {
       const existing = this._known_candidates_by_ref[computedRef];
       if (existing.canonicalPayload !== canonicalPayload) {
         throw new RefRebindingError(
@@ -1338,6 +1896,7 @@ export class LedgerKernel {
     const payload = deepFreeze(deepClone(clonedPacket));
 
     const candidateRecord = deepFreeze({
+      ...(repairDelivery ? { repair_delivery: repairDelivery } : {}),
       milestone_id: this.current_milestone,
       plan_version: this.plan_version,
       result_ref: computedRef,
@@ -1365,13 +1924,13 @@ export class LedgerKernel {
       payload,
     });
 
-    if (!this.evidence[this.current_milestone]) {
-      this.evidence[this.current_milestone] = { candidates: [] };
+    if (!hasOwn(this.evidence, this.current_milestone)) {
+      setOwn(this.evidence, this.current_milestone, { candidates: [] });
     } else if (Array.isArray(this.evidence[this.current_milestone])) {
-      this.evidence[this.current_milestone] = {
+      setOwn(this.evidence, this.current_milestone, {
         records: this.evidence[this.current_milestone],
         candidates: [],
-      };
+      });
     }
 
     this.evidence[this.current_milestone].active_candidate = candidateRecord;
@@ -1379,14 +1938,21 @@ export class LedgerKernel {
       this.evidence[this.current_milestone].candidates || [];
     this.evidence[this.current_milestone].candidates.push(candidateRecord);
 
-    this.evidence[computedRef] = candidateRecord;
-    this._active_candidates[this.current_milestone] = candidateRecord;
-    this._known_candidates_by_ref[computedRef] = {
+    setOwn(this.evidence, computedRef, candidateRecord);
+    setOwn(this._active_candidates, this.current_milestone, candidateRecord);
+    if (opts.direct) {
+      direct.status = "SUBMITTED";
+      direct.result_ref = computedRef;
+      direct.submitted_at = candidateRecord.timestamp;
+    }
+    setOwn(this._known_candidates_by_ref, computedRef, {
       record: candidateRecord,
       canonicalPayload,
-    };
+    });
 
-    this.next_action = `Awaiting Zen review for milestone '${this.current_milestone}' (result_ref: ${computedRef})`;
+    this.next_action = opts.direct ? `Checking direct submission for '${this.current_milestone}'`
+      : this.integrated ? `Awaiting Halo review for '${this.current_milestone}'`
+      : `Awaiting Zen review for milestone '${this.current_milestone}' (result_ref: ${computedRef})`;
 
     return {
       result_ref: computedRef,
@@ -1400,6 +1966,10 @@ export class LedgerKernel {
     const blockers = opts.blockers;
     const escalationNeeds = opts.escalationNeeds || opts.escalation_needs || null;
     const evidence = opts.evidence;
+
+    if (opts.invocation && !this.isCurrentHaloInvocation(opts.invocation)) {
+      throw new StaleVerdictError("Stale Halo failure for a replaced invocation");
+    }
 
     if (this.current_milestone === null) {
       throw new InvalidTransitionError("No active milestone to record blocked or failure for");
@@ -1441,8 +2011,8 @@ export class LedgerKernel {
     }
 
     if (evidence) {
-      if (!this.evidence[activeMilestone]) {
-        this.evidence[activeMilestone] = {};
+      if (!hasOwn(this.evidence, activeMilestone)) {
+        setOwn(this.evidence, activeMilestone, {});
       }
       if (!this.evidence[activeMilestone].failure_evidence) {
         this.evidence[activeMilestone].failure_evidence = [];
@@ -1464,6 +2034,8 @@ export class LedgerKernel {
       });
     }
 
+    const session = this.directSession(activeMilestone);
+    if (session?.status === "BEGUN") session.status = "ABANDONED";
     delete this._active_candidates[activeMilestone];
     this.current_milestone = null;
     this.next_action = `Milestone '${activeMilestone}' ended with status '${status}'. Escalation or repair required.`;
@@ -1476,6 +2048,22 @@ export class LedgerKernel {
   }
 
   /**
+   * Release a direct session whose Halo review failed. The session stays
+   * ABANDONED for begin/resume, while failed_halo tells the unattended runner
+   * that the direct author must handle the retry rather than taking over.
+   */
+  releaseFailedHalo(milestoneId = this.current_milestone, { resultRef = null, session: dispatched } = {}) {
+    const session = this.directSession(milestoneId);
+    // Only the direct review invocation that actually failed may be charged.
+    // An unattended candidate must never mark an older direct session.
+    if (!session || session.status !== "SUBMITTED") return;
+    if (dispatched !== undefined && dispatched !== session) return;
+    if (resultRef !== null && session.result_ref !== resultRef) return;
+    session.status = "ABANDONED";
+    session.failed_halo = true;
+  }
+
+  /**
    * Tracks orchestration-level milestone recovery retries against LedgerKernel's
    * hard safety cap (separate from per-turn tool/read count limits).
    */
@@ -1483,13 +2071,15 @@ export class LedgerKernel {
     if (!milestoneId || typeof milestoneId !== "string") {
       throw new InvalidTransitionError("milestoneId must be a non-empty string");
     }
-    const count = (this.recovery_attempts[milestoneId] ?? 0) + 1;
+    const count = ((hasOwn(this.recovery_attempts, milestoneId)
+      ? this.recovery_attempts[milestoneId]
+      : 0) ?? 0) + 1;
     if (count > this.max_recovery_retries) {
       throw new InvariantViolationError(
         `Recovery safety cap (${this.max_recovery_retries}) exceeded for milestone '${milestoneId}'`
       );
     }
-    this.recovery_attempts[milestoneId] = count;
+    setOwn(this.recovery_attempts, milestoneId, count);
     return { milestone_id: milestoneId, attempt: count, max_recovery_retries: this.max_recovery_retries };
   }
 
@@ -1646,42 +2236,72 @@ export class LedgerKernel {
    * strictly separated from `this.verification` (Zen summative verdicts).
    * Halo ACCEPT never promotes a Track S/M milestone or satisfies declareGlobalCompletion.
    */
-  recordHaloReview(reviewPacket) {
+  recordHaloReview(reviewPacket, { resultRef } = {}) {
     if (!reviewPacket || typeof reviewPacket !== "object" || Array.isArray(reviewPacket)) {
       throw new InvalidTransitionError("Halo review packet must be an object");
     }
-    const caller = typeof reviewPacket.caller === "string" ? reviewPacket.caller.trim().toLowerCase() : "";
-    if (!HALO_ALLOWED_CALLERS.includes(caller)) {
+    const active = own(this._active_candidates, this.current_milestone);
+    if (resultRef !== undefined && resultRef !== active?.result_ref) {
+      throw new InvalidTransitionError("Halo request does not match the active candidate");
+    }
+    const activeMilestone = active && this.milestones.find(m => m.id === active.milestone_id);
+    const expected = {
+      ...(this.execution_policy ? { caller: "steamroller" } : {}),
+      ...(active ? {
+        milestone_id: active.milestone_id, run_id: active.milestone_id, result_ref: active.result_ref,
+        ...(this.lightweightEscalation ? { candidate_id_or_run_id: active.milestone_id } : {}),
+        delivered_tree_digest: active.delivered_tree_digest,
+        acceptance_criteria_digest: computeAcceptanceDigest(activeMilestone.acceptance_criteria),
+      } : {}),
+      ...(active && (this.execution_policy || active.delivered_tree_digest) && !this.lightweightEscalation ? {
+        candidate_id_or_run_id: active.candidate_artifact_ref ?? active.result_ref,
+        reviewed_diff_digest: active.delivered_tree_digest,
+        evidence_basis: active.verification_evidence,
+      } : {}),
+    };
+    const decision = decideReceiptOutcome(reviewPacket, { expected });
+    if (!decision.valid) {
+      throw new InvalidTransitionError(`Invalid Halo review binding: ${decision.reason}`);
+    }
+    const receipt = decision.packet;
+    if (decision.echoed && !active) {
+      throw new InvalidTransitionError("Halo echo requires an active candidate");
+    }
+    if (active && !receipt.milestone_id) {
+      throw new InvalidTransitionError("Active Halo review requires milestone_id");
+    }
+    const caller = typeof receipt.caller === "string" ? receipt.caller.trim().toLowerCase() : "";
+    if (!HALO_ALLOWED_CALLERS.includes(caller) || (this.execution_policy && caller !== "steamroller")) {
       throw new InvalidTransitionError(
-        `Strix Halo caller '${reviewPacket.caller}' is not permitted; allowed: ${HALO_ALLOWED_CALLERS.join(", ")}`
+        `Strix Halo caller '${receipt.caller}' is not permitted; allowed: ${HALO_ALLOWED_CALLERS.join(", ")}`
       );
     }
-    const key = reviewPacket.milestone_id ?? reviewPacket.candidate_id_or_run_id;
+    const key = receipt.milestone_id ?? receipt.candidate_id_or_run_id;
     if (!key || typeof key !== "string" || !key.trim()) {
       throw new InvalidTransitionError("Halo review requires milestone_id or candidate_id_or_run_id");
     }
     if (
-      reviewPacket.plan_version === undefined ||
-      reviewPacket.plan_version === null ||
-      String(reviewPacket.plan_version).trim() === ""
+      receipt.plan_version === undefined ||
+      receipt.plan_version === null ||
+      String(receipt.plan_version).trim() === ""
     ) {
       throw new InvalidTransitionError(
         "Invalid Halo review binding: Halo review missing required binding field 'plan_version'"
       );
     }
-    const planVersion = reviewPacket.plan_version;
+    const planVersion = receipt.plan_version;
     if (planVersion !== this.plan_version) {
       throw new StaleVerdictError(
         `Halo review plan_version '${planVersion}' does not match current ledger plan_version '${this.plan_version}'`
       );
     }
 
-    const milestone = this.milestones.find((m) => m.id === key);
-    const expectedCriteriaDigest = milestone
-      ? computeAcceptanceDigest(milestone.acceptance_criteria)
-      : undefined;
+    const milestone = activeMilestone ?? this.milestones.find((m) => m.id === key);
+    const expectedCriteriaDigest = expected.acceptance_criteria_digest ??
+      (milestone ? computeAcceptanceDigest(milestone.acceptance_criteria) : undefined);
 
-    const bindingCheck = validateHaloReviewBinding(reviewPacket, {
+    const bindingCheck = validateHaloReviewBinding(receipt, {
+      ...expected,
       plan_version: this.plan_version,
       ...(expectedCriteriaDigest !== undefined
         ? { acceptance_criteria_digest: expectedCriteriaDigest }
@@ -1693,20 +2313,25 @@ export class LedgerKernel {
 
     const record = Object.freeze({
       key,
-      milestone_id: reviewPacket.milestone_id ?? null,
+      milestone_id: receipt.milestone_id ?? null,
+      ...(hasOwn(receipt, "run_id") ? { run_id: receipt.run_id } : {}),
+      ...(hasOwn(receipt, "result_ref") ? { result_ref: receipt.result_ref } : {}),
+      ...(hasOwn(receipt, "delivered_tree_digest") ? { delivered_tree_digest: receipt.delivered_tree_digest } : {}),
       caller,
-      candidate_id_or_run_id: reviewPacket.candidate_id_or_run_id,
-      reviewed_diff_digest: reviewPacket.reviewed_diff_digest,
-      acceptance_criteria_digest: reviewPacket.acceptance_criteria_digest,
+      candidate_id_or_run_id: receipt.candidate_id_or_run_id,
+      reviewed_diff_digest: receipt.reviewed_diff_digest,
+      acceptance_criteria_digest: receipt.acceptance_criteria_digest,
       plan_version: planVersion,
-      evidence_basis: deepClone(reviewPacket.evidence_basis),
-      verdict: reviewPacket.verdict,
-      findings: Array.isArray(reviewPacket.findings) ? deepClone(reviewPacket.findings) : [],
+      evidence_basis: deepClone(receipt.evidence_basis),
+      ...(receipt.reviewer_observations !== undefined
+        ? { reviewer_observations: deepClone(receipt.reviewer_observations) } : {}),
+      verdict: receipt.verdict,
+      findings: Array.isArray(receipt.findings) ? deepClone(receipt.findings) : [],
       is_stale: false,
-      timestamp: reviewPacket.timestamp || new Date().toISOString(),
+      timestamp: receipt.timestamp || new Date().toISOString(),
     });
 
-    this.halo_reviews[key] = record;
+    setOwn(this.halo_reviews, key, record);
     this._halo_review_history.push(record);
     return record;
   }
@@ -1717,12 +2342,16 @@ export class LedgerKernel {
    * Marks stale reviews as `is_stale: true` when drift is observed.
    */
   isHaloReviewFresh(key, currentBinding = {}) {
-    const existing = this.halo_reviews?.[key];
+    const existing = own(this.halo_reviews, key);
     if (!existing) {
       return { fresh: false, reason: `No Halo review recorded for '${key}'` };
     }
     const milestone = this.milestones.find((m) => m.id === key);
     const expected = {
+      milestone_id: key,
+      run_id: key,
+      result_ref: currentBinding.result_ref,
+      delivered_tree_digest: currentBinding.delivered_tree_digest,
       candidate_id_or_run_id: currentBinding.candidate_id_or_run_id ?? existing.candidate_id_or_run_id,
       reviewed_diff_digest: currentBinding.reviewed_diff_digest,
       acceptance_criteria_digest:
@@ -1734,7 +2363,7 @@ export class LedgerKernel {
     const check = validateHaloReviewBinding(existing, expected);
     if (!check.valid) {
       if (!existing.is_stale) {
-        this.halo_reviews[key] = Object.freeze({ ...existing, is_stale: true });
+        setOwn(this.halo_reviews, key, Object.freeze({ ...existing, is_stale: true }));
       }
       return { fresh: false, reason: check.reason, review: this.halo_reviews[key] };
     }
@@ -1750,7 +2379,7 @@ export class LedgerKernel {
     }
     for (const k of Object.keys(this.halo_reviews)) {
       if (this.halo_reviews[k]) {
-        this.halo_reviews[k] = Object.freeze({ ...this.halo_reviews[k], is_stale: true });
+        setOwn(this.halo_reviews, k, Object.freeze({ ...this.halo_reviews[k], is_stale: true }));
       }
     }
     this._halo_review_history = this._halo_review_history.map((r) =>
@@ -1759,7 +2388,23 @@ export class LedgerKernel {
     return { invalidated: true };
   }
 
+  // A rejected model binding invalidates any earlier authorization. Preserve
+  // the stale indication without adding the rejected receipt to review history.
+  invalidateHaloBinding(id) {
+    if (id !== this.current_milestone || !own(this._active_candidates, id)) return;
+    const prior = own(this.halo_reviews, id);
+    setOwn(this.halo_reviews, id, Object.freeze({ ...prior, key: id, is_stale: true }));
+  }
+
+  #candidateZenReceipt(packet) {
+    const id = this.current_milestone;
+    const criteria = this.milestones.find(m => m.id === id)?.acceptance_criteria;
+    return zenReceipt(packet, InvalidTransitionError, StaleVerdictError,
+      zenIdentity(id, criteria, own(this._active_candidates, id), this.lightweightEscalation, own(this.halo_reviews, id)));
+  }
+
   recordZenNoGo(verdictPacket) {
+    if (this.integrated) throw new InvalidTransitionError("Use the integrated final gate");
     if (!verdictPacket || typeof verdictPacket !== "object" || Array.isArray(verdictPacket)) {
       throw new InvalidTransitionError("Verdict packet must be an object");
     }
@@ -1768,6 +2413,7 @@ export class LedgerKernel {
       throw new InvalidTransitionError("No active milestone for Zen verdict");
     }
 
+    verdictPacket = this.#candidateZenReceipt(verdictPacket);
     const milestoneId = verdictPacket.milestone_id ?? verdictPacket.milestoneId;
     if (typeof milestoneId !== "string" || !milestoneId.trim()) {
       throw new InvalidTransitionError("Zen verdict milestone_id must be a non-empty string");
@@ -1788,7 +2434,7 @@ export class LedgerKernel {
       );
     }
 
-    const activeCandidate = this._active_candidates[this.current_milestone];
+    const activeCandidate = own(this._active_candidates, this.current_milestone);
     if (!activeCandidate) {
       throw new InvalidTransitionError(
         `No active candidate received for milestone '${this.current_milestone}'`
@@ -1831,7 +2477,15 @@ export class LedgerKernel {
       details: Object.freeze({ ...verdictPacket }),
     });
 
-    this.verification[milestoneId] = verificationRecord;
+    setOwn(this.verification, milestoneId, verificationRecord);
+    if (this.execution_policy) {
+      this.pending_review = null;
+      this.repair_queue = [milestoneId];
+      this.repair_attempted = [];
+      if (hasOwn(this.halo_reviews, milestoneId)) {
+        setOwn(this.halo_reviews, milestoneId, { ...this.halo_reviews[milestoneId], is_stale: true });
+      }
+    }
     this._verification_history.push(verificationRecord);
 
     delete this._active_candidates[milestoneId];
@@ -1842,6 +2496,7 @@ export class LedgerKernel {
   }
 
   recordZenGo(verdictPacket, opts = {}) {
+    if (this.integrated) throw new InvalidTransitionError("Use the integrated final gate");
     if (!verdictPacket || typeof verdictPacket !== "object" || Array.isArray(verdictPacket)) {
       throw new InvalidTransitionError("Verdict packet must be an object");
     }
@@ -1850,9 +2505,10 @@ export class LedgerKernel {
       throw new InvalidTransitionError("No active milestone for Zen verdict");
     }
 
-    const activeCandidate = this._active_candidates[this.current_milestone];
+    const activeCandidate = own(this._active_candidates, this.current_milestone);
     const milestone = this.milestones.find((m) => m.id === this.current_milestone);
 
+    verdictPacket = this.#candidateZenReceipt(verdictPacket);
     validateZenVerdictPacket(verdictPacket, {
       expectedMilestone: this.current_milestone,
       expectedPlanVersion: this.plan_version,
@@ -1876,11 +2532,15 @@ export class LedgerKernel {
     const milestoneId = this.current_milestone;
     const resultRef = activeCandidate.result_ref;
 
+    const requireHalo = this.execution_policy && (this.pending_review?.requireHalo ||
+      (this.directHaloPolicy(milestoneId, activeCandidate) ?? (this.track === "M" || this.repair_queue.length > 0)));
+    if (requireHalo) this.#requireHalo(milestoneId, activeCandidate);
     const verificationRecord = Object.freeze({
       milestone_id: milestoneId,
       plan_version: this.plan_version,
       result_ref: resultRef,
       verdict: "GO",
+      ...(requireHalo ? { halo_required: true } : {}),
       verification_evidence: Array.isArray(verdictPacket.verification_evidence)
         ? [...verdictPacket.verification_evidence]
         : [verdictPacket.verification_evidence],
@@ -1893,7 +2553,10 @@ export class LedgerKernel {
       details: Object.freeze({ ...verdictPacket }),
     });
 
-    this.verification[milestoneId] = verificationRecord;
+    setOwn(this.verification, milestoneId, verificationRecord);
+    this.pending_review = null;
+    this.repair_queue = [];
+    this.repair_attempted = [];
     this._verification_history.push(verificationRecord);
 
     if (!this.completed_milestones.includes(milestoneId)) {
@@ -1926,7 +2589,7 @@ export class LedgerKernel {
     let selected = null;
     for (const id of ids) {
       if (this.completed_milestones.includes(id)) continue;
-      const candidates = this.evidence[id]?.candidates;
+      const candidates = own(this.evidence, id)?.candidates;
       if (!Array.isArray(candidates) || candidates.length === 0) continue;
       const last = candidates[candidates.length - 1];
       if (!last || typeof last !== "object" || last.plan_version !== this.plan_version) continue;
@@ -1957,15 +2620,15 @@ export class LedgerKernel {
         is_stale: true,
         stale_reason: "delivered_tree_digest_mismatch",
       });
-      const candList = this.evidence[selected.id]?.candidates;
+      const candList = own(this.evidence, selected.id)?.candidates;
       if (Array.isArray(candList) && candList.length > 0) {
         const idx = candList.lastIndexOf(candidate);
         if (idx !== -1) candList[idx] = staleCandidate;
       }
-      if (candidate.result_ref && this.evidence[candidate.result_ref]) {
-        this.evidence[candidate.result_ref] = staleCandidate;
+      if (candidate.result_ref && hasOwn(this.evidence, candidate.result_ref)) {
+        setOwn(this.evidence, candidate.result_ref, staleCandidate);
       }
-      if (this.evidence[selected.id] && "active_candidate" in this.evidence[selected.id]) {
+      if (hasOwn(this.evidence, selected.id) && "active_candidate" in this.evidence[selected.id]) {
         delete this.evidence[selected.id].active_candidate;
       }
       delete this._active_candidates[selected.id];
@@ -1976,7 +2639,7 @@ export class LedgerKernel {
       );
     }
 
-    this._active_candidates[selected.id] = candidate;
+    setOwn(this._active_candidates, selected.id, candidate);
     this.current_milestone = selected.id;
     this.next_action = `Zen review retry opened for milestone '${selected.id}' (result_ref: ${candidate.result_ref})`;
     return {
@@ -2035,12 +2698,20 @@ export class LedgerKernel {
   }
 
   #invalidatePriorVersionState() {
+    if (this.lightweightEscalation) this.execution_policy = EXECUTION_POLICY;
+    this.pending_review = null;
+    this.accepted_results = {};
+    this.accepted_files = {};
+    this.final_gate = null;
+    this.repair_queue = [];
+    this.repair_attempted = [];
+    this.repairs_used = 0;
     for (const milestoneId of Object.keys(this.verification)) {
       if (this.verification[milestoneId]) {
-        this.verification[milestoneId] = Object.freeze({
+        setOwn(this.verification, milestoneId, Object.freeze({
           ...this.verification[milestoneId],
           is_stale: true,
-        });
+        }));
       }
     }
     this._verification_history = this._verification_history.map((rec) =>
@@ -2059,7 +2730,7 @@ export class LedgerKernel {
 
     // #201 A1: separate active candidates from prior plan_version evidence
     for (const key of Object.keys(this.evidence)) {
-      const entry = this.evidence[key];
+      const entry = own(this.evidence, key);
       if (entry && typeof entry === "object" && !Array.isArray(entry) && "active_candidate" in entry) {
         delete entry.active_candidate;
       }
@@ -2105,7 +2776,7 @@ export class LedgerKernel {
 
     this.plan_version = this.#resolveNextVersion(newPlanData.plan_version);
     this.#invalidatePriorVersionState();
-    this.milestones = normalizeMilestones(newPlanData.milestones);
+    this.milestones = normalizeMilestones(newPlanData.milestones, newPlanData);
     if (newPlanData.constraints) {
       this.constraints = Array.isArray(newPlanData.constraints) ? [...newPlanData.constraints] : [];
     }
@@ -2139,7 +2810,7 @@ export class LedgerKernel {
 
     this.plan_version = this.#resolveNextVersion(newPlanData.plan_version);
     this.#invalidatePriorVersionState();
-    this.milestones = normalizeMilestones(newPlanData.milestones);
+    this.milestones = normalizeMilestones(newPlanData.milestones, newPlanData);
 
     if (newPlanData.decision_invariants) {
       this.decision_invariants = Array.isArray(newPlanData.decision_invariants)
@@ -2216,7 +2887,7 @@ export class LedgerKernel {
     return resolutionRecord;
   }
 
-  declareGlobalCompletion() {
+  declareGlobalCompletion({ cwd = process.cwd() } = {}) {
     if (this.current_milestone !== null) {
       throw new InvariantViolationError(
         `Cannot declare global completion: milestone '${this.current_milestone}' is still active`
@@ -2233,6 +2904,12 @@ export class LedgerKernel {
       throw new InvariantViolationError("Cannot declare global completion: plan contains no milestones");
     }
 
+    if (this.integrated) {
+      if (this.final_gate?.verdict !== "GO") {
+        throw new InvariantViolationError("Global completion requires integrated Zen GO");
+      }
+      this.#validateFinalGate(this.final_gate, this.finalGateRequest(cwd));
+    }
     for (const milestone of this.milestones) {
       if (!this.completed_milestones.includes(milestone.id)) {
         throw new InvariantViolationError(
@@ -2240,7 +2917,8 @@ export class LedgerKernel {
         );
       }
 
-      const ver = this.verification[milestone.id];
+      if (this.integrated) continue;
+      const ver = own(this.verification, milestone.id);
       if (!ver) {
         throw new InvariantViolationError(
           `Cannot declare global completion: milestone '${milestone.id}' lacks a verification record`
@@ -2258,11 +2936,29 @@ export class LedgerKernel {
           `Cannot declare global completion: milestone '${milestone.id}' has stale verification record`
         );
       }
+      validateZenGoSemantics(ver, { expectedMilestone: milestone.id, expectedPlanVersion: this.plan_version,
+        identity: zenIdentity(milestone.id, milestone.acceptance_criteria, own(this.evidence, ver.result_ref),
+          this.lightweightEscalation, own(this.halo_reviews, milestone.id)) });
 
       if (ver.plan_version !== this.plan_version) {
         throw new InvariantViolationError(
           `Cannot declare global completion: milestone '${milestone.id}' verification plan_version '${ver.plan_version}' does not match current plan_version '${this.plan_version}'`
         );
+      }
+      if (this.execution_policy && ver.delivered_tree_digest !==
+          computeDeliveredTreeDigest(milestone.bounded_scope, { cwd })) {
+        throw new StaleVerdictError("Final Zen GO does not match current files");
+      }
+      if (this.execution_policy) {
+        const candidate = own(this.evidence, ver.result_ref);
+        verifyCandidateIntegrity(candidate, ver.result_ref, {
+          expectedMilestone: milestone.id, expectedPlanVersion: this.plan_version,
+          expectedTreeDigest: ver.delivered_tree_digest,
+        });
+        const direct = this.directHaloPolicy(milestone.id, candidate);
+        if (ver.halo_required || (direct ?? this.track === "M")) {
+          this.#requireHalo(milestone.id, candidate);
+        }
       }
     }
 
@@ -2305,8 +3001,8 @@ export class LedgerKernel {
       verified: entry.verified !== false,
     };
 
-    if (!this.usage[milestoneId]) {
-      this.usage[milestoneId] = [];
+    if (!hasOwn(this.usage, milestoneId)) {
+      setOwn(this.usage, milestoneId, []);
     }
     const frozen = deepFreeze(normalized);
     this.usage[milestoneId].push(frozen);
@@ -2315,6 +3011,17 @@ export class LedgerKernel {
 
   toJSON() {
     const data = {
+      ...(this.direct_sessions.length ? { direct_sessions: this.direct_sessions } : {}),
+      ...(this.execution_policy ? {
+        execution_policy: this.execution_policy,
+        accepted_results: this.accepted_results,
+        accepted_files: this.accepted_files,
+        final_gate: this.final_gate,
+        repair_queue: this.repair_queue,
+        repair_attempted: this.repair_attempted,
+        repairs_used: this.repairs_used,
+        pending_review: this.pending_review,
+      } : {}),
       goal: this.goal,
       constraints: this.constraints,
       plan_version: this.plan_version,
@@ -2362,6 +3069,15 @@ export class LedgerKernel {
   save(filePath) {
     if (!filePath || typeof filePath !== "string") {
       throw new Error("filePath must be a non-empty string");
+    }
+    // Defence in depth: a caller may have mutated `milestones` directly.
+    // Never persist a reserved id that would make the ledger unloadable.
+    for (const milestone of this.milestones) {
+      if (isReservedMilestoneId(milestone?.id)) {
+        throw new InvariantViolationError(
+          `Milestone id '${milestone.id}' is reserved and cannot be used as a ledger key`
+        );
+      }
     }
     const resolved = resolve(filePath);
     LedgerKernel._instancesByPath.set(resolved, this);
@@ -2414,6 +3130,10 @@ export class LedgerKernel {
     }
 
     validatePlan({ goal: data.goal, milestones: data.milestones });
+    if (data.execution_policy !== undefined &&
+        ![EXECUTION_POLICY, LIGHTWEIGHT_ESCALATIONS].includes(data.execution_policy)) {
+      throw new InvariantViolationError("Unknown ledger execution policy");
+    }
 
     const milestoneIds = new Set(data.milestones.map((m) => m.id));
     if (data.current_milestone !== null && !milestoneIds.has(data.current_milestone)) {
@@ -2428,7 +3148,8 @@ export class LedgerKernel {
           `Ledger state invalid: completed milestone '${completedId}' not in milestones`
         );
       }
-      const ver = data.verification[completedId];
+      if (data.execution_policy === EXECUTION_POLICY && data.milestones.length > 1) continue;
+      const ver = own(data.verification, completedId);
       if (!ver || typeof ver !== "object" || Array.isArray(ver)) {
         throw new InvariantViolationError(
           `Ledger state invalid: completed milestone '${completedId}' lacks verification entry`
@@ -2438,6 +3159,8 @@ export class LedgerKernel {
       const milestoneCriteria =
         data.milestones.find((m) => m.id === completedId)?.acceptance_criteria ?? [];
       validateZenGoSemantics(ver, {
+        identity: zenIdentity(completedId, milestoneCriteria, data.evidence?.[ver.result_ref ?? ver.resultRef],
+          data.execution_policy === LIGHTWEIGHT_ESCALATIONS, data.halo_reviews?.[completedId]),
         expectedMilestone: completedId,
         expectedPlanVersion: data.plan_version,
         expectedCriteria: ver.criteria_coverage_verified === true ? milestoneCriteria : undefined,
@@ -2448,10 +3171,10 @@ export class LedgerKernel {
 
       let candidate = null;
       if (data.evidence && typeof data.evidence === "object") {
-        if (data.evidence[verResultRef]) {
+        if (hasOwn(data.evidence, verResultRef)) {
           candidate = data.evidence[verResultRef];
         } else if (
-          data.evidence[completedId] &&
+          hasOwn(data.evidence, completedId) &&
           Array.isArray(data.evidence[completedId].candidates)
         ) {
           candidate = data.evidence[completedId].candidates.find(
@@ -2467,7 +3190,7 @@ export class LedgerKernel {
       }
 
       const candMilestoneId = candidate.milestone_id || candidate.milestoneId;
-      const candPlanVersion = candidate.plan_version || candidate.planVersion;
+      const candPlanVersion = candidate.plan_version ?? candidate.planVersion;
       const candResultRef = candidate.result_ref || candidate.resultRef;
 
       if (candMilestoneId !== completedId) {
@@ -2494,7 +3217,7 @@ export class LedgerKernel {
 
       if (
         data.evidence &&
-        data.evidence[completedId] &&
+        hasOwn(data.evidence, completedId) &&
         Array.isArray(data.evidence[completedId].candidates)
       ) {
         for (const c of data.evidence[completedId].candidates) {
@@ -2510,7 +3233,7 @@ export class LedgerKernel {
 
       if (
         data.evidence &&
-        data.evidence[completedId] &&
+        hasOwn(data.evidence, completedId) &&
         data.evidence[completedId].active_candidate
       ) {
         const evActive = data.evidence[completedId].active_candidate;
@@ -2526,12 +3249,12 @@ export class LedgerKernel {
 
     if (data.current_milestone !== null) {
       const activeCandidates = [];
-      if (data._active_candidates && data._active_candidates[data.current_milestone]) {
+      if (hasOwn(data._active_candidates, data.current_milestone)) {
         activeCandidates.push(data._active_candidates[data.current_milestone]);
       }
       if (
         data.evidence &&
-        data.evidence[data.current_milestone] &&
+        hasOwn(data.evidence, data.current_milestone) &&
         data.evidence[data.current_milestone].active_candidate
       ) {
         const evActive = data.evidence[data.current_milestone].active_candidate;
@@ -2549,6 +3272,18 @@ export class LedgerKernel {
     }
 
     const ledger = new LedgerKernel();
+    // Unmarked ledgers predate the integrated gate. Never infer policy from track or progress.
+    if (data.execution_policy) {
+      ledger.execution_policy = data.execution_policy;
+      ledger.accepted_results = { ...data.accepted_results };
+      ledger.accepted_files = { ...data.accepted_files };
+      ledger.final_gate = data.final_gate ?? null;
+      ledger.repair_queue = [...(data.repair_queue ?? [])];
+      ledger.repair_attempted = [...(data.repair_attempted ?? [])];
+      ledger.repairs_used = data.repairs_used ?? 0;
+      ledger.pending_review = data.pending_review ?? null;
+      ledger.direct_sessions = deepClone(data.direct_sessions ?? []);
+    }
     ledger._initialized = true;
     ledger.goal = data.goal;
     ledger.constraints = [...data.constraints];
@@ -2560,7 +3295,7 @@ export class LedgerKernel {
     ledger.verification = { ...data.verification };
     ledger.blockers = data.blockers.map((b) => ({ ...b }));
     ledger.next_action = data.next_action || "";
-    ledger.decision_invariants = data.decision_invariants.map((di) => ({ ...di }));
+    ledger.decision_invariants = deepClone(data.decision_invariants);
     ledger.usage = data.usage ? deepClone(data.usage) : {};
     ledger.track = data.track ?? null;
     ledger.assurance_badge = data.assurance_badge ?? null;
@@ -2581,6 +3316,18 @@ export class LedgerKernel {
     ledger._halo_review_history = Array.isArray(data._halo_review_history)
       ? [...data._halo_review_history]
       : [];
+    if (ledger.integrated) {
+      if (ledger.completed_milestones.length || ledger.final_gate?.verdict === "GO") {
+        if (ledger.final_gate?.verdict !== "GO" ||
+            !ledger.milestones.every(m => ledger.completed_milestones.includes(m.id))) {
+          throw new InvariantViolationError("Partial completion or missing integrated GO");
+        }
+        // Validate persisted bindings here; live files are checked under the workspace lock.
+        ledger.#validateFinalGate(ledger.final_gate, ledger.finalGateRequest(null));
+      } else {
+        ledger.#checkAccepted(null);
+      }
+    }
 
     return ledger;
   }

@@ -1,5 +1,5 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "native-gravity",
-  "description": "Native Gravity 2.0 (Season 2): Steamroller interactive orchestration + LedgerKernel, Piledriver, Bulldozer (Hydrogen XHigh), Bobcat, Strix Halo, Jaguar, Puma, Instinct, Navi, and Zen verification."
+  "description": "Native Gravity 2.0 (Season 2): work in the current conversation or assign Bobcat. Steamroller coordinates ledger-backed work, Strix Halo checks milestones, and Zen reviews the finished result."
 }

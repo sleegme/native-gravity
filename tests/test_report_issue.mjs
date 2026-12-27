@@ -593,7 +593,8 @@ test("ntg-vnext: interactive failure plus 'y' or 'yes' invokes report flow once 
     };
     const deps = {
       handleSignals: false,
-      invokeRole: async (role) => {
+      invokeRole: async (role, packet) => {
+        if (role === "strix-halo") return { ...packet, verdict: "ACCEPT" };
         if (role === "piledriver") {
           return { ok: true, status: "SUCCESS", response: JSON.stringify({ recommendation: "advisory planning pass" }) };
         }
@@ -752,9 +753,10 @@ test("ntg-vnext: no prompt can appear before main() settles and releases ledger 
     const deps = {
       handleSignals: false,
       requireInitialPlanning: false,
-      invokeRole: async () => {
-        events.push("main_executing");
+      invokeRole: async (role, packet) => {
+        events.push(role);
         assert.ok(existsSync(lockPath), "ledger lock must be held during main execution");
+        if (role === "strix-halo") return { ...packet, verdict: "ACCEPT" };
         return {
           ok: true,
           status: "SUCCESS",
@@ -798,7 +800,7 @@ test("ntg-vnext: no prompt can appear before main() settles and releases ledger 
     // same run before the repeated signature stops it, so main/zen execute
     // twice; the report prompt must still appear strictly after main()
     // settles and releases the lock.
-    assert.deepEqual(events, ["main_executing", "zen_executing", "main_executing", "zen_executing", "prompt_called"],
+    assert.deepEqual(events, ["bobcat", "zen_executing", "bobcat", "strix-halo", "zen_executing", "prompt_called"],
       "prompt must appear strictly after main() settles and releases lock");
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

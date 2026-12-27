@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createStubAgyScript } from './fixtures/agy-install-stub.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -23,71 +24,6 @@ const REPO_ROOT = resolve(HERE, '..');
 const INSTALLER_SCRIPT = join(REPO_ROOT, 'scripts', 'npm-install.mjs');
 const LIVE_HOME = homedir();
 const LIVE_GEMINI = join(LIVE_HOME, '.gemini');
-
-function createStubAgyScript() {
-  return `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
-import process from 'node:process';
-
-const logFile = process.env.STUB_AGY_LOG_FILE;
-if (logFile) {
-  appendFileSync(logFile, JSON.stringify({
-    argv: process.argv.slice(2),
-    env_home: process.env.HOME,
-    timestamp: Date.now(),
-  }) + '\\n');
-}
-
-const args = process.argv.slice(2);
-const first = args[0];
-
-if (first === '--version') {
-  if (process.env.STUB_AGY_VERSION_EXIT && process.env.STUB_AGY_VERSION_EXIT !== '0') {
-    process.exit(Number(process.env.STUB_AGY_VERSION_EXIT));
-  }
-  const ver = process.env.STUB_AGY_VERSION || '1.3.0';
-  process.stdout.write(ver + '\\n');
-  process.exit(0);
-}
-
-if (first === 'plugin') {
-  const sub = args[1];
-  if (sub === 'uninstall') {
-    if (process.env.STUB_AGY_UNINSTALL_EXIT && process.env.STUB_AGY_UNINSTALL_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_UNINSTALL_EXIT);
-      process.stderr.write(process.env.STUB_AGY_UNINSTALL_ERR || 'uninstall failed\\n');
-      process.exit(exitCode);
-    }
-    process.stdout.write(process.env.STUB_AGY_UNINSTALL_OUT || 'Uninstalled native-gravity\\n');
-    process.exit(0);
-  }
-  if (sub === 'install') {
-    if (process.env.STUB_AGY_INSTALL_EXIT && process.env.STUB_AGY_INSTALL_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_INSTALL_EXIT);
-      process.stderr.write(process.env.STUB_AGY_INSTALL_ERR || 'install failed\\n');
-      process.exit(exitCode);
-    }
-    process.stdout.write(process.env.STUB_AGY_INSTALL_OUT || 'Installed plugin\\n');
-    process.exit(0);
-  }
-  if (sub === 'list') {
-    if (process.env.STUB_AGY_LIST_EXIT && process.env.STUB_AGY_LIST_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_LIST_EXIT);
-      process.stderr.write(process.env.STUB_AGY_LIST_ERR || 'list failed\\n');
-      process.exit(exitCode);
-    }
-    const listOut = process.env.STUB_AGY_LIST_OUT !== undefined
-      ? process.env.STUB_AGY_LIST_OUT
-      : JSON.stringify([{ name: 'native-gravity', enabled: true }]);
-    process.stdout.write(listOut + '\\n');
-    process.exit(0);
-  }
-}
-
-process.stderr.write('Unknown stub agy command: ' + args.join(' ') + '\\n');
-process.exit(1);
-`;
-}
 
 function createHarness() {
   const tempDir = mkdtempSync(join(tmpdir(), 'ntg-npm-install-test-'));
@@ -192,7 +128,7 @@ function createHarness() {
   };
 }
 
-test('fresh install: default invocation uninstalls first (exiting 0), then installs, then verifies', () => {
+test('fresh install: default invocation lists before installing and verifying', () => {
   const h = createHarness();
   try {
     const res = h.runInstaller([]);
@@ -201,7 +137,7 @@ test('fresh install: default invocation uninstalls first (exiting 0), then insta
     const calls = h.readInvocations();
     assert.equal(calls.length, 4);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(calls[2].argv, ['plugin', 'install', REPO_ROOT]);
     assert.deepEqual(calls[3].argv, ['plugin', 'list', '--json']);
 
@@ -211,7 +147,7 @@ test('fresh install: default invocation uninstalls first (exiting 0), then insta
   }
 });
 
-test('fresh install: install command uninstalls first, then installs, then verifies', () => {
+test('fresh install: explicit install skips missing plugin uninstall', () => {
   const h = createHarness();
   try {
     const res = h.runInstaller(['install']);
@@ -220,7 +156,7 @@ test('fresh install: install command uninstalls first, then installs, then verif
     const calls = h.readInvocations();
     assert.equal(calls.length, 4);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(calls[2].argv, ['plugin', 'install', REPO_ROOT]);
     assert.deepEqual(calls[3].argv, ['plugin', 'list', '--json']);
 
@@ -230,19 +166,20 @@ test('fresh install: install command uninstalls first, then installs, then verif
   }
 });
 
-test('upgrade: reinstall and update --no-self-update execute unconditional uninstall then install', () => {
+test('upgrade: reinstall and update --no-self-update remove an installed plugin', () => {
   for (const args of [['reinstall'], ['update', '--no-self-update']]) {
     const h = createHarness();
     try {
-      const res = h.runInstaller(args);
+      const res = h.runInstaller(args, { STUB_AGY_INITIAL: 'enabled' });
       assert.equal(res.status, 0, `args ${args.join(' ')} failed with stderr: ${res.stderr}`);
 
       const calls = h.readInvocations();
-      assert.equal(calls.length, 4);
+      assert.equal(calls.length, 5);
       assert.deepEqual(calls[0].argv, ['--version']);
-      assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
-      assert.deepEqual(calls[2].argv, ['plugin', 'install', REPO_ROOT]);
-      assert.deepEqual(calls[3].argv, ['plugin', 'list', '--json']);
+      assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
+      assert.deepEqual(calls[2].argv, ['plugin', 'uninstall', 'native-gravity']);
+      assert.deepEqual(calls[3].argv, ['plugin', 'install', REPO_ROOT]);
+      assert.deepEqual(calls[4].argv, ['plugin', 'list', '--json']);
 
       h.assertNoLiveGeminiTouched();
     } finally {
@@ -250,6 +187,38 @@ test('upgrade: reinstall and update --no-self-update execute unconditional unins
     }
   }
 });
+
+test('disabled installation is removed before replacing and enabling it', () => {
+  const h = createHarness();
+  try {
+    const res = h.runInstaller(['install'], { STUB_AGY_INITIAL: 'disabled' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(h.readInvocations().map(c => c.argv), [
+      ['--version'], ['plugin', 'list', '--json'], ['plugin', 'uninstall', 'native-gravity'],
+      ['plugin', 'install', REPO_ROOT], ['plugin', 'list', '--json'],
+    ]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+for (const [kind, env, status] of [
+  ['nonzero', { STUB_AGY_LIST_EXIT: '7' }, 7],
+  ['empty', { STUB_AGY_PREFLIGHT_OUT: '' }, 1],
+  ['malformed record', { STUB_AGY_PREFLIGHT_OUT: '[{}]' }, 1],
+  ['non-array', { STUB_AGY_PREFLIGHT_OUT: '{}' }, 1],
+]) {
+  test(`preflight list ${kind} stops before changing an installed plugin`, () => {
+    const h = createHarness();
+    try {
+      const res = h.runInstaller([], { STUB_AGY_INITIAL: 'enabled', ...env });
+      assert.equal(res.status, status, res.stderr);
+      assert.deepEqual(h.readInvocations().map(c => c.argv), [['--version'], ['plugin', 'list', '--json']]);
+    } finally {
+      h.cleanup();
+    }
+  });
+}
 
 test('list verification success: parsed array with enabled native-gravity succeeds', () => {
   const h = createHarness();
@@ -426,15 +395,17 @@ test('uninstall failure is fatal and halts before install', () => {
   const h = createHarness();
   try {
     const res = h.runInstaller([], {
+      STUB_AGY_INITIAL: 'enabled',
       STUB_AGY_UNINSTALL_EXIT: '3',
       STUB_AGY_UNINSTALL_ERR: 'permission denied',
     });
     assert.equal(res.status, 3);
 
     const calls = h.readInvocations();
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(calls[2].argv, ['plugin', 'uninstall', 'native-gravity']);
     // install and list verification must not be called
   } finally {
     h.cleanup();
@@ -453,7 +424,7 @@ test('install failure is fatal and halts before verification', () => {
     const calls = h.readInvocations();
     assert.equal(calls.length, 3);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(calls[2].argv, ['plugin', 'install', REPO_ROOT]);
     // list verification must not be called
   } finally {
@@ -583,9 +554,9 @@ test('integration: npm pack to tarball, npm install into temporary prefix, run i
       .filter(Boolean)
       .map((l) => JSON.parse(l));
 
-    assert.equal(calls.length, 4, 'expected 4 agy invocations: version, uninstall, install, list');
+    assert.equal(calls.length, 4, 'expected 4 agy invocations: version, list, install, list');
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
 
     assert.equal(calls[2].argv[0], 'plugin');
     assert.equal(calls[2].argv[1], 'install');
@@ -673,7 +644,7 @@ test('postinstall in installed context applies plugin, writes stamp, is idempote
     const callsAfterFirst = h.readInvocations();
     assert.equal(callsAfterFirst.length, 4);
     assert.deepEqual(callsAfterFirst[0].argv, ['--version']);
-    assert.deepEqual(callsAfterFirst[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(callsAfterFirst[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(callsAfterFirst[2].argv, ['plugin', 'install', tempPkg]);
     assert.deepEqual(callsAfterFirst[3].argv, ['plugin', 'list', '--json']);
 
@@ -811,7 +782,7 @@ test('integration: npm install without --ignore-scripts automatically runs posti
 
     assert.equal(calls.length, 4, `expected 4 stub agy calls from postinstall, got ${calls.length}`);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
     assert.equal(calls[2].argv[0], 'plugin');
     assert.equal(calls[2].argv[1], 'install');
     const installedPkgRoot = calls[2].argv[2];
@@ -899,7 +870,7 @@ test('integration: bun add -g --trust automatically runs postinstall and applies
 
     assert.equal(calls.length, 4, `expected 4 stub agy calls from bun postinstall, got ${calls.length}`);
     assert.deepEqual(calls[0].argv, ['--version']);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
     assert.equal(calls[2].argv[0], 'plugin');
     assert.equal(calls[2].argv[1], 'install');
     const installedPkgRoot = calls[2].argv[2];

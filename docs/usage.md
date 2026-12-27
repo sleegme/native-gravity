@@ -2,7 +2,7 @@
 
 [한국어](ko/usage.md) · [Product and installation](../README.md#installation) · [Current status](status.md)
 
-Run NTG from any project directory — even a clean directory with no existing `AGENTS.md` or git history. You provide a task (or a `plan.json` file); Steamroller automatically selects the right track (**Track L**, **Track S**, or **Track M**) and internal specialists without requiring environment configuration.
+For clear, bounded work without an existing ledger or a separate review or execution request, edit and test in this conversation. There is no ledger, independent verdict or automatic resume. Clarify uncertain scope and get permission for destructive actions. For reviewed work, approve a plan, initialize the ledger, use `begin` before edits and `submit` afterward. Halo is required only for risky or explicitly escalated submissions.
 
 ## Running with /ntg
 
@@ -12,17 +12,13 @@ Enter directly in an `agy` session:
 /ntg <task>
 ```
 
-- **Fresh task (Track L vs. Track S/M):**
-  - Small, bounded low-risk work (`Track L`) executes through lightweight specialists and a fresh bound **Strix Halo** review (`HALO_LIGHTWEIGHT`), logged in `.ntg/lightweight-runs.jsonl`. High-risk tasks automatically escalate to independent Zen verification.
-  - Substantive single-milestone (`Track S`) or multi-milestone (`Track M`) work presents a concise plain-language summary and waits for **one initial confirmation** before initializing `.ntg/ledger.json` and executing (`run --all`).
-- **Resuming existing progress:** When `.ntg/ledger.json` already exists, `/ntg` checks current status and resumes execution (`run --all`) without discarding verified work.
-- **Progress graph (`/ntg graph`):** Visualizes milestone dependencies and statuses side-by-side via `ntg-dag` without modifying progress.
-- **Zero manual path env setup:** `skills/ntg/SKILL.md` resolves `scripts/ntg-command.mjs` relative to the installed plugin automatically.
-- **Real verification boundaries:** Strix Halo quality review (`ACCEPT | REVISE | ESCALATE`) and independent Zen verification (`GO | NO-GO`) remain separate authorities; changed diffs or criteria invalidate prior Halo reviews automatically.
+- For unattended work, approve the S/M plan before execution. Bobcat implements and repairs. The controller checks each result and requests Halo on every M milestone, conditionally on S. Track L needs fresh Halo acceptance and Zen only on escalation. With a plan, Track L stops as `BLOCKED` if the worker reports a file outside `bounded_scope`. If an explicitly requested plan file or milestone ID cannot be resolved, Track L refuses with `BLOCKED` instead of substituting the worker's scope. A scope entry ending in `/` must remain a directory: a file, link, FIFO, socket, or other non-directory at that path makes the snapshot unreadable and blocks review/final completion instead of counting as a deletion. An interrupted escalation can be retried under the same run ID only for the same task and planned scope.
+- Zen reviews the entire S/M result once at the end. Early mistakes may be found later. Existing ledgers keep their original roles and procedure. Inspect status before resuming; do not replace the ledger. `/ntg graph` shows recorded dependencies.
+- See the [organization chart and tool limits](architecture.md).
 
 ## CLI Usage (`ntg-vnext` & `ntg-command`)
 
-You can also invoke the CLI directly (or via `node scripts/ntg-command.mjs`):
+Save the approved plan as `plan.json`. Use `ntg-vnext` below; `node scripts/ntg-command.mjs` is a separate helper for common commands in a checkout.
 
 ```json
 {
@@ -52,6 +48,8 @@ You can also invoke the CLI directly (or via `node scripts/ntg-command.mjs`):
 }
 ```
 
+Milestone ids `__proto__`, `prototype`, and `constructor` are reserved and rejected in plans and in planless `--milestone` on `run`/`resume`, before any provider call or ledger write; use ordinary ids.
+
 Initialize and inspect status:
 
 ```bash
@@ -59,7 +57,27 @@ ntg-vnext init --ledger .ntg/ledger.json --plan plan.json
 ntg-vnext status --ledger .ntg/ledger.json
 ```
 
-Run milestones in dependency order (`--track L|S|M` and `--provider <agy|google-ai-studio|auto>` optional):
+### Reviewed work in this conversation
+
+```bash
+ntg-vnext begin --ledger .ntg/ledger.json --milestone m1
+```
+
+Edit and test here. Save `.ntg/submission.json` with all paths changed since the first `begin` and evidence you actually observed. For queued repairs, also list paths that differ from the accepted files or, on retry, from the last delivery in this rejection round, even if you restored the original `begin` contents. Replace this example result with your own.
+
+```json
+{"changes_made":["src/server.js"],"verification_evidence":[{"classification":"OBSERVED","criterion":"GET /health returns 200 and a status field","result":"GET /health returned 200 with status ok"}]}
+```
+
+```bash
+ntg-vnext submit --ledger .ntg/ledger.json --milestone m1 --packet .ntg/submission.json
+```
+
+Use `--packet -` for standard input. Include a `coverage_table` when required. The host fingerprints files and checks scope and test integrity. Add `--escalate` to require Halo; you cannot lower risk. Repeat for `m2`. Recovery or rejection does not reset the baseline for this plan version. If a queued repair restores a file to its first `begin` contents, report it if it differs from the accepted file or, on retry, from the last delivery in this rejection round. Restore the files or approve a revised plan if the scope changed.
+
+### Unattended execution
+
+Alternatively, run milestones in dependency order. `--track L|S|M` and `--provider agy|google-ai-studio|auto` are optional:
 
 ```bash
 ntg-vnext run --ledger .ntg/ledger.json --all
@@ -93,6 +111,18 @@ ntg-vnext plan --ledger .ntg/ledger.json --task "How should we structure verific
 ntg-vnext alt --ledger .ntg/ledger.json --milestone m1 --task "Challenge our current diagnosis of the failing endpoint"
 ```
 
+### Official children (interactive direct sessions)
+
+Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. Only interactive work inside a new direct session uses these calls. Set `NTG_SUBAGENTS` before starting AGY to a comma-separated list to opt in only individually checked roles, or set it to an empty string to opt out and keep `agy --print` routing. Explicit `google-ai-studio` routing stays on Studio; `auto` may route to `agy --print` (or Studio) instead of official children. If an official call is unavailable or fails, NTG reports an actionable error and never falls back to `agy --print`; unattended runs, Zen, Instinct and Navi keep their existing execution paths. Hook registration identifies roles; an unknown child is not treated as an NTG role and cannot supply a verified review. A Stop receipt and the child transcript are local evidence, not protection against a same-user rewrite.
+
+After `begin`, request help only if wanted: `ntg-vnext assist --ledger .ntg/ledger.json --role bobcat --task "Implement the approved scope"` (or `--role piledriver` for advice). Pass the returned `invoke_subagent` arguments unchanged. Finish with `assist --role ROLE --request-id ID --conversation-id CHILD` on the same ledger. Check the result before submitting. If `submit` returns `HALO_REVIEW_NEEDED`, make the specified call, then use `ntg-vnext finish-halo --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`. If the official call is unavailable or fails, the helper returns a clear error; do not omit the child ID to request `agy --print` fallback. To keep `agy --print` for a role, set `NTG_SUBAGENTS` to an explicit list that excludes it (or to an empty string for all roles) before starting AGY, or use `--provider auto`, which never uses official children. Inspect any partial worker edits first. Never relay a verdict yourself.
+
+A Halo receipt is a failed review on every route when its child `status` is a failure (`BLOCKED`, `NEEDS_INSPECTION`, `NEEDS_DEEP`, `REROUTE_REQUIRED`, `FAILED`, `ERROR`, `COMPLETED`, `INVALID_WORKER_RESULT`, `NO-GO`, cancellations, or `PLANNING_*`), even if `verdict` is `ACCEPT` and every binding matches. Native `agy --print` and supplied receipts are not exempt: the run stops with exit 2, `verified:false`, no Zen call, no acceptance, and no completion.
+
+A child message can arrive before its Stop receipt. If the helper returns `WAITING_FOR_STOP` after up to five seconds, repeat the same finish command with the same IDs. Do not launch another child or omit its ID.
+
+The final message must contain one JSON object, bare or inside a single JSON fence. Only blank lines or standalone Markdown links to `file://` URIs may follow. Inspect the worker packet; `assist` does not submit it. A tool refusal is recorded in `refused_calls` when the matching error row proves that the hook blocked that specific call. Every other call must pass replay. A denial receipt alone is not proof. Check the reported refusals for missing evidence.
+
 ## Google AI Studio Provider & Quota Failover
 
 NTG supports running roles through the **Google AI Studio** REST API directly or as a safe quota failover behind `agy`.
@@ -120,10 +150,10 @@ GOOGLE_AI_STUDIO_API_KEY="your-key" NTG_PROVIDER=auto node scripts/ntg-command.m
 Configured via `src/core/studio-config.mjs` and `src/core/model-router.mjs`:
 
 - **Default per-role mapping:**
-  - `gemini-2.5-pro`: `steamroller`, `piledriver`, `bulldozer`, `strix-halo`, `zen`, `instinct`
-  - `gemini-2.5-flash`: `bobcat`
+  - `gemini-2.5-pro`: `steamroller`, `piledriver`, legacy `bulldozer`, `strix-halo`, `zen`, `instinct`
+  - `gemini-2.5-flash`: full Bobcat
   - `navi` (`STUDIO_UNSUPPORTED_ROLES`) requires isolated desktop/MCP execution (`cu` MCP + private HOME) and fails closed (`STUDIO_ROLE_UNSUPPORTED`) on `google-ai-studio`
-  - `gemini-2.5-flash-lite`: `jaguar`, `puma`
+  - `gemini-2.5-flash-lite`: restricted Bobcat and legacy Jaguar/Puma
 - **Deterministic 8-level override precedence (highest to lowest):**
   1. Explicit option (`opts.studioModel` / `opts.model` / `opts.modelOverride`)
   2. Per-role env var `NTG_STUDIO_MODEL_<ROLE>` (e.g., `NTG_STUDIO_MODEL_STRIX_HALO`, `NTG_STUDIO_MODEL_BOBCAT`)
@@ -140,8 +170,7 @@ Example `.ntg/studio-models.json`:
 {
   "default": "gemini-2.5-flash",
   "bobcat": "gemini-2.5-pro",
-  "strix-halo": "gemini-2.5-pro",
-  "jaguar": "gemini-2.5-flash-lite"
+  "strix-halo": "gemini-2.5-pro"
 }
 ```
 
@@ -155,12 +184,7 @@ GOOGLE_AI_STUDIO_API_KEY="your-key" NTG_STUDIO_MODEL_BOBCAT=gemini-2.5-pro ntg-v
 
 `src/core/studio-tool-adapter.mjs` and `scripts/studio-runner.mjs` preserve Capability vs. Authority Decoupling across providers:
 
-- `ROLE_AUTHORITY_TABLE` determines which Gemini `functionDeclarations` are exposed to each Studio-supported role (`navi` fails closed with `STUDIO_ROLE_UNSUPPORTED` and is excluded from Studio `invoke_subagent` delegation):
-  - `read_file`, `list_dir` for read-only and advisory roles (`piledriver`, `strix-halo`, `jaguar`, `instinct`)
-  - `+ invoke_subagent` (constrained to Studio-supported `allowedDelegations` / `allowedCallers`, excluding `navi`) for `steamroller`
-  - `+ write_file`, `edit_file` for `puma`
-  - `+ run_command` for `zen`
-  - `read_file`, `list_dir`, `write_file`, `edit_file`, `run_command`, `invoke_subagent` for `bobcat` (target `strix-halo`) and `bulldozer` (targets `jaguar`, `puma`, `bobcat`, `strix-halo`)
+- Advisors and Halo read files and list directories. Read-only Bobcat and advisors can search via guarded commands; `no_shell` Bobcat can edit but cannot use commands. Full Bobcat adds guarded commands. No Bobcat delegates. Zen can run read-only verification commands. Steamroller may delegate to supported roles, excluding Navi.
 - Multi-turn Studio tool loops share one wall-clock timeout budget (`deadlineMs`) across all model turns, Python guards, shell commands, and `invoke_subagent` delegations.
 - Every `functionCall` is validated against `ROLE_AUTHORITY_TABLE` (with canonical workspace-boundary containment for `read_file` and `list_dir`, plus caller/recursion/depth bounds for `invoke_subagent`), and every mutating or shell `functionCall` (`write_file`, `edit_file`, `run_command`) passes through the universal Python pre-tool guards (`hooks/shell-safety-guard.py`, plus `hooks/zen-shell-guard.py` with `NTG_ACTIVE_ROLE=zen` for `zen`) before execution, failing closed on denial, timeout, or malformed/non-zero guard exit.
 
@@ -170,8 +194,7 @@ When a Google AI Studio API key is configured, failover distinguishes pre-invoca
 
 - **Pre-invocation AGY catalog/slug unavailability (`--provider auto` only, before any AGY subprocess runs):** If AGY catalog/slug resolution fails with `UnresolvedModelSlugError` (excluding `EXCLUDED_MODEL`, `INVALID_OVERRIDE`, `AGY_REFUSED_UNDER_NODE_TEST`, and `AuthorityExpansionError`), no AGY subprocess has executed yet (zero replay risk), so `invoke()`, `nativeSpecialist()`, and `nativeZen()` route directly to `google-ai-studio` for any Studio-supported role (`isStudioSupportedRole`, excluding `navi`) with provenance metadata (`provider: "google-ai-studio"`, `fallback_from: "agy"`, and `fallback_reason`; no `fallback_from_slug`). `studioFallback: true` alone does not trigger this pre-invocation path.
 - **Post-launch runtime AGY quota exhaustion (`--provider auto` or `studioFallback: true`):** If an already-invoked AGY call fails with `RESOURCE_EXHAUSTED` or `ARGON_QUOTA_EXHAUSTED`:
-  - **Strictly read-only, side-effect-free roles** (`piledriver`, `strix-halo`, `jaguar`, `instinct`) transparently fail over to `google-ai-studio` with provenance metadata (`provider: "google-ai-studio"`, `fallback_from: "agy"`, `fallback_from_slug`, `fallback_reason`).
-  - **Effectful, delegating, shell-verifying, or desktop roles** (`bulldozer`, `steamroller`, `bobcat`, `puma`, `zen`, `navi`) never blindly replay; they fail closed with `requires_state_aware_handoff: true`, `fallback_provider`, `fallback_studio_model`, and `handoff_hint` so you can inspect workspace and ledger state before explicitly resuming with `--provider google-ai-studio`.
+  - Only strictly read-only roles without effects, general shell or delegation (including `read_only` Bobcat) qualify for transparent quota replay. After launch, other roles need a state-aware handoff. Check files and ledger before resuming with `--provider google-ai-studio`.
 
 ## Crash recovery & snapshots
 
@@ -231,7 +254,7 @@ If you installed without `--allow-scripts` (npm 12+) or `--trust` (Bun) and `pos
 
 You can also run `npx --yes native-gravity`, `bunx native-gravity`, the curl installer (`curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.sh | sh`), or PowerShell (`irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.ps1 | iex`).
 
-Running the installer handles clean upgrades automatically (uninstalling the previous version before installing the new package).
+The installer checks `agy plugin list --json` first. It removes `native-gravity` only if present, including a disabled copy, then installs and checks that the plugin is enabled. A failed or unreadable list or an uninstall failure stops the install.
 
 Current release: version 2.2.0, alpha, validated across offline deterministic JS + Python test suites and host `agy models` policy surface checks.
 
@@ -245,10 +268,11 @@ ntg-report-issue --ledger .ntg/ledger.json
 
 Previews a redacted diagnostic report locally (`issue-preview.md`) without mutating ledger progress.
 
+On failure the `/ntg` skill helper (`ntg-command`) prints a reporting hint to stderr and never asks for consent, even with a pseudo-terminal. AGY can supply input through the model; that is not the owner’s consent. Running `ntg-vnext` directly in an interactive terminal can still ask unless `CI` is present or `NTG_NO_REPORT_PROMPT=1`. Answering `y` or `yes` creates and prints the preview. Only a separate, explicit `yes` at the GitHub confirmation starts submission.
+
 ## More documentation
 
-- [Usage](usage.md): everyday workflows, examples and troubleshooting.
-- [Architecture](architecture.md): NTG 2.0 hybrid design choices and track routing.
+- [Organization chart](architecture.md): who implements, verifies and resumes.
 - [Internals](internals.md): implementation details for maintainers.
 - [Navi](navi/README.md): isolated, bounded Linux desktop tasks through Steamroller.
 - [NTG 2.0 Contract](specs/ntg-2.0-architecture-contract.md): canonical Season 2 technical contract.

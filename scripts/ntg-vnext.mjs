@@ -5,6 +5,8 @@
  *
  * Usage:
  *   ntg-vnext init    --ledger L --plan plan.json
+ *   ntg-vnext begin   --ledger L [--milestone ID] [--escalate]
+ *   ntg-vnext submit  --ledger L --packet PATH [--milestone ID] [--escalate]
  *   ntg-vnext plan    --ledger L --task "..."         (Piledriver advice; not adopted)
  *   ntg-vnext run     --ledger L [--milestone ID] [--all]
  *   ntg-vnext replan  --ledger L --plan plan.json     (material replan adoption)
@@ -37,6 +39,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { SteamrollerController, recommendNeedsAlt } from '../src/runtime/steamroller-controller.mjs';
+import { decideReceiptOutcome, publicReviewError, zenReceipt } from '../src/core/receipt-decision.mjs';
+import { invokeProvider, publicRoleError } from '../src/runtime/role-result.mjs';
 import {
   attachStateAwareHandoff,
   createDeadlineTimeoutError,
@@ -44,21 +48,22 @@ import {
   isEligiblePreSpawnStudioFallbackError,
   safeStudioModelForRole,
 } from '../src/runtime/native-specialist.mjs';
-import { TrackRunner, computePlanningInputDigest, normalizePiledriverMode } from '../src/runtime/track-runner.mjs';
+import { TrackRunner, computePlanningInputDigest, normalizePiledriverMode, unwrapPacket } from '../src/runtime/track-runner.mjs';
 import { createEventLog, makeEvent } from './events.mjs';
 import { AuthoritativeLedger, computeUsageRollup } from './ledger.mjs';
-import { countProbeHits, MAX_PROBE_HITS } from './coverage.mjs';
+import { countProbeHits, MAX_PROBE_HITS, normalizeBoundedScope } from './coverage.mjs';
 import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
   AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
   UnresolvedModelSlugError, VALID_PROVIDERS,
   assertNoAuthorityExpansion, invoke, isStudioSupportedRole, loadNativeRoleBody, ModelRouter,
-  normalizeProvider, normalizeStudioUsage, parseResponseEnvelope, parseResponsePacket,
+  normalizeProvider, normalizeStudioUsage, parseResponseEnvelope,
   realAgyRefusalUnderNodeTest, redactStudioKey, resolveProvider, resolveSlug,
   resolveStudioRoute, hasStudioApiKey, QUOTA_EXHAUSTED_RE, argonBreakerBlocksSlug,
   argonQuotaBreakerState, tripArgonQuotaBreaker, isArgonSlug, formatDurationKo,
 } from './runner.mjs';
-import { isDelegationAllowed } from '../src/core/studio-tool-adapter.mjs';
+import { isDelegationAllowed, redactStructuredValue } from '../src/core/studio-tool-adapter.mjs';
+import { isReservedMilestoneId } from '../src/core/ledger-kernel.mjs';
 import { invokeStudio } from './studio-runner.mjs';
 import { createInterface } from 'node:readline';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
@@ -71,6 +76,51 @@ export const SUPERVISOR_LEDGER_ENV = 'NTG_SUPERVISOR_LEDGER';
 const EXECUTOR_EXIT_WAIT_MS = 10000;
 /** Native verification gate: invoked here, never supervised as a runner role. */
 const ZEN_ROLE = 'zen';
+
+function isNonEmptyStringArray(value) {
+  return Array.isArray(value) && value.length > 0 &&
+    value.every(entry => typeof entry === 'string' && entry.trim());
+}
+
+function findReservedMilestoneId(plan) {
+  const milestones = plan && typeof plan === 'object' && !Array.isArray(plan)
+    ? plan.milestones
+    : null;
+  if (!Array.isArray(milestones)) return null;
+  for (const milestone of milestones) {
+    if (milestone && typeof milestone === 'object' && !Array.isArray(milestone) &&
+        isReservedMilestoneId(milestone.id)) {
+      return milestone.id;
+    }
+  }
+  return null;
+}
+
+// A supplied plan is allowed to drive enforcement only when the selected
+// milestone carries the contract documented in docs/usage.md. A scalar
+// bounded_scope is accepted as one entry (never spread into characters).
+function milestoneUsabilityProblem(milestone) {
+  if (!milestone || typeof milestone !== 'object' || Array.isArray(milestone)) {
+    return 'milestone must be an object';
+  }
+  if (typeof milestone.id !== 'string' || !milestone.id.trim()) {
+    return 'milestone id must be a non-empty string';
+  }
+  if (isReservedMilestoneId(milestone.id)) {
+    return `milestone id '${milestone.id}' is reserved and cannot be used as a ledger key`;
+  }
+  const scope = milestone.bounded_scope;
+  const scopeUsable = typeof scope === 'string'
+    ? Boolean(scope.trim())
+    : isNonEmptyStringArray(scope);
+  if (!scopeUsable) {
+    return `milestone '${milestone.id}' bounded_scope must be a non-empty string or an array of non-empty strings`;
+  }
+  if (!isNonEmptyStringArray(milestone.acceptance_criteria)) {
+    return `milestone '${milestone.id}' acceptance_criteria must be a non-empty array of non-empty strings`;
+  }
+  return null;
+}
 
 export const DEFAULT_RUNNER_TIMEOUT_S = 600;
 /**
@@ -115,7 +165,7 @@ export function resolveInvocationTimeoutMs(role, opts = {}) {
   return seconds * 1000;
 }
 
-const USAGE = 'usage: ntg-vnext <init|plan|run|replan|tactical-replan|recover|alt|status|review|navi> --ledger PATH [options]';
+const USAGE = 'usage: ntg-vnext <init|begin|assist|submit|finish-halo|plan|run|replan|tactical-replan|recover|alt|status|review|navi> --ledger PATH [options]';
 
 function parseArgs(argv, env = process.env) {
   const [command, ...rest] = argv;
@@ -143,6 +193,11 @@ function parseArgs(argv, env = process.env) {
     const key = {
       '--ledger': 'ledger',
       '--plan': 'plan',
+      '--packet': 'packet',
+      '--review-id': 'reviewId',
+      '--request-id': 'requestId',
+      '--role': 'role',
+      '--conversation-id': 'conversationId',
       '--task': 'task',
       '--milestone': 'milestone',
       '--evidence': 'evidence',
@@ -158,7 +213,16 @@ function parseArgs(argv, env = process.env) {
     opts[key] = rest[i + 1];
     i += 1;
   }
-  if (!['init', 'plan', 'run', 'replan', 'tactical-replan', 'recover', 'alt', 'status', 'review', 'navi'].includes(command)) throw new Error(USAGE);
+  if (!['init', 'begin', 'assist', 'submit', 'finish-halo', 'plan', 'run', 'replan', 'tactical-replan', 'recover', 'alt', 'status', 'review', 'navi'].includes(command)) throw new Error(USAGE);
+  if (command !== 'assist' && (opts.role || opts.requestId)) throw new Error('--role and --request-id require assist');
+  if (command !== 'finish-halo' && opts.reviewId) throw new Error('--review-id requires finish-halo');
+  if (!['assist', 'finish-halo'].includes(command) && opts.conversationId) throw new Error('Unexpected --conversation-id');
+  if (command === 'finish-halo' && !opts.reviewId) throw new Error('finish-halo requires --review-id');
+  if (['begin', 'submit'].includes(command) && (opts.track || opts.plan || opts.all)) {
+    throw new Error('Direct work uses the approved ledger plan and track');
+  }
+  if (command === 'submit' && !opts.packet) throw new Error('submit requires --packet <path>');
+  if (command !== 'submit' && opts.packet) throw new Error('--packet is only for submit');
   if (opts.track !== null) {
     const t = String(opts.track).trim().toUpperCase();
     if (!['L', 'S', 'M'].includes(t)) throw new Error(`--track must be L, S, or M\n${USAGE}`);
@@ -190,10 +254,21 @@ function parseArgs(argv, env = process.env) {
   return opts;
 }
 
-function parseZenPacketText(response, observedUsage) {
+// Usage is observational; never pass this summary back to a gate.
+function haloUsage(result, options) {
+  const decision = decideReceiptOutcome(typeof result === 'string' ? { ok: true, response: result } : result,
+    { apiKey: options.apiKey, env: options.env });
+  const status = decision.valid ? (typeof decision.packet.status === 'string' ? decision.packet.status : decision.verdict)
+    : decision.failedStatus ?? (decision.outcome === 'stale' ? 'STALE' : 'FAILED');
+  return redactStructuredValue({ status, slug: result?.slug, usage: result?.usage }, options);
+}
+
+function parseZenPacketText(response, observedUsage, options) {
   let packet;
   try { packet = JSON.parse(response); } catch (error) {
-    const invalidResponse = new Error(`zen response is not a JSON packet: ${error.message}`);
+    if (!(error instanceof SyntaxError)) throw error;
+    // SyntaxError.message may quote a truncated fragment of the review.
+    const invalidResponse = new Error('zen response is not a JSON packet');
     const start = response.indexOf('{');
     const end = response.lastIndexOf('}');
     if (start === -1 || end < start) throw invalidResponse;
@@ -259,14 +334,12 @@ function parseZenPacketText(response, observedUsage) {
     }
     try { packet = JSON.parse(response.slice(start, end + 1)); } catch { throw invalidResponse; }
   }
-  if (!packet || typeof packet !== 'object' || (packet.verdict !== 'GO' && packet.verdict !== 'NO-GO')) {
-    throw new Error('zen packet has no explicit GO or NO-GO verdict');
-  }
+  packet = zenReceipt(packet, Error, Error, {}, options);
   // Accounting comes only from the provider envelope; a usage field inside the
   // model-authored packet is not observed provider usage.
   delete packet.usage;
   if (observedUsage !== undefined) {
-    packet.usage = observedUsage;
+    packet.usage = redactStructuredValue(observedUsage, options);
   }
   return packet;
 }
@@ -277,12 +350,13 @@ function parseZenPacketText(response, observedUsage) {
  * response) and the inner packet carries an explicit GO or NO-GO verdict.
  */
 export function parseZenEnvelope(stdout, redactOpts = undefined) {
+  const options = typeof redactOpts === 'string' ? { apiKey: redactOpts } : redactOpts;
   const envelope = parseResponseEnvelope(stdout, { role: 'zen' });
   if (!envelope.ok) {
     const rawMsg = `zen envelope rejected: ${envelope.error}${envelope.finished_reason ? ` (${envelope.finished_reason})` : ''}${envelope.denied_actions ? ` ${JSON.stringify(envelope.denied_actions)}` : ''}`;
-    throw new Error(redactOpts ? redactStudioKey(rawMsg, redactOpts) : redactStudioKey(rawMsg));
+    throw new Error(redactStructuredValue(rawMsg, options));
   }
-  return parseZenPacketText(envelope.response, envelope.usage);
+  return parseZenPacketText(envelope.response, envelope.usage, options);
 }
 
 /**
@@ -345,6 +419,10 @@ export class ZenReviewPendingError extends Error {
  * and returns a Promise. When provider is 'agy' (default), executes synchronously.
  */
 export function nativeZen(request, opts = {}) {
+  return invokeProvider(() => dispatchZen(request, opts), opts);
+}
+
+function dispatchZen(request, opts) {
   const {
     agyPath: explicitAgyPath,
     cwd = process.cwd(),
@@ -395,7 +473,9 @@ export function nativeZen(request, opts = {}) {
           contract: Object.fromEntries(Object.entries(request.contract).filter(([k]) => k !== 'harness')),
         }
       : request;
-  const instruction = 'Independently verify the candidate against its milestone contract. '
+  const instruction = (request?.candidates
+    ? 'Verify the entire final integrated tree against every [milestone] criterion in contract.acceptance_criteria. Check each candidate coverage table. For NO-GO include repair_milestones (IDs of affected milestones; [] if replan required). '
+    : 'Independently verify the candidate against its milestone contract. ')
     + 'Return only a bare JSON object with milestone_id, plan_version and result_ref echoed unchanged, '
     + 'verdict (GO or NO-GO), verification_evidence (non-empty array naming each acceptance '
     + 'criterion by its exact text: {"classification": "OBSERVED", "criterion": "exact acceptance '
@@ -444,12 +524,12 @@ export function nativeZen(request, opts = {}) {
       err.provider = PROVIDER_STUDIO;
       throw err;
     }
-    const packet = parseZenPacketText(res.response, normalizeStudioUsage(res.usage));
+    const packet = parseZenPacketText(res.response, normalizeStudioUsage(res.usage), redactOpts);
     packet.duration_ms = Math.max(0, Date.now() - startTime);
-    packet.slug = studioRoute.model;
+    packet.slug = redact(studioRoute.model);
     packet.provider = PROVIDER_STUDIO;
     if (fallbackMeta) {
-      Object.assign(packet, fallbackMeta);
+      Object.assign(packet, redactStructuredValue(fallbackMeta, redactOpts));
     }
     return packet;
   };
@@ -506,7 +586,7 @@ export function nativeZen(request, opts = {}) {
   ];
   // Zen is independent of the execution tree; inject NTG_ACTIVE_ROLE=zen (#201 A4)
   // so shell-safety-guard and zen-shell-guard enforce non-mutation across all tools.
-  const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: 'zen' };
+  const env = { ...effectiveEnv, NTG_ACTIVE_ROLE: 'zen', NTG_BOBCAT_ACCESS: 'full' };
   // Stage 0: Zen's verification test runs never launch live models either.
   if (process.env.NTG_LIVE_TESTS !== '1') env.SKIP_LIVE_TESTS = '1';
   const spawnZen = () => {
@@ -556,7 +636,7 @@ export function nativeZen(request, opts = {}) {
       });
       // Breaker already tripped by an earlier Carbon/Argon seat: no extra failing call.
       if (argonBreakerBlocksSlug(fallback)) throw buildZenPendingError();
-      process.stderr.write(`ntg-vnext: zen model ${slug} is out of quota; retrying on ${fallback}\n`);
+      process.stderr.write(redact(`ntg-vnext: zen model ${slug} is out of quota; retrying on ${fallback}\n`));
       slug = fallback;
       args[args.indexOf('--model') + 1] = slug;
       r = spawnZen();
@@ -600,7 +680,7 @@ export function nativeZen(request, opts = {}) {
     throw err;
   }
   packet.duration_ms = duration_ms;
-  packet.slug = slug;
+  packet.slug = redact(slug);
   return packet;
 }
 
@@ -616,11 +696,6 @@ export function nativeSpecialist(role, slice, opts = {}) {
   return invokeNativeSpecialist(role, slice, opts);
 }
 
-function nextEligible(state) {
-  const done = new Set(state.completed_milestones);
-  return state.milestones.find(m => !done.has(m.id)
-    && (m.dependencies || []).every(dep => done.has(dep)))?.id ?? null;
-}
 
 /**
  * Specialist workers run inside the Bulldozer AGY process. The candidate's
@@ -746,12 +821,131 @@ export async function main(argv, deps = {}) {
   const staleLock = opts.command === 'recover' ? breakStaleLedgerLock(opts.ledger) : null;
   const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
 
+  // An omitted --plan is intentional planless execution. ANY supplied value
+  // that cannot be resolved (blank, missing, unreadable, malformed, or a
+  // requested milestone absent from the plan) must be refused before a
+  // worker, reviewer, or ledger write can substitute a different scope.
+  const planSupplied = opts.plan !== undefined;
+  const milestoneSupplied = opts.milestone !== undefined;
+  const refuseUnresolvedPlan = reason => {
+    const track = opts.track ?? 'L';
+    const result = {
+      track,
+      status: 'BLOCKED',
+      verified: false,
+      run_id: opts.milestone ?? null,
+      blockers: [reason],
+    };
+    return {
+      code: 2,
+      out: {
+        track,
+        status: 'BLOCKED',
+        run_id: opts.milestone ?? null,
+        blockers: [reason],
+        results: [result],
+      },
+    };
+  };
+  let resolvedPlanDoc = null;
+  let resolvedPlanMilestone = null;
+  // R9-2: this check must not depend on --plan. A supplied blank milestone is
+  // always a structured refusal, never a runner runId exception.
+  if (opts.command === 'run' && milestoneSupplied &&
+      (typeof opts.milestone !== 'string' || !opts.milestone.trim())) {
+    return refuseUnresolvedPlan(
+      'Requested milestone is blank; refusing to substitute the worker\'s scope'
+    );
+  }
+  // R10-1: a planless --milestone becomes a run id and, on escalation, a
+  // ledger milestone key. Refuse reserved Object.prototype names before any
+  // provider call or ledger write, including resume (run --all).
+  if (opts.command === 'run' && milestoneSupplied && isReservedMilestoneId(opts.milestone)) {
+    return refuseUnresolvedPlan(
+      `Milestone id '${opts.milestone}' is reserved and cannot be used as a ledger key`
+    );
+  }
+  if (opts.command === 'run' && planSupplied) {
+    const requestedPlan = typeof opts.plan === 'string' ? opts.plan : '';
+    // A whitespace-only argument is a real path when that exact file exists
+    // (for example a file literally named "   "). Otherwise it is blank and
+    // cannot be allowed to collapse into intentional planless execution.
+    const planExists = requestedPlan !== '' && existsSync(requestedPlan);
+    if (!requestedPlan.trim() && !planExists) {
+      return refuseUnresolvedPlan(
+        `Requested plan '${requestedPlan}' is blank; refusing to substitute the worker's scope`
+      );
+    }
+    if (!planExists) {
+      return refuseUnresolvedPlan(
+        `Requested plan '${requestedPlan}' was not found; refusing to substitute the worker's scope`
+      );
+    }
+    try {
+      resolvedPlanDoc = readJson(requestedPlan);
+    } catch (error) {
+      return refuseUnresolvedPlan(
+        `Requested plan '${requestedPlan}' could not be read: ${error?.message ?? error}`
+      );
+    }
+    if (!resolvedPlanDoc || typeof resolvedPlanDoc !== 'object' || Array.isArray(resolvedPlanDoc)) {
+      return refuseUnresolvedPlan(
+        `Requested plan '${requestedPlan}' does not contain a usable plan`
+      );
+    }
+    const reservedId = findReservedMilestoneId(resolvedPlanDoc);
+    if (reservedId) {
+      return refuseUnresolvedPlan(
+        `Milestone id '${reservedId}' is reserved and cannot be used as a ledger key`
+      );
+    }
+    const milestones = resolvedPlanDoc.milestones;
+    if (milestoneSupplied) {
+      const requestedMilestone = opts.milestone;
+      const found = Array.isArray(milestones)
+        ? milestones.find(m => m && typeof m === 'object' && !Array.isArray(m) && m.id === requestedMilestone)
+        : null;
+      if (!found) {
+        return refuseUnresolvedPlan(
+          `Milestone '${requestedMilestone}' was not found in requested plan '${requestedPlan}'; refusing to substitute the worker's scope`
+        );
+      }
+      const problem = milestoneUsabilityProblem(found);
+      if (problem) {
+        return refuseUnresolvedPlan(
+          `Milestone '${requestedMilestone}' in requested plan '${requestedPlan}' is not usable: ${problem}`
+        );
+      }
+      resolvedPlanMilestone = found;
+    } else {
+      if (!Array.isArray(milestones) || milestones.length === 0) {
+        return refuseUnresolvedPlan(
+          `Requested plan '${requestedPlan}' does not contain a usable milestone plan`
+        );
+      }
+      const first = milestones[0];
+      const problem = milestoneUsabilityProblem(first);
+      if (problem) {
+        return refuseUnresolvedPlan(
+          `Requested plan '${requestedPlan}' does not contain a usable first milestone: ${problem}`
+        );
+      }
+      resolvedPlanMilestone = first;
+    }
+  }
+
   // Stage 1: init validates the coverage probes against the working tree
   // (per-probe hit ceiling) before any ledger exists, so a noisy probe fails
   // the command instead of shipping a busywork packet to every worker.
   let initialPlan;
   if (opts.command === 'init') {
     initialPlan = readJson(opts.plan);
+    const reservedId = findReservedMilestoneId(initialPlan);
+    if (reservedId) {
+      return refuseUnresolvedPlan(
+        `Milestone id '${reservedId}' is reserved and cannot be used as a ledger key`
+      );
+    }
     validateProbeHitCounts(initialPlan);
     if (opts.track) {
       initialPlan = { ...initialPlan, track: opts.track };
@@ -855,7 +1049,8 @@ export async function main(argv, deps = {}) {
     let result;
     try {
       result = await baseInvokeRole(role, packet, effectiveRunnerOptions);
-    } catch (error) {
+    } catch (cause) {
+      const error = role === 'strix-halo' ? publicReviewError(cause, mergedOptions) : publicRoleError(cause, mergedOptions);
       // Incident WQ-5: verify the durable ledger survived the invocation
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
@@ -870,7 +1065,7 @@ export async function main(argv, deps = {}) {
           try {
             ledger.recordUsage(milestoneId, {
               role,
-              slug,
+              slug: redactStructuredValue(slug, mergedOptions),
               duration_ms: elapsed,
               usage: undefined,
               status: error?.code || error?.name || 'ERROR',
@@ -898,19 +1093,12 @@ export async function main(argv, deps = {}) {
 
     const elapsed = Math.max(0, Date.now() - startTime);
     const duration_ms = typeof result?.duration_ms === 'number' ? result.duration_ms : elapsed;
-    if (result?.slug) slug = result.slug;
-    const usage = result?.usage;
-    let status = result?.status ?? result?.verdict ?? (result?.ok === false ? (result?.error ?? 'FAILED') : 'SUCCESS');
+    const observed = role === 'strix-halo' ? haloUsage(result, mergedOptions) : redactStructuredValue(result, mergedOptions);
+    if (observed?.slug) slug = observed.slug;
+    const usage = observed?.usage;
+    let status = observed?.status ?? observed?.verdict ?? (observed?.ok === false ? (observed?.error ?? 'FAILED') : 'SUCCESS');
 
-    let parsedResponse = null;
-    if (typeof result?.response === 'string') {
-      // Same accepted parser the spine uses, so fenced or narrated packets
-      // cannot silently skip declaration accounting.
-      const parsed = parseResponsePacket({ ok: true, response: result.response });
-      if (parsed.ok) parsedResponse = parsed.packet;
-    } else if (result?.response && typeof result.response === 'object') {
-      parsedResponse = result.response;
-    }
+    const parsedResponse = role === 'strix-halo' ? observed : redactStructuredValue(unwrapPacket(result), mergedOptions);
     if (parsedResponse && typeof parsedResponse === 'object') {
       if (typeof parsedResponse.status === 'string') status = parsedResponse.status;
       else if (typeof parsedResponse.verdict === 'string') status = parsedResponse.verdict;
@@ -922,7 +1110,7 @@ export async function main(argv, deps = {}) {
         try {
           ledger.recordUsage(milestoneId, {
             role,
-            slug,
+            slug: redactStructuredValue(slug, mergedOptions),
             duration_ms,
             usage,
             status: String(status || 'UNKNOWN'),
@@ -994,8 +1182,9 @@ export async function main(argv, deps = {}) {
       : (req) => nativeZen(req, mergedZenOpts);
     let verdict;
     try {
-      verdict = await baseInvokeZen(request);
-    } catch (error) {
+      verdict = zenReceipt(await baseInvokeZen(request), Error, Error, {}, mergedZenOpts);
+    } catch (cause) {
+      const error = publicReviewError(cause, mergedZenOpts);
       // Incident WQ-5: verify the durable ledger survived the invocation
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
@@ -1010,7 +1199,7 @@ export async function main(argv, deps = {}) {
           try {
             ledger.recordUsage(milestoneId, {
               role: 'zen',
-              slug,
+              slug: redactStructuredValue(slug, mergedZenOpts),
               duration_ms: elapsed,
               usage: undefined,
               status: error?.code || error?.name || 'ERROR',
@@ -1047,7 +1236,7 @@ export async function main(argv, deps = {}) {
         try {
           ledger.recordUsage(milestoneId, {
             role: 'zen',
-            slug,
+            slug: redactStructuredValue(slug, mergedZenOpts),
             duration_ms,
             usage,
             status: String(status),
@@ -1121,7 +1310,8 @@ export async function main(argv, deps = {}) {
       } else {
         result = await invoke(role, rolePacket, { timeout: roleTimeoutMs(role), ...spineRunnerOptions, ...specialistOptions });
       }
-    } catch (error) {
+    } catch (cause) {
+      const error = normalizedRole === 'strix-halo' ? publicReviewError(cause, mergedSpecialistOpts) : publicRoleError(cause, mergedSpecialistOpts);
       // Incident WQ-5: verify the durable ledger survived the invocation
       // before recording anything, so a violation is never saved over.
       if (ledgerOpen) {
@@ -1136,7 +1326,7 @@ export async function main(argv, deps = {}) {
           try {
             ledger.recordUsage(milestoneId, {
               role,
-              slug,
+              slug: redactStructuredValue(slug, mergedSpecialistOpts),
               duration_ms: elapsed,
               usage: undefined,
               status: error?.code || error?.name || 'ERROR',
@@ -1164,19 +1354,14 @@ export async function main(argv, deps = {}) {
 
     const elapsed = Math.max(0, Date.now() - startTime);
     const duration_ms = typeof result?.duration_ms === 'number' ? result.duration_ms : elapsed;
-    if (result?.slug) slug = result.slug;
-    const usage = result?.usage;
-    let status = result?.status ?? result?.verdict ?? (result?.ok === false ? (result?.error ?? 'FAILED') : 'SUCCESS');
+    const observed = normalizedRole === 'strix-halo' ? haloUsage(result, mergedSpecialistOpts) : redactStructuredValue(result, mergedSpecialistOpts);
+    if (observed?.slug) slug = observed.slug;
+    const usage = observed?.usage;
+    let status = observed?.status ?? observed?.verdict ?? (observed?.ok === false ? (observed?.error ?? 'FAILED') : 'SUCCESS');
 
-    let parsedResponse = null;
-    if (typeof result === 'string') {
+    let parsedResponse = normalizedRole === 'strix-halo' ? observed : unwrapPacket(result);
+    if (role !== 'strix-halo' && typeof result === 'string') {
       try { parsedResponse = JSON.parse(result); } catch {}
-    } else if (typeof result?.response === 'string') {
-      try { parsedResponse = JSON.parse(result.response); } catch {}
-    } else if (result?.response && typeof result.response === 'object') {
-      parsedResponse = result.response;
-    } else if (result && typeof result === 'object') {
-      parsedResponse = result;
     }
 
     if (parsedResponse && typeof parsedResponse === 'object') {
@@ -1190,10 +1375,10 @@ export async function main(argv, deps = {}) {
         try {
           ledger.recordUsage(milestoneId, {
             role,
-            slug,
+            slug: redactStructuredValue(slug, mergedSpecialistOpts),
             duration_ms,
             usage,
-            status: String(status || 'UNKNOWN'),
+            status: redactStructuredValue(String(status || 'UNKNOWN'), mergedSpecialistOpts),
           });
           ledger.save(opts.ledger);
         } catch {}
@@ -1202,7 +1387,7 @@ export async function main(argv, deps = {}) {
     // Same status string the ledger usage entry records for this invocation.
     await emitEvent({
       role, milestone: milestoneId, event: 'end',
-      status: String(status || 'UNKNOWN'),
+      status: redactStructuredValue(String(status || 'UNKNOWN'), mergedSpecialistOpts),
       durationMs: duration_ms,
     });
     return result;
@@ -1298,9 +1483,14 @@ export async function main(argv, deps = {}) {
     defaultMode: 'auto',
   });
 
+  const nativeProvider =
+    typeof deps.invokeSpecialist !== 'function' &&
+    typeof deps.invokeRole !== 'function' &&
+    typeof deps.invokeHalo !== 'function';
   controller = new SteamrollerController({
     ledgerPath: opts.ledger,
     lightweightLogPath: deps.lightweightLogPath ?? join(dirname(resolve(opts.ledger)), 'lightweight-runs.jsonl'),
+    nativeProvider,
     modelRouter: new ModelRouter({
       ...(deps.runnerOptions ?? {}),
       ...(explicitProvider !== undefined ? { provider: resolvedProvider } : {}),
@@ -1322,18 +1512,31 @@ export async function main(argv, deps = {}) {
     opts.command === 'run' &&
     (opts.track === 'L' ||
       (!existsSync(opts.ledger) &&
-        !opts.plan &&
+        opts.plan === undefined &&
         typeof opts.task === 'string' &&
         opts.task.trim() &&
         controller.classifyTrack({ task: opts.task, trackOverride: opts.track }).track === 'L'));
 
   if (isTrackLRun) {
-    const planDoc = opts.plan && existsSync(opts.plan) ? readJson(opts.plan) : null;
-    const planMilestone = planDoc?.milestones?.find(m => !opts.milestone || m.id === opts.milestone) ?? null;
+    if (existsSync(opts.ledger)) {
+      const existing = AuthoritativeLedger.load(opts.ledger);
+      if (existing.directSession() || existing.directSession(opts.milestone ?? existing.nextMilestone())?.status === 'SUBMITTED') {
+        throw new Error('Cannot run Track L over direct work');
+      }
+    }
+    // The run-level guard above already refused every supplied-but-unresolvable
+    // plan and selected the requested/first milestone. An omitted --plan is
+    // intentional planless execution.
+    const planDoc = planSupplied ? resolvedPlanDoc : null;
+    const planMilestone = planSupplied ? resolvedPlanMilestone : null;
     const taskText = opts.task || planMilestone?.objective || planDoc?.goal || 'Lightweight Track L task';
     const goalText = planDoc?.goal || opts.task || '';
-    const boundedScope = planMilestone?.bounded_scope ?? [];
-    const acceptanceCriteria = planMilestone?.acceptance_criteria ?? [];
+    // Normalize once here: a scalar scope is one entry, never a character
+    // spread, and the same array is used for packets, digests and ledgers.
+    const boundedScope = normalizeBoundedScope(planMilestone?.bounded_scope ?? []);
+    const acceptanceCriteria = Array.isArray(planMilestone?.acceptance_criteria)
+      ? planMilestone.acceptance_criteria
+      : [];
     const planVersion = planDoc?.plan_version ?? 1;
     const planningInputDigest = computePlanningInputDigest({
       task: taskText,
@@ -1399,16 +1602,46 @@ export async function main(argv, deps = {}) {
     controller.openLedger({
       ledgerPath: opts.ledger,
       plan: initialPlan,
-      track: opts.track,
+      track: opts.command === 'init' ? opts.track : null,
       handleSignals: deps.handleSignals ?? true,
     });
     ledgerOpen = true;
     switch (opts.command) {
+      case 'begin': {
+        const handoff = controller.beginDirect(opts.milestone, { escalate: opts.escalate });
+        return { code: 0, out: { ...handoff, state: controller.state } };
+      }
+      case 'assist': {
+        const out = await controller.directAssistant(opts.role, opts);
+        const failed = out.verified === false ||
+          out.status === 'NEEDS_INSPECTION' || out.status === 'BLOCKED';
+        return {
+          code: failed ? 2 : 0,
+          out,
+        };
+      }
+      case 'finish-halo':
+      case 'submit': {
+        const result = opts.command === 'finish-halo'
+          ? await controller.finishHalo(opts.reviewId, opts.conversationId)
+          : await controller.submitDirect(readJson(opts.packet === '-' ? 0 : opts.packet), {
+          milestoneId: opts.milestone, escalate: opts.escalate,
+        });
+        const staged = result.status === 'STAGED' || result.status === 'HALO_ACCEPTED';
+        return {
+          code: result.verified || staged || ['HALO_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(result.status) ? 0 : 2,
+          out: {
+            ...result, next_milestone: controller.ledger.nextMilestone(),
+            global_completion: result.verified ? controller.declareGlobalCompletion() : null,
+            state: controller.state,
+          },
+        };
+      }
       case 'init':
       case 'status': {
         const out = {
           state: controller.state,
-          next_milestone: nextEligible(controller.state),
+          next_milestone: controller.ledger.nextMilestone(),
           needs_alt: recommendNeedsAlt(controller.state.evidence, controller.state._verification_history),
         };
         const rollup = computeUsageRollup(controller.state);
@@ -1442,10 +1675,26 @@ export async function main(argv, deps = {}) {
             adopted: false,
           },
         };
-      case 'tactical-replan':
-        return { code: 0, out: { state: controller.adoptTacticalReplan(readJson(opts.plan)) } };
-      case 'replan':
-        return { code: 0, out: { state: controller.adoptReplan(readJson(opts.plan)) } };
+      case 'tactical-replan': {
+        const plan = readJson(opts.plan);
+        const reservedId = findReservedMilestoneId(plan);
+        if (reservedId) {
+          return refuseUnresolvedPlan(
+            `Milestone id '${reservedId}' is reserved and cannot be used as a ledger key`
+          );
+        }
+        return { code: 0, out: { state: controller.adoptTacticalReplan(plan) } };
+      }
+      case 'replan': {
+        const plan = readJson(opts.plan);
+        const reservedId = findReservedMilestoneId(plan);
+        if (reservedId) {
+          return refuseUnresolvedPlan(
+            `Milestone id '${reservedId}' is reserved and cannot be used as a ledger key`
+          );
+        }
+        return { code: 0, out: { state: controller.adoptReplan(plan) } };
+      }
       case 'recover': {
         if (!opts.evidence) throw new Error('--evidence is required');
         // #175: the interrupted invocation's end is observed here, not by its
@@ -1464,6 +1713,9 @@ export async function main(argv, deps = {}) {
         return { code: review.verified ? 0 : 2, out: { review, state: controller.state } };
       }
       case 'run': {
+        if (controller.ledger.directSession()) {
+          throw new Error('Direct work is active; use submit or recover with observed evidence');
+        }
         const classification = controller.classifyTrack({
           task: opts.task || controller.state.goal,
           targetFiles: controller.state.milestones.flatMap(m => m.bounded_scope ?? []),
@@ -1476,19 +1728,24 @@ export async function main(argv, deps = {}) {
           controller.setTrack(effectiveTrack);
         }
         const results = [];
-        let id = opts.milestone ?? nextEligible(controller.state);
+        let id = opts.milestone ?? controller.ledger.nextMilestone();
+        if (!id && controller.ledger.integrated && !controller.state.completed_milestones.length) {
+          id = '@final';
+        }
         while (id) {
           const result = await controller.runMilestone(id, {
             track: effectiveTrack,
             highRisk: Boolean(opts.escalate),
           });
           results.push({ milestone_id: id, ...result });
-          if (!result.verified) {
+          if (!result.verified && result.status !== 'HALO_ACCEPTED') {
             return {
               code: 2,
               out: {
                 track: effectiveTrack,
                 assurance_badge: 'ZEN_DURABLE',
+                status: result.status,
+                verified: result.verified,
                 halo_status: result.halo_status ?? null,
                 ...(result.status === 'AWAITING_PLANNING_DECISION' || result.status === 'NEEDS_REPLAN'
                   ? {
@@ -1506,9 +1763,9 @@ export async function main(argv, deps = {}) {
             };
           }
           if (!opts.all || opts.milestone) break;
-          id = nextEligible(controller.state);
+          id = controller.ledger.nextMilestone();
         }
-        const remaining = nextEligible(controller.state);
+        const remaining = controller.ledger.nextMilestone();
         const completion = remaining === null && controller.state.completed_milestones.length === controller.state.milestones.length
           ? controller.declareGlobalCompletion() : null;
         return {

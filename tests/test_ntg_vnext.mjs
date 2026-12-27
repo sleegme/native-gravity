@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { legacyLedger } from './fixtures/legacy-ledger.mjs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,14 +70,18 @@ function harness(t, { zen = () => 'GO' } = {}) {
       }
       const contract = JSON.parse(packet.task.slice(packet.task.indexOf('\n') + 1));
       contracts.push(contract);
-      if (role === 'puma') {
+      if (contract.track === 'L' && runnerOptions.bobcatAccess !== 'read_only') {
+        writeFileSync(join(dir, 'README.md'), 'corrected');
+        return envelope({ status: 'READY', changes_made: ['README.md'], verification_evidence: observed });
+      }
+      if (role === 'puma' || runnerOptions.bobcatAccess === 'no_shell') {
         return envelope({
           status: 'READY',
           changes_made: contract.bounded_scope?.length ? contract.bounded_scope : ['updated'],
           verification_evidence: observed,
         });
       }
-      if (role === 'jaguar') {
+      if (role === 'jaguar' || runnerOptions.bobcatAccess === 'read_only') {
         return envelope({
           status: 'READY',
           facts: ['observed target'],
@@ -102,22 +107,26 @@ function harness(t, { zen = () => 'GO' } = {}) {
       const verdict = zen(request);
       return {
         milestone_id: request.milestone_id, plan_version: request.plan_version, result_ref: request.result_ref,
-        verdict, verification_evidence: observed, ...(verdict === 'NO-GO' ? { repair_needs: 'fix content' } : {}),
+        verdict, verification_evidence: request.candidates
+          ? request.contract.acceptance_criteria.map(criterion => ({ ...observed[0], criterion }))
+          : observed,
+        ...(verdict === 'NO-GO' ? { repair_needs: 'fix content' } : {}),
       };
     },
   };
   const write = (name, value) => { const p = join(dir, name); writeFileSync(p, JSON.stringify(value)); return p; };
   // Each call is a fresh process-equivalent context: state comes only from the ledger file.
-  const cli = (...argv) => main([argv[0], '--ledger', ledger, ...argv.slice(1)], deps);
+  const cli = (...argv) => main([argv[0], '--ledger', ledger, ...argv.slice(1)],
+    argv.includes('L') ? { ...deps, runnerOptions: { coverageCwd: dir } } : deps);
   return { cli, calls, timeouts, escalations, contracts, write, ledger };
 }
 
-test('run --all promotes milestones in dependency order and declares completion only after each Zen GO', async t => {
+test('run --all stages milestones in dependency order and declares completion only after final Zen GO', async t => {
   const h = harness(t);
   await h.cli('init', '--plan', h.write('plan.json', plan()));
   const { code, out } = await h.cli('run', '--all');
   assert.equal(code, 0);
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer', 'strix-halo', 'zen:one', 'bulldozer', 'strix-halo', 'zen:two']);
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat', 'strix-halo', 'bobcat', 'strix-halo', 'zen:@final']);
   assert.deepEqual(out.state.completed_milestones, ['one', 'two']);
   assert.ok(out.global_completion);
 });
@@ -143,12 +152,11 @@ for (const status of ['BLOCKED', 'NEEDS_DEEP']) {
           escalation_needs: ['Diagnose the failed invariant without weakening acceptance'],
         });
       },
-      invokeSpecialist: () => assert.fail('must not dispatch a disabled repair worker'),
       invokeZen: () => assert.fail('blocked or escalated work must not reach Zen'),
     };
     const result = await main(['run', '--ledger', h.ledger, '--track', 'M'], deps);
     assert.equal(result.code, 2);
-    assert.deepEqual(calls, ['piledriver', 'bulldozer']);
+    assert.deepEqual(calls, ['piledriver', 'bobcat']);
     const state = AuthoritativeLedger.load(h.ledger).getState();
     assert.equal(state.current_milestone, null);
     assert.deepEqual(state.completed_milestones, []);
@@ -159,7 +167,7 @@ for (const status of ['BLOCKED', 'NEEDS_DEEP']) {
     assert.deepEqual(state.evidence.one.failure_evidence[0].evidence.verification_evidence, observed);
     assert.deepEqual(state.evidence.one.failure_evidence[0].escalation_needs,
       ['Diagnose the failed invariant without weakening acceptance']);
-    assert.deepEqual(state.usage.one.map(entry => entry.role), ['bulldozer']);
+    assert.deepEqual(state.usage.one.map(entry => entry.role), ['bobcat']);
     assert.deepEqual((await h.cli('status')).out.state, state);
   });
 }
@@ -177,10 +185,12 @@ test('Zen NO-GO stops the run with exit 2 once the repair budget is spent; a rer
   // plain question for the user.
   assert.equal(first.out.results[0].verified, false);
   assert.ok(first.out.results[0].question.includes('one'));
+  assert.equal((await h.cli('run')).code, 2);
+  await h.cli('replan', '--plan', h.write('retry.json', plan('v2', ['one'])));
   const second = await h.cli('run');
   assert.equal(second.code, 0);
   assert.deepEqual(second.out.state.completed_milestones, ['one']);
-  assert.deepEqual(h.calls, ['bobcat', 'zen:one', 'bulldozer', 'zen:one', 'bulldozer', 'zen:one']);
+  assert.deepEqual(h.calls, ['bobcat', 'zen:one', 'bobcat', 'strix-halo', 'zen:one', 'bobcat', 'zen:one']);
   assert.equal(second.out.state.evidence.initial_planning.v1.status, 'SKIPPED');
   assert.equal(second.out.state.evidence.initial_planning.v1.invoked, false);
 });
@@ -324,7 +334,8 @@ test('status surfaces NEEDS_ALT recommendations derived from durable failure his
     handleSignals: false,
     requireInitialPlanning: false,
     invokeZen: async () => { throw new Error('zen must not run'); },
-    invokeRole: async () => ({ ok: false, error: 'TIMEOUT', role: 'bulldozer', slug: 'gemini-3.8-flash-high' }),
+    invokeRole: async role => role === 'instinct' ? envelope({ recommendation: 'inspect' })
+      : ({ ok: false, error: 'TIMEOUT', role: 'bobcat', slug: 'gemini-3.8-flash-high' }),
   };
   writeFileSync(join(dir, 'plan.json'), JSON.stringify(plan('v1', ['one'])));
   await main(['init', '--ledger', ledger, '--plan', join(dir, 'plan.json')], deps);
@@ -787,7 +798,7 @@ test('NTG_ZEN_MODEL overrides the resolved Zen slug and fails closed without a m
 
 test('usage telemetry: records per-role entries in ledger and surfaces rollup in status', async t => {
   const h = harness(t);
-  await h.cli('init', '--plan', h.write('plan.json', plan('v1', ['one'])));
+  legacyLedger(plan('v1', ['one'])).save(h.ledger);
 
   const customDeps = {
     handleSignals: false,
@@ -806,7 +817,7 @@ test('usage telemetry: records per-role entries in ledger and surfaces rollup in
               plan_version: 'v1',
               evidence_basis: observed,
             },
-            { caller: 'bobcat' }
+            { caller: 'bulldozer' }
           );
         }
         return {
@@ -920,7 +931,7 @@ test('usage telemetry: records per-role entries in ledger and surfaces rollup in
 
 test('usage telemetry: native specialist delegations are recorded through the real runner invocation', async t => {
   const h = harness(t);
-  await h.cli('init', '--plan', h.write('plan.json', coordinatorTrackSPlan()));
+  legacyLedger(coordinatorTrackSPlan()).save(h.ledger);
   const dir = mkdtempSync(join(tmpdir(), 'ntg-native-agy-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const agy = join(dir, 'agy.mjs');
@@ -1012,7 +1023,7 @@ console.log(JSON.stringify({
 
 test('usage telemetry: fabricated delegation duration and usage never become measured accounting', async t => {
   const h = harness(t);
-  await h.cli('init', '--plan', h.write('plan.json', coordinatorTrackSPlan()));
+  legacyLedger(coordinatorTrackSPlan()).save(h.ledger);
   const dir = mkdtempSync(join(tmpdir(), 'ntg-native-agy-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const agy = join(dir, 'agy.mjs');
@@ -1095,7 +1106,7 @@ console.log(JSON.stringify({
 
 test('usage telemetry: response-body usage never replaces absent transport usage', async t => {
   const h = harness(t);
-  await h.cli('init', '--plan', h.write('plan.json', coordinatorTrackSPlan()));
+  legacyLedger(coordinatorTrackSPlan()).save(h.ledger);
 
   const deps = {
     handleSignals: false,
@@ -1172,7 +1183,7 @@ test('usage telemetry: initial plan cannot manufacture measured usage (G3-1)', a
 
 test('usage telemetry: malformed persisted usage cannot make status throw (G3-2)', async t => {
   const h = harness(t);
-  await h.cli('init', '--plan', h.write('plan.json', coordinatorTrackSPlan()));
+  legacyLedger(coordinatorTrackSPlan()).save(h.ledger);
 
   const deps = {
     handleSignals: false,
@@ -1293,18 +1304,18 @@ test('run applies per-role timeout defaults without --timeout; explicit override
   let ledger = await make();
   let res = await main(['run', '--ledger', ledger], deps);
   assert.equal(res.code, 0);
-  assert.deepEqual(seen.at(-1), ['bulldozer', 3600000]);
+  assert.deepEqual(seen.at(-1), ['bobcat', 3600000]);
 
   ledger = await make();
   res = await main(['run', '--ledger', ledger, '--timeout', '5'], deps);
   assert.equal(res.code, 0);
-  assert.deepEqual(seen.at(-1), ['bulldozer', 5000]);
+  assert.deepEqual(seen.at(-1), ['bobcat', 5000]);
 
   process.env.NTG_RUNNER_TIMEOUT_S = '7';
   ledger = await make();
   res = await main(['run', '--ledger', ledger], deps);
   assert.equal(res.code, 0);
-  assert.deepEqual(seen.at(-1), ['bulldozer', 7000]);
+  assert.deepEqual(seen.at(-1), ['bobcat', 7000]);
 });
 
 function reviewFixture(t) {
@@ -1462,14 +1473,15 @@ test('tactical-replan bumps plan_version and marks prior Zen GO verdicts STALE',
   assert.equal(disk._verification_history.some(v => v.is_stale === true && v.plan_version === 'v1'), true);
 });
 
-test('run --track L executes via SteamrollerController and auto-selects Puma/Jaguar without preferredRole (#235)', async t => {
+test('run --track L auto-selects limited Bobcat without preferredRole (#235)', async t => {
   const h = harness(t);
   const { code, out } = await h.cli('run', '--track', 'L', '--task', 'Fix README typo');
   assert.equal(code, 0);
   assert.equal(out.track, 'L');
   assert.equal(out.assurance_badge, 'HALO_LIGHTWEIGHT');
-  assert.equal(out.results[0].worker_role, 'puma');
-  assert.ok(h.calls.includes('puma'));
+  assert.equal(out.results[0].worker_role, 'bobcat');
+  assert.equal(out.results[0].bobcat_access, 'no_shell');
+  assert.ok(h.calls.includes('bobcat'));
   assert.ok(h.calls.includes('strix-halo'));
   assert.equal(h.calls.some(c => c.startsWith('zen:')), false);
   assert.equal(existsSync(h.ledger), false);
@@ -1483,13 +1495,21 @@ test('run --track L executes via SteamrollerController and auto-selects Puma/Jag
   assert.equal(entries[0].planning_pass.decision_reason, 'bounded_clear_track_l_task');
   assert.equal(entries[1].status, 'COMPLETED');
   assert.equal(entries[1].assurance_badge, 'HALO_LIGHTWEIGHT');
-  assert.equal(entries[1].worker_role, 'puma');
+  assert.equal(entries[1].worker_role, 'bobcat');
 
-  // Read-only locate/inspect task routes automatically to Jaguar and skips Piledriver even when path contains architecture.md
-  const jagRes = await h.cli('run', '--track', 'L', '--task', 'Locate all references in docs/architecture.md');
+  // Facts alone cannot bind a planless review. A scoped discovery still succeeds.
+  const discovery = ['run', '--track', 'L', '--task', 'Locate all references in docs/architecture.md'];
+  const unbound = await h.cli(...discovery);
+  assert.equal(unbound.code, 2);
+  assert.equal(unbound.out.results[0].bobcat_access, 'read_only');
+  assert.ok(!unbound.out.assurance_badge);
+  const scope = plan('v1', ['docs']);
+  scope.milestones[0].bounded_scope = ['README.md'];
+  const jagRes = await h.cli(...discovery, '--plan', h.write('docs.json', scope));
   assert.equal(jagRes.code, 0);
-  assert.equal(jagRes.out.results[0].worker_role, 'jaguar');
-  assert.ok(h.calls.includes('jaguar'));
+  assert.equal(jagRes.out.results[0].worker_role, 'bobcat');
+  assert.equal(jagRes.out.results[0].bobcat_access, 'read_only');
+  assert.ok(h.calls.includes('bobcat'));
   assert.equal(h.calls.includes('piledriver'), false);
 });
 
@@ -1525,6 +1545,7 @@ test('run --track L --escalate verifies with Zen and persists ZEN_DURABLE to lig
   assert.equal(existsSync(h.ledger), true);
   const disk = AuthoritativeLedger.load(h.ledger).getState();
   assert.ok(disk.completed_milestones.includes(runId));
+  assert.deepEqual(disk.milestones.find(m => m.id === runId).bounded_scope, ['README.md']);
   assert.equal(disk.verification[runId]?.verdict, 'GO');
 });
 
@@ -1550,7 +1571,7 @@ test('run --track M enforces mandatory strix-halo before Zen and rejects on Halo
   assert.equal(code, 0);
   assert.equal(out.track, 'M');
   assert.equal(out.assurance_badge, 'ZEN_DURABLE');
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer', 'strix-halo', 'zen:one']);
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat', 'strix-halo', 'zen:one']);
 
   const dir = mkdtempSync(join(tmpdir(), 'ntg-vnext-revise-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1814,7 +1835,7 @@ test('PO mandatory initial Piledriver planning pass: runs once per plan_version 
   await h.cli('init', '--plan', h.write('plan.json', plan('v1', ['one', 'two'])));
   const m1 = await h.cli('run');
   assert.equal(m1.code, 0);
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer', 'strix-halo', 'zen:one']);
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat', 'strix-halo']);
   const afterM1 = AuthoritativeLedger.load(h.ledger).getState();
   assert.equal(afterM1.evidence.initial_planning.v1.status, 'COMPLETED');
   assert.equal(afterM1.evidence.initial_planning.v1.adopted, false);
@@ -1822,7 +1843,7 @@ test('PO mandatory initial Piledriver planning pass: runs once per plan_version 
   // Fresh-process resume for m2 skips Piledriver (already recorded for v1).
   const m2 = await h.cli('run');
   assert.equal(m2.code, 0);
-  assert.deepEqual(h.calls, ['piledriver', 'bulldozer', 'strix-halo', 'zen:one', 'bulldozer', 'strix-halo', 'zen:two']);
+  assert.deepEqual(h.calls, ['piledriver', 'bobcat', 'strix-halo', 'bobcat', 'strix-halo', 'zen:@final']);
 
   // Tactical replan bumps plan_version -> v2 (Track M multi-milestone), requiring one fresh Piledriver advisory pass for v2.
   const replanned = await h.cli('tactical-replan', '--plan', h.write('plan-v2.json', plan('v2', ['one', 'two'])));
@@ -1830,9 +1851,9 @@ test('PO mandatory initial Piledriver planning pass: runs once per plan_version 
   const v2Run = await h.cli('run');
   assert.equal(v2Run.code, 0);
   assert.deepEqual(h.calls, [
-    'piledriver', 'bulldozer', 'strix-halo', 'zen:one',
-    'bulldozer', 'strix-halo', 'zen:two',
-    'piledriver', 'bulldozer', 'strix-halo', 'zen:one',
+    'piledriver', 'bobcat', 'strix-halo',
+    'bobcat', 'strix-halo', 'zen:@final',
+    'piledriver', 'bobcat', 'strix-halo',
   ]);
   const afterV2 = AuthoritativeLedger.load(h.ledger).getState();
   assert.equal(afterV2.evidence.initial_planning.v2.status, 'COMPLETED');
@@ -1882,7 +1903,7 @@ test('PO mandatory initial Piledriver planning pass: runs once per plan_version 
   assert.equal(lwFirst.planning_pass.invoked, true);
   assert.equal(lwFirst.planning_pass.adopted, false);
   assert.equal(lwFirst.record.planning_pass.status, 'COMPLETED');
-  assert.deepEqual(lwCalls, ['piledriver:lw-plan-1:1', 'worker:puma', 'strix-halo']);
+  assert.deepEqual(lwCalls, ['piledriver:lw-plan-1:1', 'worker:bobcat', 'strix-halo']);
 
   // Resume / re-run for same (runId, planVersion) skips Piledriver.
   await lwController.runTrackL({
@@ -1892,7 +1913,7 @@ test('PO mandatory initial Piledriver planning pass: runs once per plan_version 
     acceptanceCriteria: ['typo fixed'],
     planVersion: 1,
   });
-  assert.deepEqual(lwCalls, ['piledriver:lw-plan-1:1', 'worker:puma', 'strix-halo', 'worker:puma', 'strix-halo']);
+  assert.deepEqual(lwCalls, ['piledriver:lw-plan-1:1', 'worker:bobcat', 'strix-halo', 'worker:bobcat', 'strix-halo']);
 
   // 3. Fail-closed when Piledriver is required (e.g. Track M or --piledriver always) and both candidates (Carbon High, Argon High) are unavailable.
   const failDir = mkdtempSync(join(tmpdir(), 'ntg-piledriver-unavail-'));
@@ -2387,7 +2408,7 @@ test('real /ntg CLI decision protocol requires digest-bound Steamroller decision
     },
     invokeZen: async (req) => ({
       milestone_id: req.milestone_id, plan_version: req.plan_version, result_ref: req.result_ref,
-      verdict: 'GO', verification_evidence: observed,
+      verdict: 'GO', verification_evidence: req.contract.acceptance_criteria.map(criterion => ({ ...observed[0], criterion })),
     }),
   };
 
@@ -2891,7 +2912,8 @@ test('selective Piledriver: idempotency, always override over SKIPPED, Tactical/
   // Tactical Replan: v1 -> v2 (multi-milestone Track M -> auto invokes Piledriver!)
   controller.adoptTacticalReplan(plan('v2', ['one', 'two']));
   const runV2M1 = await controller.runMilestone('one');
-  assert.equal(runV2M1.verified, true);
+  assert.equal(runV2M1.verified, false);
+  assert.equal(runV2M1.status, 'HALO_ACCEPTED');
   assert.equal(plannerCalls, 2, 'Tactical replan to v2 Track M must invoke Piledriver');
   assert.equal(controller.state.evidence.initial_planning.v2.status, 'COMPLETED');
   assert.equal(controller.state.evidence.initial_planning.v2.invoked, true);
@@ -3902,7 +3924,7 @@ process.exit(0);
       failureReason: 'Same-class repeated failure',
       triggerInstinct: true,
     });
-    assert.equal(recOut.bulldozer_slug, 'gemini-2.5-pro');
+    assert.equal(recOut.bobcat_slug, 'gemini-2.5-flash');
     assert.equal(recOut.instinct_invoked, true);
     assert.equal(recOut.instinct_slug, 'gemini-2.5-pro');
     assert.equal(recCalls.length, 2);
@@ -3939,7 +3961,7 @@ process.exit(0);
             provider: sOpts?.provider ?? pkt?.provider,
           };
         }
-        return { status: 'READY', changes_made: ['one.txt'], provider: sOpts?.provider ?? pkt?.provider };
+        return { status: 'READY', changes_made: ['docs/README.md'], provider: sOpts?.provider ?? pkt?.provider };
       },
     });
     const perCallRoute = defaultCtrl.selectWorkerRoute({
@@ -3950,7 +3972,8 @@ process.exit(0);
       isMechanicalEdit: true,
       provider: 'google-ai-studio',
     });
-    assert.equal(perCallRoute.role, 'puma');
+    assert.equal(perCallRoute.role, 'bobcat');
+    assert.equal(perCallRoute.bobcatAccess, 'no_shell');
     assert.equal(perCallRoute.slug, 'gemini-2.5-flash-lite');
     const perCallRes = await defaultCtrl.runTrackL({
       runId: 'run-per-call-studio',
@@ -3969,7 +3992,7 @@ process.exit(0);
     const haloCall = perCallSeen.find((c) => c.step === 'strix-halo');
     assert.equal(plannerCall?.reqProvider, 'google-ai-studio');
     assert.equal(plannerCall?.optProvider, 'google-ai-studio');
-    assert.equal(workerCall?.step, 'puma');
+    assert.equal(workerCall?.step, 'bobcat');
     assert.equal(workerCall?.pktProvider, 'google-ai-studio');
     assert.equal(workerCall?.optProvider, 'google-ai-studio');
     assert.equal(haloCall?.pktProvider, 'google-ai-studio');
@@ -4391,9 +4414,7 @@ test('PR #247 re-review: resolveZenModel authority check, un-clamped deadlineMs,
 
     // 3. P2-4 / P1-1 / P1-3: hostStudioDelegateHandler routes Studio bulldozer -> strix-halo through host runtime
     const ledgerPath = join(dir, 'ledger.json');
-    const planPath = join(dir, 'plan.json');
-    writeFileSync(planPath, JSON.stringify(coordinatorTrackSPlan()));
-    await main(['init', '--ledger', ledgerPath, '--plan', planPath, '--track', 'S'], { handleSignals: false });
+    legacyLedger(coordinatorTrackSPlan()).save(ledgerPath);
 
     let haloPromptSeen = '';
     const runRes = await main(
@@ -4600,7 +4621,7 @@ test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor au
     const specPreSpawn = await ctrlEmptyCatalog.invokeSpecialist(
       'strix-halo',
       { milestone_id: 'M1', candidate_id_or_run_id: 'c-ctrl-1' },
-      { caller: 'bulldozer' }
+      { caller: 'steamroller' }
     );
     assert.equal(specPreSpawn.provider, 'google-ai-studio');
     assert.equal(specPreSpawn.fallback_from, 'agy');
@@ -4637,7 +4658,7 @@ test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor au
     const specMissingBin = await ctrlMissingBin.invokeSpecialist(
       'jaguar',
       { task: 'Find facts' },
-      { caller: 'bulldozer' }
+      { caller: 'steamroller' }
     );
     assert.equal(specMissingBin.provider, 'google-ai-studio');
     assert.equal(specMissingBin.fallback_from, 'agy');
@@ -4672,7 +4693,7 @@ test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor au
         ctrlAmbient.invokeSpecialist(
           'strix-halo',
           { milestone_id: 'M1' },
-          { caller: 'bulldozer' }
+          { caller: 'steamroller' }
         ),
       /refusing to spawn/i
     );
@@ -4715,7 +4736,7 @@ test('PR #247 Round 4: SteamrollerController native Halo and Specialist honor au
         ctrlExpired.invokeSpecialist(
           'strix-halo',
           { milestone_id: 'M1' },
-          { caller: 'bulldozer', deadlineMs: Date.now() - 10 }
+          { caller: 'steamroller', deadlineMs: Date.now() - 10 }
         ),
       (err) => err?.code === 'ETIMEDOUT' && err?.error === 'TIMEOUT'
     );
@@ -4809,7 +4830,7 @@ esac
         ctrlDeadline.invokeSpecialist(
           'strix-halo',
           { milestone_id: 'M1' },
-          { caller: 'bulldozer' }
+          { caller: 'steamroller' }
         ),
       (err) => err?.error === 'TIMEOUT' || /TIMEOUT|wall-clock deadline/i.test(String(err?.message))
     );

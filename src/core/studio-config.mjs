@@ -305,11 +305,11 @@ export function redactStudioKey(text, optsOrKey = {}) {
     if (typeof val !== "string") return;
     const trimmed = val.trim();
     if (trimmed.length === 0) return;
-    candidates.add(trimmed);
-    candidates.add(encodeURIComponent(trimmed));
-    if (val !== trimmed) {
-      candidates.add(val);
-      candidates.add(encodeURIComponent(val));
+    for (const key of val === trimmed ? [val] : [val, trimmed]) {
+      candidates.add(key);
+      candidates.add(encodeURIComponent(key));
+      // Form queries encode spaces as '+' and escape e.g. literal '~'.
+      candidates.add(new URLSearchParams({ key }).toString().slice(4));
     }
   };
 
@@ -325,15 +325,15 @@ export function redactStudioKey(text, optsOrKey = {}) {
     }
   }
 
-  if (candidates.size === 0) {
-    return text;
-  }
-
   const ordered = [...candidates].sort((a, b) => b.length - a.length);
   let redacted = text;
   for (const token of ordered) {
-    if (redacted.includes(token)) {
-      redacted = redacted.split(token).join("[redacted]");
+    // Only percent octets are case insensitive, never the key itself.
+    if (!token.includes("%")) redacted = redacted.replaceAll(token, "[redacted]");
+    else if (redacted.includes("%")) {
+      const pattern = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/%[\da-f]{2}/gi, octet => octet.replace(/[a-f]/gi, c => `[${c.toUpperCase()}${c.toLowerCase()}]`));
+      redacted = redacted.replace(new RegExp(pattern, "g"), "[redacted]");
     }
   }
   return redacted;
@@ -666,7 +666,9 @@ function resolveStudioModelInternal(role, opts = {}, preloaded = null) {
   return Object.freeze({
     role: normalized,
     provider: PROVIDER_STUDIO,
-    model: STUDIO_ROLE_DEFAULT_MODELS[normalized],
+    model: normalized === "bobcat" && ["read_only", "no_shell", "read_only_no_shell"].includes(opts.bobcatAccess)
+      ? STUDIO_ROLE_DEFAULT_MODELS.jaguar
+      : STUDIO_ROLE_DEFAULT_MODELS[normalized],
     source: "default",
   });
 }
