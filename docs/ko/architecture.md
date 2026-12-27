@@ -48,4 +48,8 @@ Season 2 공식 명세는 [specs/ntg-2.0-architecture-contract.md](../specs/ntg-
 
 원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen과 Instinct는 CLI를 사용합니다. 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수하고 Instinct는 건너뜁니다. 이때 해당 `begin`만 “Install the agy CLI to use Zen with Sonnet 5.5 High.”를 한 번 출력합니다. `status`, 재시도 및 다음 마일스톤에서는 확인과 안내를 반복하지 않습니다. 단일 및 통합 검수의 판정 기준은 바뀌지 않습니다. 완료 명령은 [사용법](usage.md)을 참고하세요.
 
+### Git 읽기와 Git LFS 예외
+
+검색 전용 역할과 대화 로그 재검증에서는 `filter.lfs.clean = git-lfs clean -- %f`, `filter.lfs.smudge = git-lfs smudge -- %f`, `filter.lfs.process = git-lfs filter-process`, `filter.lfs.required = true`만 예외로 허용합니다. 각 정의의 범위가 `system` 또는 `global`이어야 합니다. 필터는 읽기 중에도 프로그램을 실행할 수 있으므로 검토 대상 저장소가 정한 `local`, `worktree` 및 저장소의 `include` 설정은 값이 같아도 거부합니다. `--show-scope`로 범위를 확인할 수 없으면 예외를 허용하지 않습니다. `credential.helper` 등 다른 도우미와 필터도 계속 차단합니다.
+
 구현 세부 사항은 [내부 동작](internals.md), 검증 기록은 [상태](status.md)를 참고하세요.

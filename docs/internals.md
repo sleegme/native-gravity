@@ -16,6 +16,10 @@ On failure, that `begin` emits “Install the agy CLI to use Zen with Sonnet 5.5
 
 `status` projects the last non-planning Track L record from `lightweight-runs.jsonl` without saving a ledger transition. Older entries without ledger identity are directory-scoped; unrecorded fields stay unknown.
 
+### Guarded Git reads and Git LFS
+
+`git_helpers_disabled` in `hooks/zen-shell-guard.py` checks included key names, then requests `--show-scope` for Git LFS. It accepts only `filter.lfs.clean = git-lfs clean -- %f`, `filter.lfs.smudge = git-lfs smudge -- %f`, `filter.lfs.process = git-lfs filter-process`, and `filter.lfs.required = true`. Each occurrence, including overridden duplicates, must have `system` or `global` scope. Missing or unparseable scope fails closed. An `include` inherits its caller’s scope. A repository could otherwise select executable commands during read-only review, so `local`, `worktree` and repository-included definitions never qualify, even if identical. All other filters and helpers remain denied, including `core.fsmonitor`, `diff.external`, nonstandard `core.pager` and `credential.helper`. Transcript replay applies the same check.
+
 - **State ownership:** Controller and kernel APIs own authoritative records. Do not write protected state through model tools.
 - **Owner-token ledger lock:** `src/core/lock-manager.mjs` writes `<pid>\ntoken:<uuid>\n` exclusively via `O_CREAT | O_EXCL` (`wx`), tracks active owner tokens in-process, and validates dead-owner PIDs before stale-lock recovery (`breakStaleLedgerLock` uses `parseLockFileContent`).
 

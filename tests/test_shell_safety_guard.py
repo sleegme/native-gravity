@@ -255,6 +255,61 @@ main()
                     self.assertEqual(run_guard(call, {"NTG_ACTIVE_ROLE": "piledriver"})["decision"], "deny")
                     subprocess.run(["git", "config", "--unset", key], cwd=tmp, check=True, env=env)
 
+    def test_git_lfs_scope_and_commands(self):
+        lfs = ('[filter "lfs"]\nclean = git-lfs clean -- %f\nsmudge = git-lfs smudge -- %f\n'
+               'process = git-lfs filter-process\nrequired = true\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            config = Path(tmp) / "config"
+            system = Path(tmp) / "system"
+            env = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_SYSTEM": str(system),
+                   "GIT_CONFIG_NOSYSTEM": "0"}
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env={**os.environ, **env})
+            local = repo / ".git/config"
+            original = local.read_text()
+
+            def check(scope, expected):
+                for role in ("strix-halo", "piledriver"):
+                    for command in ("git log -n 5", "git show HEAD", "git status", "git diff HEAD"):
+                        with self.subTest(scope=scope, role=role, command=command):
+                            call = cmd_call(command)
+                            call["toolCall"]["args"]["Cwd"] = str(repo)
+                            result = run_guard(call, {**env, "NTG_ACTIVE_ROLE": role})
+                            self.assertEqual(result["decision"], expected, result)
+
+            system.write_text(lfs)
+            check("system", "allow")
+            system.write_text("")
+            config.write_text(lfs)
+            check("global", "allow")
+            local.write_text(original + lfs)
+            check("local", "deny")
+            local.write_text(original + '[include]\npath = ../../config\n')
+            check("local include of global file", "deny")
+            local.write_text(original + '[extensions]\nworktreeConfig = true\n')
+            (repo / ".git/config.worktree").write_text(lfs)
+            check("worktree", "deny")
+
+    def test_git_lfs_exception_does_not_allow_other_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "global"
+            env = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1",
+                   "NTG_ACTIVE_ROLE": "strix-halo"}
+            call = cmd_call("git status")
+            call["toolCall"]["args"]["Cwd"] = tmp
+            for setting in ('[core]\nfsmonitor = helper', '[diff]\nexternal = helper',
+                            '[core]\npager = helper', '[credential]\nhelper = helper',
+                            '[credential "https://example.invalid"]\nhelper = helper',
+                            '[filter "other"]\nclean = git-lfs clean -- %f',
+                            '[filter "lfs"]\nclean = other clean -- %f',
+                            '[filter "lfs"]\nsmudge = git-lfs clean -- %f',
+                            '[filter "lfs"]\nprocess = git-lfs filter-process extra',
+                            '[filter "lfs"]\nrequired = false',
+                            '[filter "lfs"]\nclean = other\nclean = git-lfs clean -- %f'):
+                with self.subTest(setting=setting):
+                    config.write_text('[filter "lfs"]\nprocess = git-lfs filter-process\n' + setting + '\n')
+                    self.assertEqual(run_guard(call, env)["decision"], "deny")
+
     def test_search_only_discovery(self):
         for role in ("bobcat", "strix-halo", "piledriver", "instinct"):
             env = {"NTG_ACTIVE_ROLE": role, "NTG_BOBCAT_ACCESS": "read_only"}

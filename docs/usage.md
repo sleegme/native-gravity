@@ -224,7 +224,7 @@ To inspect a shipped fixture:
 ntg-dag --ledger tests/fixtures/dag-view/all-states.ledger.json --width 80 --no-color
 ```
 
-Internal architecture and hook guards are covered in [Internals](internals.md).
+See [Internals](internals.md) and [guarded Git reads and Git LFS](architecture.md#guarded-git-reads-and-git-lfs) for the hook policy.
 
 ## Install details
 

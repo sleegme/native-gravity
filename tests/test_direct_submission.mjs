@@ -404,6 +404,32 @@ for (const [role, fault] of [['piledriver', 's6'], ['bobcat', 's6'], ['bobcat', 
   });
 }
 
+for (const name of ['lfs', 'other']) {
+  test(`official Git read with global ${name} filter`, async t => {
+    const h = await setup(t);
+    const config = h.path('.ntg/global');
+    h.put('.ntg/global', `[filter "${name}"]\nclean = git-lfs clean -- %f\nsmudge = git-lfs smudge -- %f\nprocess = git-lfs filter-process\nrequired = true\n`);
+    for (const [key, value] of Object.entries({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' })) {
+      const previous = process.env[key];
+      t.after(() => {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      });
+      process.env[key] = value;
+    }
+    const replay = officialFixture(h, 'piledriver');
+    await h.cli('begin');
+    const assist = (...args) => h.cli('assist', '--role', 'piledriver', ...args);
+    const { out } = await assist('--task', 'check callers');
+    replay(h.load().directSession().assistant, { advice: 'check callers' }, 's6');
+    const result = await assist('--request-id', out.request_id, '--conversation-id', 'child');
+    assert.deepEqual(h.calls, []);
+    assert.equal(result.code, name === 'lfs' ? 0 : 2);
+    if (name === 'lfs') assert.equal(result.out.packet.advice, 'check callers');
+    else assert.equal(result.out.status, 'NEEDS_INSPECTION');
+  });
+}
+
 test('strict objects allow only standalone trailing file URI links', () => {
   const packet = { status: 'DONE', nested: { result: 'literal } and ```' } };
   const bare = JSON.stringify(packet);

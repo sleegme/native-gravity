@@ -200,7 +200,7 @@ node scripts/ntg-command.mjs graph
 ntg-dag --ledger tests/fixtures/dag-view/all-states.ledger.json --width 80 --no-color
 ```
 
-내부 아키텍처와 안전 가드는 [내부 동작](../internals.md)을 참고하세요.
+안전 가드는 [내부 동작](internals.md)과 [Git 읽기와 Git LFS 예외](architecture.md#git-읽기와-git-lfs-예외)를 참고하세요.
 
 ## 설치 세부 사항
 

@@ -48,4 +48,8 @@ Official AGY children are the default for interactive direct Bobcat, Strix Halo 
 
 The first eligible direct AGY `begin` checks `agy --version` once per ledger (five-second limit). A working CLI serves Zen and Instinct. If the check fails, Zen uses an official Gemini 4 Carbon High child, Instinct is skipped, and that `begin` prints “Install the agy CLI to use Zen with Sonnet 5.5 High.” once. `status`, retries and later milestones neither probe nor repeat the notice. Single and integrated reviews retain the same gate checks. See [Usage](usage.md) for the completion command.
 
+### Guarded Git reads and Git LFS
+
+Search-only roles and transcript replay accept only these Git LFS settings: `filter.lfs.clean = git-lfs clean -- %f`, `filter.lfs.smudge = git-lfs smudge -- %f`, `filter.lfs.process = git-lfs filter-process`, and `filter.lfs.required = true`. Every definition must come from `system` or `global` scope. Git filters can execute programs during reads, so the repository under review cannot authorize them: `local`, `worktree` and repository `include` definitions are denied even with identical values. If Git cannot establish scope with `--show-scope`, the exception is denied. Other filters and helpers, including `credential.helper`, remain denied.
+
 For exact APIs, lock protocols, and test gates, see [Internals](internals.md) and [Status](status.md).
