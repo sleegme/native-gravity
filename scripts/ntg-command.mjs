@@ -15,7 +15,6 @@ import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { launchGraphPane } from './graph-pane.mjs';
-import { ensureInstalledPluginApplied } from './npm-install.mjs';
 import {
   VALID_PROVIDERS,
   normalizeProvider,
@@ -50,6 +49,7 @@ Commands:
   run     [--ledger <path>] [options]       Run runner milestones
   resume  [--ledger <path>] [options]       Check status and resume execution
   review  [--ledger <path>] [--milestone <id>]  Gate-only Zen retry of the last candidate
+  review  --review-id <id> --conversation-id <child-id>  Verify the official Zen review
   graph   [--ledger <path>] [--watch] [--once] [--pane] Display milestone dependency DAG
   version                                   Show native-gravity version
 
@@ -359,7 +359,6 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  ensureInstalledPluginApplied();
   const code = runNtgCommand(process.argv.slice(2));
   process.exit(code);
 }

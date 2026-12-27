@@ -80,7 +80,7 @@ function normalizeVersion(value) {
   return trimmed;
 }
 
-function checkAgyCli({ allowMissing = false, env = process.env } = {}) {
+function checkAgyCli({ allowMissing = false, env = process.env, versionProbe } = {}) {
   const warnOrExit = (lines, exitCode = 1) => {
     if (allowMissing) {
       console.error(
@@ -92,7 +92,9 @@ function checkAgyCli({ allowMissing = false, env = process.env } = {}) {
     process.exit(exitCode);
   };
 
-  const check = spawnSync('agy', ['--version'], { encoding: 'utf8', env });
+  const check = versionProbe ?? spawnSync('agy', ['--version'], {
+    encoding: 'utf8', env, timeout: 5000, killSignal: 'SIGKILL',
+  });
   if (check.error) {
     if (check.error.code === 'ENOENT') {
       return warnOrExit([
@@ -145,7 +147,9 @@ function runCommand(cmd, cmdArgs, { env = process.env, stdio = 'inherit' } = {})
 }
 
 function findInstalledPlugin(env) {
-  const check = spawnSync('agy', ['plugin', 'list', '--json'], { encoding: 'utf8', env });
+  const check = spawnSync('agy', ['plugin', 'list', '--json'], {
+    encoding: 'utf8', env, timeout: 5000, killSignal: 'SIGKILL',
+  });
   if (check.error) {
     console.error(`Failed to execute 'agy plugin list --json': ${check.error.message}`);
     process.exit(1);
@@ -921,7 +925,7 @@ function runPostinstall(options = {}) {
   ensureBunGlobalTrusted({ env, home });
   if (!isInstalledPackageContext(scriptPath, env, home, platform)) return 0;
   if (hasPostinstallStamp(root)) return 0;
-  if (!checkAgyCli({ allowMissing: true, env })) return 0;
+  if (!checkAgyCli({ allowMissing: true, env, versionProbe: options.versionProbe })) return 0;
 
   installPlugin(root, env, stdio);
   return 0;
@@ -939,7 +943,8 @@ function ensureInstalledPluginApplied(options = {}) {
   }
   if (!isInstalledPackageContext(scriptPath, env, home, platform)) return false;
   if (hasPostinstallStamp(root)) return false;
-  runPostinstall({ scriptPath, packageRoot: root, env, home, platform, stdio: ['ignore', 'pipe', 'inherit'] });
+  runPostinstall({ scriptPath, packageRoot: root, env, home, platform, versionProbe: options.versionProbe,
+    stdio: ['ignore', 'pipe', 'inherit'] });
   return true;
 }
 

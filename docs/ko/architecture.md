@@ -1,6 +1,6 @@
 # 아키텍처 (NTG 2.0)
 
-[English](../architecture.md) · [사용법](usage.md) · [내부 동작](../internals.md)
+[English](../architecture.md) · [사용법](usage.md) · [내부 동작](internals.md)
 
 ## 설계 의도
 
@@ -44,6 +44,12 @@ Season 2 공식 명세는 [specs/ntg-2.0-architecture-contract.md](../specs/ntg-
 
 읽기 전용 Bobcat, Halo, Piledriver, Instinct는 `run_command`로 제한된 검색(`ls`, `rg --files`, grep, 허용된 Git 조회)을 할 수 있습니다. 테스트와 쓰기는 금지됩니다. `no_shell`과 보고서 복구는 명령을 실행할 수 없습니다. 사용자가 구현을 맡길 때는 `full` Bobcat을 사용합니다.
 
-AGY 공식 하위 에이전트는 `NTG_SUBAGENTS`가 없고 제공자가 `agy`일 때 대화형 직접 Bobcat, Strix Halo, Piledriver 호출의 기본 경로입니다. 새 직접 제출 세션에서 대화형으로만 호출합니다. AGY 시작 전 `NTG_SUBAGENTS`에 개별 검증을 마친 역할을 쉼표로 구분해 지정하면 해당 역할만 선택하고, 빈 문자열로 지정하면 공식 경로를 끄고 기존 `agy --print` 경로를 유지합니다. 명시적인 `google-ai-studio` 경로는 Studio를 사용하고, `auto`는 공식 하위 에이전트 대신 `agy --print`(또는 Studio)로 라우팅될 수 있습니다. 공식 호출을 사용할 수 없거나 실패하면 NTG가 조치 가능한 오류를 보고하며 `agy --print`로 대체하지 않습니다. 무인 실행과 Zen, Instinct, Navi는 기존 방식을 유지합니다. 등록 파일로 역할을 판별하며 식별할 수 없는 하위 에이전트는 NTG 역할로 보지 않고 검수 결과도 인정하지 않습니다. Stop 기록과 하위 대화 로그는 로컬 증거일 뿐 같은 사용자 권한으로 둘 다 변경하면 알아낼 수 없습니다.
+제공자가 `agy`이고 `NTG_SUBAGENTS`를 설정하지 않으면 대화형 직접 세션에서 Bobcat, Strix Halo, Piledriver는 공식 하위 에이전트를 사용합니다. 쉼표로 구분한 목록은 해당 역할만 허용하며, 빈 문자열이면 `agy --print`를 유지합니다. Studio, `auto`, 무인 실행과 Navi의 경로는 그대로입니다. 공식 호출이 실패해도 `agy --print`로 재시도하지 않습니다. 등록 파일, Stop 기록과 대화 로그는 로컬 증거이며 같은 사용자 권한으로 모두 수정하면 감지할 수 없습니다.
 
-구현 세부 사항은 [내부 동작](../internals.md), 검증 기록은 [상태](status.md)를 참고하세요.
+원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen과 Instinct는 CLI를 사용합니다. 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수하고 Instinct는 건너뜁니다. 이때 해당 `begin`만 “Install the agy CLI to use Zen with Sonnet 5.5 High.”를 한 번 출력합니다. `status`, 재시도 및 다음 마일스톤에서는 확인과 안내를 반복하지 않습니다. 단일 및 통합 검수의 판정 기준은 바뀌지 않습니다. 완료 명령은 [사용법](usage.md)을 참고하세요.
+
+### Git 읽기와 Git LFS 예외
+
+검색 전용 역할과 대화 로그 재검증에서는 `filter.lfs.clean = git-lfs clean -- %f`, `filter.lfs.smudge = git-lfs smudge -- %f`, `filter.lfs.process = git-lfs filter-process`, `filter.lfs.required = true`만 예외로 허용합니다. 각 정의의 범위가 `system` 또는 `global`이어야 합니다. 필터는 읽기 중에도 프로그램을 실행할 수 있으므로 검토 대상 저장소가 정한 `local`, `worktree` 및 저장소의 `include` 설정은 값이 같아도 거부합니다. `--show-scope`로 범위를 확인할 수 없으면 예외를 허용하지 않습니다. `credential.helper` 등 다른 도우미와 필터도 계속 차단합니다.
+
+구현 세부 사항은 [내부 동작](internals.md), 검증 기록은 [상태](status.md)를 참고하세요.

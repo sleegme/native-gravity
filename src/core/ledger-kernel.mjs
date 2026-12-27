@@ -963,6 +963,9 @@ export class LedgerKernel {
     }
     validatePlan(initialPlan);
     this.execution_policy = EXECUTION_POLICY;
+    // null: new ledger awaiting its first eligible begin. Absence on older
+    // ledgers is deliberate: never discover a new transport on resume.
+    this.agy_cli_available = null;
 
     this.goal = String(initialPlan.goal || "").trim();
     this.constraints = Array.isArray(initialPlan.constraints) ? [...initialPlan.constraints] : [];
@@ -3014,6 +3017,7 @@ export class LedgerKernel {
       ...(this.direct_sessions.length ? { direct_sessions: this.direct_sessions } : {}),
       ...(this.execution_policy ? {
         execution_policy: this.execution_policy,
+        ...(this.agy_cli_available !== undefined ? { agy_cli_available: this.agy_cli_available } : {}),
         accepted_results: this.accepted_results,
         accepted_files: this.accepted_files,
         final_gate: this.final_gate,
@@ -3283,6 +3287,12 @@ export class LedgerKernel {
       ledger.repairs_used = data.repairs_used ?? 0;
       ledger.pending_review = data.pending_review ?? null;
       ledger.direct_sessions = deepClone(data.direct_sessions ?? []);
+      if (data.agy_cli_available === null || typeof data.agy_cli_available === "boolean") {
+        ledger.agy_cli_available = data.agy_cli_available;
+      } else {
+        const prior = ledger.direct_sessions.findLast(session => typeof session.agy_cli_available === "boolean");
+        if (prior) ledger.agy_cli_available = prior.agy_cli_available;
+      }
     }
     ledger._initialized = true;
     ledger.goal = data.goal;

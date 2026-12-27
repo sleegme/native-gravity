@@ -29,7 +29,7 @@ Excavator is retired. New durable ledgers record `bobcat-final-gate-v1` in `exec
 | Complex milestones and failure recovery | `bobcat` (Neon High for difficult repairs; stop and ask if one worker is insufficient) |
 | Planning, architecture, ambiguity, replan / `NEEDS_DEEP` | `piledriver` (`Gemini 4 Carbon High`, `READ_ONLY` advisory via `steamroller`) |
 | Alternate causal framing / second-leg recovery | `instinct` (`Claude Opus 5.5 Low`, `READ_ONLY` autonomous via `steamroller`) |
-| Independent summative verification | `zen` (`Claude Sonnet 5.5 High` / `Gemini 4 Carbon High` quota fallback, non-mutating via `steamroller`) |
+| Independent summative verification | `zen` (`Claude Sonnet 5.5 High` / `Gemini 4 Carbon High` quota fallback, non-mutating via `steamroller`). Exception to native routing: if the direct AGY session's CLI probe fails, skip Instinct and use official Carbon High Zen. On `ZEN_REVIEW_NEEDED`, invoke the exact returned `invoke_subagent` once and finish with `review --review-id ID --conversation-id CHILD`. Never replay through the CLI. |
 | Linux desktop observation & bounded interaction | `navi` (`Gemini 4 Neon Medium` experimental / `Gemini 4 Carbon Medium` fallback, isolated private HOME leaf via `steamroller`) |
 
 ## Steamroller — interactive orchestrator & kernel owner

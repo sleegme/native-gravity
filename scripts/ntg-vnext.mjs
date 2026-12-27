@@ -52,7 +52,7 @@ import { TrackRunner, computePlanningInputDigest, normalizePiledriverMode, unwra
 import { createEventLog, makeEvent } from './events.mjs';
 import { AuthoritativeLedger, computeUsageRollup } from './ledger.mjs';
 import { countProbeHits, MAX_PROBE_HITS, normalizeBoundedScope } from './coverage.mjs';
-import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
+import { LedgerLockedError, parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
   AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
   UnresolvedModelSlugError, VALID_PROVIDERS,
@@ -64,6 +64,7 @@ import {
 } from './runner.mjs';
 import { isDelegationAllowed, redactStructuredValue } from '../src/core/studio-tool-adapter.mjs';
 import { isReservedMilestoneId } from '../src/core/ledger-kernel.mjs';
+import { redactReview } from '../src/core/lightweight-log.mjs';
 import { invokeStudio } from './studio-runner.mjs';
 import { createInterface } from 'node:readline';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
@@ -215,8 +216,9 @@ function parseArgs(argv, env = process.env) {
   }
   if (!['init', 'begin', 'assist', 'submit', 'finish-halo', 'plan', 'run', 'replan', 'tactical-replan', 'recover', 'alt', 'status', 'review', 'navi'].includes(command)) throw new Error(USAGE);
   if (command !== 'assist' && (opts.role || opts.requestId)) throw new Error('--role and --request-id require assist');
-  if (command !== 'finish-halo' && opts.reviewId) throw new Error('--review-id requires finish-halo');
-  if (!['assist', 'finish-halo'].includes(command) && opts.conversationId) throw new Error('Unexpected --conversation-id');
+  if (!['finish-halo', 'review'].includes(command) && opts.reviewId) throw new Error('--review-id requires finish-halo or review');
+  if (!['assist', 'finish-halo'].includes(command) && !(command === 'review' && opts.reviewId) &&
+      opts.conversationId) throw new Error('Unexpected --conversation-id');
   if (command === 'finish-halo' && !opts.reviewId) throw new Error('finish-halo requires --review-id');
   if (['begin', 'submit'].includes(command) && (opts.track || opts.plan || opts.all)) {
     throw new Error('Direct work uses the approved ledger plan and track');
@@ -807,6 +809,32 @@ export function terminateOrphanedExecutors(deadPid, ledgerPath) {
     throw new Error(`executors ${survivors.map(s => s.pid).join(', ')} of dead supervisor ${deadPid} did not exit; refusing stale-lock recovery`);
   }
   return found.map(({ pid }) => pid);
+}
+
+function addLightweightStatus(out, { run, warning }, options) {
+  if (warning) out.lightweight_warning = warning;
+  if (!run) return;
+  const details = run.details ?? run;
+  const worker = run.worker_result;
+  const review = run.halo_review;
+  const missing = 'not recorded';
+  const changes = details.changes_made ?? worker?.changes_made;
+  const duration = Number.isFinite(details.duration_ms) ? `${details.duration_ms} ms` : missing;
+  out.lightweight = redactReview({
+    run: `Track L: ${details.task || run.goal || run.run_id} — ${run.status}`,
+    worker: `Worker: ${details.worker_model ?? worker?.slug ?? worker?.model ?? missing}; changed: ${
+      Array.isArray(changes) ? changes.join(', ') || 'none' : changes ?? missing}`,
+    reviewer: `Reviewer: ${details.reviewer_model ?? review?.slug ?? review?.model ?? missing}; verdict: ${
+      details.reviewer_verdict ?? review?.verdict ?? missing}`,
+    timing: `Started: ${details.started_at ?? missing}; duration: ${duration}`,
+  }, options);
+  const id = details.milestone_id ?? run.run_id;
+  const sameVersion = run.plan_version == null ||
+    String(run.plan_version).replace(/^v/, '') === String(out.state.plan_version).replace(/^v/, '');
+  if (run.status === 'COMPLETED' && id === out.next_milestone && sameVersion &&
+      !out.state.current_milestone && out.state.next_action === `Ready to delegate initial milestone: ${id}`) {
+    out.state = { ...out.state, next_action: `Lightweight run finished for ${id}; the ledger holds no delegation.` };
+  }
 }
 
 export async function main(argv, deps = {}) {
@@ -1553,6 +1581,7 @@ export async function main(argv, deps = {}) {
         .slice(0, 12)}`;
     const lResult = await controller.runTrackL({
       runId: stableRunId,
+      milestoneId: planMilestone?.id ?? opts.milestone,
       task: taskText,
       goal: goalText,
       workerRole: deps.workerRole ?? null,
@@ -1599,17 +1628,30 @@ export async function main(argv, deps = {}) {
   }
 
   try {
-    controller.openLedger({
-      ledgerPath: opts.ledger,
-      plan: initialPlan,
-      track: opts.command === 'init' ? opts.track : null,
-      handleSignals: deps.handleSignals ?? true,
-    });
-    ledgerOpen = true;
+    if (opts.command === 'status') {
+      // Saves use atomic rename. Read one snapshot without creating a lock,
+      // a directory or a replacement for a live controller's cached ledger.
+      const path = resolve(opts.ledger);
+      if (existsSync(`${path}.lock`)) throw new LedgerLockedError(`${path}.lock`);
+      controller.ledger = AuthoritativeLedger.fromJSON(readJson(path));
+    } else {
+      controller.openLedger({
+        ledgerPath: opts.ledger,
+        plan: initialPlan,
+        track: opts.command === 'init' ? opts.track : null,
+        handleSignals: deps.handleSignals ?? true,
+      });
+      ledgerOpen = true;
+    }
     switch (opts.command) {
       case 'begin': {
-        const handoff = controller.beginDirect(opts.milestone, { escalate: opts.escalate });
-        return { code: 0, out: { ...handoff, state: controller.state } };
+        const undecided = controller.ledger.agy_cli_available === null;
+        const handoff = controller.beginDirect(opts.milestone, {
+          escalate: opts.escalate, onCliAvailable: deps.onCliAvailable,
+        });
+        const notify = undecided && controller.ledger.agy_cli_available === false;
+        return { code: 0, ...(notify ? { notice: 'Install the agy CLI to use Zen with Sonnet 5.5 High.' } : {}),
+          out: { ...handoff, state: controller.state } };
       }
       case 'assist': {
         const out = await controller.directAssistant(opts.role, opts);
@@ -1629,7 +1671,7 @@ export async function main(argv, deps = {}) {
         });
         const staged = result.status === 'STAGED' || result.status === 'HALO_ACCEPTED';
         return {
-          code: result.verified || staged || ['HALO_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(result.status) ? 0 : 2,
+          code: result.verified || staged || ['HALO_REVIEW_NEEDED', 'ZEN_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(result.status) ? 0 : 2,
           out: {
             ...result, next_milestone: controller.ledger.nextMilestone(),
             global_completion: result.verified ? controller.declareGlobalCompletion() : null,
@@ -1647,6 +1689,9 @@ export async function main(argv, deps = {}) {
         const rollup = computeUsageRollup(controller.state);
         if (rollup !== null) {
           out.usage = rollup;
+        }
+        if (opts.command === 'status') {
+          addLightweightStatus(out, controller.lightweightLog.latestRun(opts.ledger), spineRunnerOptions);
         }
         return {
           code: 0,
@@ -1709,8 +1754,15 @@ export async function main(argv, deps = {}) {
       case 'review': {
         // Gate-only retry (§4): re-run Zen on the last persisted candidate
         // without re-executing any milestone work.
-        const review = await controller.reviewCandidate(opts.milestone ?? null);
-        return { code: review.verified ? 0 : 2, out: { review, state: controller.state } };
+        const review = opts.reviewId
+          ? await controller.finishZen(opts.reviewId, opts.conversationId)
+          : await controller.reviewCandidate(opts.milestone ?? null);
+        const pending = ['ZEN_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(review.status);
+        return { code: review.verified || pending ? 0 : 2, out: {
+          review,
+          ...(opts.reviewId && review.verified ? { global_completion: controller.declareGlobalCompletion() } : {}),
+          state: controller.state,
+        } };
       }
       case 'run': {
         if (controller.ledger.directSession()) {
@@ -1840,6 +1892,7 @@ export async function runCli(argv, io = {}) {
   try {
     result = await main(argv, deps);
     exitCode = typeof result?.code === 'number' ? result.code : 0;
+    if (result?.notice) stderr.write(`${result.notice}\n`);
     if (result?.out !== undefined) {
       stdout.write(JSON.stringify(result.out, null, 2) + '\n');
     }
@@ -1899,9 +1952,13 @@ export async function runCli(argv, io = {}) {
 }
 
 if (invokedDirectly()) {
-  ensureInstalledPluginApplied();
   const argv = process.argv.slice(2);
-  runCli(argv).then(({ code }) => {
+  // Preserve the argument-free registration shortcut. Ledger commands must
+  // never run a separate installer probe, even on an unstamped installation.
+  if (!argv.length) ensureInstalledPluginApplied();
+  runCli(argv, { deps: {
+    onCliAvailable: versionProbe => ensureInstalledPluginApplied({ versionProbe }),
+  } }).then(({ code }) => {
     process.exitCode = code;
   });
 }

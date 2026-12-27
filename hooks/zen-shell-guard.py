@@ -98,21 +98,50 @@ SEARCH_GIT = {
 SEARCH_HINT = "use ls or rg --files to list, cat/head/tail/wc to read, grep/rg or guarded Git review commands; no tests or writes"
 
 
+LFS_CONFIG = {
+    b"filter.lfs.clean": b"git-lfs clean -- %f",
+    b"filter.lfs.smudge": b"git-lfs smudge -- %f",
+    b"filter.lfs.process": b"git-lfs filter-process",
+    b"filter.lfs.required": b"true",
+}
+
+
 def git_helpers_disabled(cwd):
     if any(os.environ.get(k, "") not in ("", "cat") for k in ("PAGER", "GIT_PAGER")):
         return False
     if any(os.environ.get(k) for k in ("GIT_EXTERNAL_DIFF", "GIT_CONFIG",
                                       "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")):
         return False
+    def config(*args):
+        return subprocess.run(["git", "--no-pager", "config", "--includes", "--null", *args],
+                              cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=2, check=True).stdout
+
     try:
-        result = subprocess.run(["git", "--no-pager", "config", "--includes", "--null", "--name-only", "--list"],
-                                cwd=cwd, capture_output=True, timeout=2, check=True)
+        # Never request unrelated values (credentials, headers, etc.).
+        filters = []
+        for key in config("--name-only", "--list").split(b"\0"):
+            if key in LFS_CONFIG:
+                filters.append(key)
+            elif re.fullmatch(
+                rb"core\.(pager|fsmonitor|hookspath)|pager\..*|diff\.(external|.*\.(command|textconv))|"
+                rb"credential\.(.*\.)?helper|filter\..*|log\.showsignature|gpg\..*|"
+                rb"remote\..*\.promisor|extensions\.partialclone", key.lower(), re.DOTALL
+            ):
+                return False
+        if not filters:
+            return True
+        # Git reports scope NUL key LF value NUL for each definition, including
+        # duplicates. Includes inherit their caller's scope, not the file path.
+        fields = config("--show-scope", "--get-regexp", r"^filter\.lfs\.").split(b"\0")
+        if len(fields) != 2 * len(filters) + 1 or fields[-1]:
+            return False
+        for key, scope, entry in zip(filters, fields[::2], fields[1::2]):
+            if scope not in (b"system", b"global") or entry != key + b"\n" + LFS_CONFIG[key]:
+                return False
+        return True
     except (OSError, subprocess.SubprocessError):
         return False
-    return not any(re.fullmatch(
-        rb"core\.(pager|fsmonitor|hookspath)|pager\..*|diff\.(external|.*\.(command|textconv))|"
-        rb"filter\..*|log\.showsignature|gpg\..*|remote\..*\.promisor|extensions\.partialclone",
-        key.lower()) for key in result.stdout.split(b"\0"))
 
 
 def read_only_command(words, search_only=False):

@@ -752,7 +752,7 @@ def record_context(payload, decision, stop):
         key = hashlib.sha256(str(Path(payload["cwd"]).resolve()).encode()).hexdigest()
         target = data / ("workspace-" + key + ".json")
     else:
-        if registered_role(payload, os.environ) not in ("strix-halo", "bobcat", "piledriver"):
+        if registered_role(payload, os.environ) not in ("strix-halo", "bobcat", "piledriver", "zen"):
             return
         if stop:
             info["finished"] = (payload.get("fullyIdle") is True and not payload.get("error") and

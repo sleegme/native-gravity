@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
@@ -14,6 +15,7 @@ import {
   isEvidenceEmpty,
   normalizeCandidateArtifactRef,
   validateZenVerdictPacket,
+  verifyCandidateIntegrity,
 } from "../core/ledger-kernel.mjs";
 import { LedgerIntegrityError, acquireLedgerLock, verifyLedgerIntegrity, verifyLedgerOwnership } from "../core/lock-manager.mjs";
 import {
@@ -30,8 +32,10 @@ import {
   PROVIDER_AGY,
   PROVIDER_AUTO,
   PROVIDER_STUDIO,
+  ROLE_POLICY_TABLE,
   UnresolvedModelSlugError,
   getRoleAuthority,
+  matchesPolicy,
   bobcatAccess,
   workerAssignment,
   normalizeProvider,
@@ -536,7 +540,7 @@ export class SteamrollerController {
     this.ledgerPath = ledgerPath;
     this.trackRunner.ledgerPath = ledgerPath;
     this.#closed = false;
-    this.#releaseLock = acquireLedgerLock(ledgerPath, { handleSignals });
+    this.#releaseLock = acquireLedgerLock(ledgerPath, { handleSignals, createDirectory: plan !== undefined });
     try {
       if (plan !== undefined) {
         if (existsSync(ledgerPath)) throw new Error("Refusing to replace an existing ledger");
@@ -943,7 +947,7 @@ export class SteamrollerController {
     // Injected ledgers have no openLedger lifetime. Take a scoped lease, and
     // never adopt a stale snapshot merely because its old owner has left.
     if (!this.#ledger || !this.ledgerPath || this.#releaseLock) return this.#requestHaloReview(options);
-    const release = acquireLedgerLock(this.ledgerPath, { handleSignals: false });
+    const release = acquireLedgerLock(this.ledgerPath, { handleSignals: false, createDirectory: false });
     this.#releaseLock = release;
     try {
       if (JSON.stringify(this.#ledger) !== JSON.stringify(AuthoritativeLedger.load(this.ledgerPath))) {
@@ -1806,7 +1810,7 @@ export class SteamrollerController {
    * failure history and records the returned framing as advisory evidence.
    */
   async requestAltFraming(task, options = {}) {
-    this.#idle();
+    this.#open();
     if (typeof task !== "string" || !task.trim()) {
       throw new TypeError("Alternate-framing task required");
     }
@@ -1814,6 +1818,12 @@ export class SteamrollerController {
     if (milestoneId !== null && !this.state.milestones.some((m) => m.id === milestoneId)) {
       throw new TypeError(`Unknown milestone for NEEDS_ALT context: "${milestoneId}"`);
     }
+    const session = this.#ledger.direct_sessions.at(-1);
+    if (this.#usesOfficialZen(session) && session.plan_version === this.#ledger.plan_version &&
+        session.status !== "ABANDONED" && (!milestoneId || milestoneId === session.milestone_id)) {
+      return deepFreeze(deepClone(session.instinct));
+    }
+    this.#idle();
     const target = selectAltTarget(
       recommendNeedsAlt(this.state.evidence, this.state._verification_history),
       milestoneId
@@ -2145,7 +2155,7 @@ export class SteamrollerController {
     };
   }
 
-  beginDirect(id = this.#ledger.nextMilestone(), { escalate = false } = {}) {
+  beginDirect(id = this.#ledger.nextMilestone(), { escalate = false, onCliAvailable } = {}) {
     this.#idle();
     if (!this.#releaseLock) throw new InvalidTransitionError("Direct work needs a locked ledger");
     const risk = this.#directRisk(id);
@@ -2159,6 +2169,32 @@ export class SteamrollerController {
       tests: snapshotTestIntegrity(scope, { cwd: this.cwd }),
     };
     const contract = this.#ledger.beginDirect(id, baseline, risk || escalate, this.cwd);
+    const session = this.#ledger.directSession(id);
+    const env = this.#effectiveNativeEnv();
+    const { agyPath, installedModels } = this.#runnerOptions;
+    const agy = agyPath || env.AGY_PATH;
+    const eligible = this.provider === PROVIDER_AGY && configuredOfficialRoles(env)?.length !== 0;
+    if (eligible && this.#ledger.agy_cli_available === null && !realAgyRefusalUnderNodeTest(agy)) {
+      // Programmatic callers can inject a role-only executable together with
+      // a resolved Zen catalog. It accepts prompts, not CLI discovery flags.
+      // The public CLI (PATH or AGY_PATH) always uses the version probe.
+      const suppliedZen = agyPath && !env.AGY_PATH && existsSync(agyPath) &&
+        Array.isArray(installedModels) && installedModels.some(model => matchesPolicy(ROLE_POLICY_TABLE.zen, model));
+      if (suppliedZen) this.#ledger.agy_cli_available = true;
+      else {
+        const probe = spawnSync(agy || "agy", ["--version"], {
+          cwd: this.cwd, env, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8",
+        });
+        this.#ledger.agy_cli_available = !probe.error && probe.status === 0;
+        if (!agy && this.#ledger.agy_cli_available) onCliAvailable?.(probe);
+      }
+    }
+    if (eligible && typeof this.#ledger.agy_cli_available === "boolean") {
+      session.agy_cli_available = this.#ledger.agy_cli_available;
+      if (!session.agy_cli_available) {
+        session.instinct = { status: "SKIPPED", reason: "agy-cli-unavailable" };
+      }
+    }
     this.#saveLedger();
     return {
       ...contract, author: "current_conversation", status: "BEGUN",
@@ -2238,9 +2274,17 @@ export class SteamrollerController {
   }
 
   #official(role, packet) {
+    // Without a CLI there is no `agy models` catalog. Only supply the
+    // direct roles' known models; the transcript must confirm the exact slug.
+    const offline = this.#ledger.directSession()?.agy_cli_available === false;
     return officialCall(role, packet, {
       env: this.#effectiveNativeEnv(), cwd: this.cwd,
-      route: () => this.resolveRouteForProvider(role, { provider: this.provider }),
+      route: () => this.resolveRouteForProvider(role, {
+        provider: this.provider,
+        ...(offline && !this.#runnerOptions.installedModels ? {
+          installedModels: ["gemini-4-hydrogen-medium", "gemini-4-neon-medium", "gemini-4-carbon-high"],
+        } : {}),
+      }),
     });
   }
 
@@ -2526,11 +2570,112 @@ export class SteamrollerController {
     });
   }
 
+  #usesOfficialZen(session) {
+    return this.provider === PROVIDER_AGY && session?.agy_cli_available === false;
+  }
+
+  #issueZen(session, request) {
+    if (session.zen_ticket && !session.zen_ticket.used) {
+      throw new InvalidTransitionError("Finish the outstanding official Zen review first");
+    }
+    const ticket = officialCall("zen", request, {
+      env: this.#effectiveNativeEnv(), cwd: this.cwd, cliUnavailable: true,
+    });
+    session.zen_route = {
+      transport: "official-subagent", reason: "agy-cli-unavailable", model: "gemini-4-carbon-high",
+    };
+    if (!ticket.call) return this.#failZen(session, "BLOCKED", ticket.reason);
+    session.zen_ticket = {
+      ...ticket, result_ref: request.result_ref, baseline: this.#workspaceBinding(request.contract.bounded_scope),
+    };
+    this.#ledger.next_action = "Awaiting official Zen review";
+    this.#saveLedger();
+    return { role: "zen", status: "ZEN_REVIEW_NEEDED", verified: false, result_ref: request.result_ref,
+      review_id: ticket.id, invoke_subagent: ticket.call };
+  }
+
+  #failZen(session, status, error) {
+    const reason = this.#redactReview(String(error));
+    if (session.zen_ticket) session.zen_ticket.used = true;
+    Object.assign(session.zen_route, { failed: true, status, error: reason });
+    if (!this.#ledger.integrated) {
+      this.#ledger.recordBlockedOrFailure({ milestoneId: session.milestone_id, status,
+        evidence: { classification: "OBSERVED", role: "zen", error: reason } });
+    }
+    this.#ledger.next_action = "Official Zen review failed; inspect before retrying review";
+    this.#saveLedger();
+    return { role: "zen", status, reason, verified: false };
+  }
+
+  async finishZen(reviewId, conversationId) {
+    this.#open();
+    const ledger = this.#ledger;
+    const session = ledger.direct_sessions.at(-1);
+    const ticket = session?.zen_ticket;
+    if (this.#busy || !this.#releaseLock || !this.#usesOfficialZen(session) ||
+        session.plan_version !== ledger.plan_version || !ticket || ticket.used ||
+        ticket.id !== reviewId || ticket.call?.TypeName !== "zen" || ticket.slug !== "gemini-4-carbon-high") {
+      throw new InvalidTransitionError("Missing, mismatched or consumed Zen review ID");
+    }
+    const validate = () => {
+      this.#verifyOwnership();
+      if (ledger.integrated) {
+        const request = ledger.finalGateRequest(this.cwd);
+        if (ledger.final_gate || request.result_ref !== ticket.result_ref) {
+          throw new StaleVerdictError("Integrated Zen review changed");
+        }
+        this.#checkDirectWorkspace(request.contract, ticket.baseline);
+        return request;
+      }
+      const id = session.milestone_id;
+      if (ledger.activeDirectInvocation() !== session || ledger.pending_review?.result_ref !== ticket.result_ref ||
+          session.result_ref !== ticket.result_ref) throw new StaleVerdictError("Zen candidate changed");
+      const candidate = ledger.evidence[id].candidates.at(-1);
+      const contract = ledger.buildMilestoneHandoffPacket(id);
+      this.#checkDirectWorkspace(contract, session.baseline);
+      verifyCandidateIntegrity(candidate, ticket.result_ref, {
+        expectedMilestone: id, expectedPlanVersion: ledger.plan_version,
+        expectedTreeDigest: computeDeliveredTreeDigest(contract.bounded_scope, { cwd: this.cwd }),
+      });
+      return { contract, delivered_tree_digest: candidate.delivered_tree_digest };
+    };
+    validate();
+    if (!conversationId) return this.#failZen(session, "BLOCKED", "Missing --conversation-id");
+    this.#busy = true;
+    try {
+      const result = await readOfficialResult(ticket, conversationId, this.#effectiveNativeEnv(), this.cwd,
+        this.#runnerOptions.stopWaitMs, this.#runnerOptions.apiKey);
+      const request = validate();
+      if (!result) return { status: "WAITING_FOR_STOP", review_id: reviewId,
+        conversation_id: conversationId, retryable: true, verified: false };
+      const verdict = result.packet;
+      if (ledger.integrated) ledger.recordFinalGate(verdict, this.cwd);
+      else this.#applyZenVerdict(request.contract, ticket.result_ref, verdict, {
+        candidateTreeDigest: request.delivered_tree_digest, expectedTreeDigest: request.delivered_tree_digest,
+      });
+      ticket.used = true;
+      Object.assign(session.zen_route, { conversation_id: conversationId, refused_calls: result.refused_calls });
+      this.#saveLedger();
+      return { status: "REVIEWED", result_ref: ticket.result_ref, verdict, verified: verdict.verdict === "GO" };
+    } catch (error) {
+      if (ticket.used || error instanceof LedgerIntegrityError) throw error;
+      validate();
+      return this.#failZen(session, error.failedStatus === "BLOCKED" ? "BLOCKED" : "NEEDS_INSPECTION", error.message);
+    } finally {
+      this.#busy = false;
+    }
+  }
+
   async #reviewIntegrated() {
     this.#idle();
     const cwd = this.#workspace();
     const request = this.#ledger.finalGateRequest(cwd);
     if (this.#ledger.final_gate) throw new InvalidTransitionError("Final gate already decided");
+    const session = this.#ledger.direct_sessions.at(-1);
+    if (request.milestone_reviews && this.#usesOfficialZen(session) &&
+        session.plan_version === request.plan_version && session.result_ref === request.accepted_results[session.milestone_id]) {
+      return this.#issueZen(session, request);
+    }
     const direct = request.milestone_reviews && this.#workspaceBinding(request.contract.bounded_scope);
     this.#busy = true;
     try {
@@ -3473,7 +3618,7 @@ export class SteamrollerController {
       } : null,
       currentDiffDigest: treeDigest,
       invokeHalo: req => this.#invokeHaloGate(req),
-      invokeZen: async request => {
+      prepareZen: request => {
         if (direct) {
           this.#checkDirectWorkspace(contract, this.#ledger.directSession().baseline);
           if (treeDigest !== computeDeliveredTreeDigest(contract.bounded_scope, { cwd: coverageCwd })) {
@@ -3482,8 +3627,14 @@ export class SteamrollerController {
         }
         if (this.#ledger.execution_policy) {
           this.#ledger.stageSingleReview(requireHalo);
+          const session = direct && this.#ledger.directSession();
+          if (this.#usesOfficialZen(session)) {
+            return this.#issueZen(session, { ...request, ...(verifyResults ? { verify_results: verifyResults } : {}) });
+          }
           this.#saveLedger();
         }
+      },
+      invokeZen: async request => {
         if (typeof this.#invokeZen !== "function") {
           throw new TypeError("An independent native Zen invocation is required");
         }
@@ -3540,6 +3691,7 @@ export class SteamrollerController {
       throw error;
     }
     if (review.pending) {
+      if (review.pending.role === "zen") return review.pending;
       if (review.pending.status === "BLOCKED") {
         // Official issuance failed before any review. Clear the active
         // milestone so the author can recover with a fresh begin; never
@@ -3761,6 +3913,9 @@ export class SteamrollerController {
               : {}),
         })
       );
+      if (this.#usesOfficialZen(direct) && direct.result_ref === opened.result_ref) {
+        return this.#issueZen(direct, request);
+      }
       const verdict = zenReceipt(
         await this.#step(
           {
@@ -3821,6 +3976,8 @@ export class SteamrollerController {
     }
     const milestoneId = this.state.current_milestone;
     if (milestoneId === null) throw new Error("No interrupted invocation");
+    const ticket = this.#ledger.activeDirectInvocation()?.zen_ticket;
+    if (ticket) ticket.used = true;
     // A matching failed child ends its invocation in the same transition.
     // Never charge a still-active invocation from historical rows: even a
     // later timestamp and identical result_ref can belong to a prior session.

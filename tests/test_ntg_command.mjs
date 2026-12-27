@@ -19,6 +19,104 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COMMAND_SCRIPT = resolve(HERE, '..', 'scripts', 'ntg-command.mjs');
 
+function directCli(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'ntg-status-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const agy = join(cwd, '.ntg', 'fake-agy');
+  const env = { PATH: process.env.PATH, HOME: cwd, AGY_PATH: agy, SKIP_LIVE_TESTS: '1' };
+  const call = (...args) => spawnSync(process.execPath, [COMMAND_SCRIPT, ...args], { cwd, env, encoding: 'utf8' });
+  const ok = (...args) => {
+    const res = call(...args);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  writeFileSync(join(cwd, 'plan.json'), JSON.stringify({ goal: 'Deliver', milestones: [
+    { id: 'm1', objective: 'Add health', bounded_scope: ['health.js'], acceptance_criteria: ['works'] },
+  ] }));
+  ok('init', '--plan', 'plan.json');
+  const install = () => writeFileSync(agy, `#!/usr/bin/env node
+const fs = require('node:fs');
+const role = process.env.NTG_ACTIVE_ROLE;
+const arg = process.argv[2];
+if (arg === '--version') console.log('1.6.4');
+else if (arg === 'models') console.log('gemini-4-hydrogen-medium Gemini 4 Hydrogen (Medium)\\ngemini-4-neon-medium Gemini 4 Neon (Medium)\\nclaude-sonnet-5-5-high Claude Sonnet 5.5 (High)\\nclaude-opus-5-5-low Claude Opus 5.5 (Low)');
+else {
+  fs.appendFileSync(__filename + '.calls', role + ' ' + process.argv[3] + ' ' + process.argv.at(-2) + '\\n');
+  const req = role === 'instinct' ? {} : JSON.parse(process.argv.at(-1).split('\\n').at(-1));
+  const evidence = [{classification:'OBSERVED',criterion:'works',result:'checked'}];
+  const packet = role === 'bobcat' ? {status:'READY',changes_made:['health.js'],verification_evidence:evidence}
+    : role === 'strix-halo' ? {...req,verdict:'ACCEPT',evidence_basis:['observed health']}
+    : role === 'instinct' ? {recommendation:'check scope'}
+    : {milestone_id:req.milestone_id,plan_version:req.plan_version,result_ref:req.result_ref,verdict:'GO',verification_evidence:evidence};
+  console.log(JSON.stringify({status:'SUCCESS',response:JSON.stringify(packet)}));
+}
+`, { mode: 0o755 });
+  return { cwd, agy, env, call, ok, install };
+}
+
+for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out']) {
+  test(`direct CLI notice and provider: ${mode}`, t => {
+    const { cwd, agy, env, call, ok, install } = directCli(t);
+    if (mode === 'installed') install();
+    if (mode === 'opt-out') env.NTG_SUBAGENTS = '';
+    if (['google-ai-studio', 'auto'].includes(mode)) env.NTG_PROVIDER = mode;
+    for (const action of ['begin', 'status']) {
+      const res = call(action);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr, mode === 'missing' && action === 'begin'
+        ? 'Install the agy CLI to use Zen with Sonnet 5.5 High.\n' : '');
+      const session = JSON.parse(res.stdout).state.direct_sessions.at(-1);
+      if (mode === 'installed') assert.equal(session.agy_cli_available, true);
+      if (mode !== 'missing') assert.equal(session.instinct, undefined);
+    }
+    if (mode === 'installed') {
+      writeFileSync(join(cwd, 'health.js'), 'ok');
+      writeFileSync(join(cwd, '.ntg/packet.json'), JSON.stringify({ changes_made: ['health.js'],
+        verification_evidence: [{ classification: 'OBSERVED', criterion: 'works', result: 'ok' }] }));
+      assert.equal(ok('submit', '--packet', '.ntg/packet.json').verified, true);
+      const alt = spawnSync(process.execPath, [DEFAULT_VNEXT_SCRIPT, 'alt', '--ledger', DEFAULT_LEDGER,
+        '--task', 'check'], { cwd, env, encoding: 'utf8' });
+      assert.equal(alt.status, 0, alt.stderr);
+      assert.match(readFileSync(`${agy}.calls`, 'utf8'), /zen claude-sonnet-5-5-high -p\ninstinct claude-opus-5-5-low --print/);
+    }
+  });
+}
+
+test('status reports latest lightweight run for this ledger without promoting it', t => {
+  const { cwd, ok, install } = directCli(t);
+  install();
+  const before = ok('status');
+  ok('init', '--plan', 'plan.json', '--ledger', '.ntg/other.json');
+  writeFileSync(join(cwd, 'health.js'), 'ok');
+  ok('run', '--plan', 'plan.json', '--track', 'L', '--milestone', 'm1', '--task', 'Implement health');
+  const status = ok('status');
+  assert.match(status.state.next_action, /lightweight run finished.*no delegation/i);
+  assert.deepEqual(status.state.completed_milestones, []);
+  assert.deepEqual(ok('status', '--ledger', '.ntg/other.json'), before);
+  const summary = JSON.stringify(status.lightweight);
+  for (const text of ['Track L', 'Implement health', 'COMPLETED', 'gemini-4-hydrogen-medium',
+    'health.js', 'gemini-4-neon-medium', 'ACCEPT', 'Started', 'duration']) assert.ok(summary.includes(text), text);
+  const log = join(cwd, '.ntg/lightweight-runs.jsonl');
+  for (const status of ['REFUSED', 'ABANDONED']) {
+    writeFileSync(log, JSON.stringify({ track: 'L', run_id: 'm1', status }) + '\n', { flag: 'a' });
+    assert.match(JSON.stringify(ok('status').lightweight), new RegExp(status));
+  }
+  writeFileSync(log, '{bad\n', { flag: 'a' });
+  const damaged = ok('status');
+  assert.match(damaged.lightweight_warning, /malformed/i);
+  assert.equal(damaged.state.next_action, before.state.next_action);
+  assert.match(JSON.stringify(damaged.lightweight), /ABANDONED/);
+});
+
+for (const cmd of ['status', 'resume', 'graph']) {
+  test(`read-only ${cmd} leaves nonexistent directory absent`, t => {
+    const { cwd, call } = directCli(t);
+    const res = call(cmd, '--ledger', 'absent/ledger.json');
+    assert.equal(res.status, 1);
+    assert.equal(existsSync(join(cwd, 'absent')), false);
+  });
+}
+
 function createTestHarness() {
   const tempDir = mkdtempSync(join(tmpdir(), 'ntg-cmd-test-'));
   const logFile = join(tempDir, 'stub-invocations.jsonl');
