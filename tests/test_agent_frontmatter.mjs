@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { parse } from "yaml";
 
 const AGENTS_DIR = new URL("../agents/", import.meta.url);
 const agentFiles = readdirSync(AGENTS_DIR).filter(name => name.endsWith(".md"));
@@ -34,6 +35,12 @@ test("every active NTG 2.0 agent file is found and Excavator is completely retir
 });
 
 for (const file of agentFiles) {
+  test(`${file}: model metadata matches the invocation mode`, () => {
+    const metadata = parse(frontmatterLines(readFileSync(new URL(file, AGENTS_DIR), "utf8")).join("\n"));
+    assert.equal(typeof metadata.subagent, "boolean");
+    if (metadata.subagent === true) assert.equal(Object.hasOwn(metadata, "model"), false);
+    else assert.equal(metadata.model, "inherit");
+  });
   test(`${file}: top-level scalar values are valid plain YAML`, () => {
     const lines = frontmatterLines(readFileSync(new URL(file, AGENTS_DIR), "utf8"));
     for (const line of lines) {
@@ -67,10 +74,12 @@ test("piledriver and strix-halo frontmatter tool boundaries match NTG 2.0 spec",
 
   const piledriverTools = parseTools("piledriver.md");
   assert.ok(!piledriverTools.includes("invoke_subagent"), "piledriver must not have invoke_subagent");
-  assert.ok(!piledriverTools.includes("run_command"), "piledriver must not have run_command");
+  assert.deepEqual(piledriverTools, ["read_file", "run_command"]);
 
   const strixTools = parseTools("strix-halo.md");
-  for (const required of ["view_file", "grep_search", "list_dir", "find_by_name"]) {
-    assert.ok(strixTools.includes(required), `strix-halo must include ${required}`);
+  assert.deepEqual(strixTools, ["read_file", "run_command"]);
+  assert.deepEqual(parseTools("instinct.md"), ["read_file", "run_command"]);
+  for (const file of ["bobcat.md", "piledriver.md", "strix-halo.md"]) {
+    assert.ok(frontmatterLines(readFileSync(new URL(file, AGENTS_DIR), "utf8")).includes("subagent: true"));
   }
 });

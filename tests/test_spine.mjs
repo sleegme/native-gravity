@@ -12,6 +12,7 @@ import { AuthorityExpansionError, ModelRouter } from '../src/core/model-router.m
 import { LightweightLog, computeAcceptanceDigest, computeDiffDigest } from '../src/core/lightweight-log.mjs';
 import { InvalidHandoffPacketError, InvalidResponseFormatError, composeBoundedPrompt, invoke, parseResponseEnvelope } from '../scripts/runner.mjs';
 import { runCoverageProbes, snapshotScope } from '../scripts/coverage.mjs';
+import { legacyLedger } from './fixtures/legacy-ledger.mjs';
 
 const observed = [{ classification: 'OBSERVED', criterion: 'content matches milestone ID', result: 'artifact inspected' }];
 const plan = () => ({
@@ -110,8 +111,8 @@ function fixture(t, { output, review, initialPlan = plan(), invokeSpecialist, ru
     if (review) return review(request);
     const bytes = readFileSync(join(dir, `${request.milestone_id}.txt`));
     assert.equal(bytes.toString(), request.milestone_id);
-    assert.equal(`sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-      request.candidate.candidate_artifact_ref);
+    assert.equal(computeDeliveredTreeDigest([`${request.milestone_id}.txt`], { cwd: dir }),
+      request.candidate.delivered_tree_digest);
     return verdict(request);
   };
   const options = {
@@ -122,7 +123,8 @@ function fixture(t, { output, review, initialPlan = plan(), invokeSpecialist, ru
     requireInitialPlanning: false,
     ...(runnerOptions ? { runnerOptions } : {}),
   };
-  spine = new MinimalSpine({ ...options, plan: initialPlan });
+  legacyLedger(initialPlan).save(ledgerPath);
+  spine = new MinimalSpine(options);
   let owner = spine;
   t.after(() => {
     owner.close();
@@ -499,7 +501,10 @@ test('NO-GO preserves incompletion; a repaired artifact gets a distinct reviewed
   const refs = [];
   const diskAtReview = [];
   const f = fixture(t, {
-    output: contract => candidate(contract, { candidate_artifact_ref: `sha256:revision-${++attempt}` }),
+    output: (contract, { dir }) => {
+      writeFileSync(join(dir, 'one.txt'), `revision-${++attempt}`);
+      return candidate(contract);
+    },
     review: request => {
       refs.push(request.result_ref);
       diskAtReview.push(AuthoritativeLedger.load(f.ledgerPath).getState());
@@ -807,6 +812,10 @@ test('candidate must bind current identity', async t => {
 });
 
 for (const patch of [
+  { candidate_artifact_ref: undefined },
+  { candidate_artifact_ref: null },
+  { candidate_artifact_ref: '' },
+  { candidate_artifact_ref: ' ' },
   { candidate_artifact_ref: undefined, artifact_ref: 'sha256:alias-only' },
   { candidate_artifact_ref: 'sha256:matching', artifact_ref: 'sha256:matching' },
 ]) {
@@ -814,8 +823,9 @@ for (const patch of [
     const f = fixture(t, {
       output: contract => candidate(contract, patch),
       review: request => {
-        assert.equal(request.candidate.candidate_artifact_ref, patch.artifact_ref);
-        assert.equal(request.candidate.payload.candidate_artifact_ref, patch.artifact_ref);
+        const digest = computeDeliveredTreeDigest(['one.txt'], { cwd: f.dir });
+        assert.equal(request.candidate.candidate_artifact_ref, digest);
+        assert.equal(request.candidate.payload.candidate_artifact_ref, digest);
         assert.ok(!('artifact_ref' in request.candidate.payload));
         return verdict(request);
       },
@@ -826,10 +836,6 @@ for (const patch of [
 }
 
 for (const patch of [
-  { candidate_artifact_ref: undefined },
-  { candidate_artifact_ref: null },
-  { candidate_artifact_ref: '' },
-  { candidate_artifact_ref: ' ' },
   { candidate_artifact_ref: {} },
   { candidate_artifact_ref: 42 },
   { candidate_artifact_ref: 'sha256:first', artifact_ref: 'sha256:second' },
@@ -841,8 +847,7 @@ for (const patch of [
         attempts += 1;
         if (attempts === 1) return candidate(contract, patch);
         assert.equal(contract.invalid_handoff.error, 'INVALID_HANDOFF_PACKET');
-        assert.match(contract.invalid_handoff.reason,
-          patch.artifact_ref ? /Conflicting candidate artifact references/ : /DONE must bind immutable/);
+        assert.deepEqual(contract.invalid_handoff.candidate.candidate_artifact_ref, patch.candidate_artifact_ref);
         assert.equal(contract.invalid_handoff.candidate.status, 'DONE');
         assert.ok(!f.calls.includes('zen'));
         const disk = AuthoritativeLedger.load(f.ledgerPath).getState();
@@ -852,7 +857,7 @@ for (const patch of [
         return candidate(contract, { candidate_artifact_ref: 'sha256:corrected' });
       },
       review: request => {
-        assert.equal(request.candidate.candidate_artifact_ref, 'sha256:corrected');
+        assert.equal(request.candidate.candidate_artifact_ref, computeDeliveredTreeDigest(['one.txt'], { cwd: f.dir }));
         return verdict(request);
       },
     });
@@ -863,7 +868,7 @@ for (const patch of [
 }
 
 for (const patch of [
-  { candidate_artifact_ref: undefined },
+  { candidate_artifact_ref: [] },
   { candidate_artifact_ref: 'sha256:first', artifact_ref: 'sha256:second' },
 ]) {
   test(`invalid handoff correction stops after two retries: ${JSON.stringify(patch)}`, async t => {
@@ -888,7 +893,7 @@ test('Bulldozer can report BLOCKED instead of inventing an artifact during corre
   let attempts = 0;
   const f = fixture(t, {
     output: contract => ++attempts === 1
-      ? candidate(contract, { candidate_artifact_ref: undefined })
+      ? candidate(contract, { candidate_artifact_ref: 42 })
       : candidate(contract, { status: 'BLOCKED', blockers: ['Delivered version unavailable'] }),
   });
   assert.equal((await f.spine.runMilestone('one')).status, 'BLOCKED');
@@ -922,7 +927,7 @@ test('specialists can be invoked under an active milestone without touching ledg
       assert.deepEqual(spine.state.completed_milestones, []);
 
       // 3. Bulldozer invokes Bobcat for implementation
-      // Inside Bobcat: Bobcat invokes Strix Halo for local gate
+      // Steamroller invokes Strix Halo for the local gate.
       const bobcatResult = await spine.invokeBobcat({ task: 'implement feature', advisor_gate: 'REQUIRED' });
       assert.equal(bobcatResult.status, 'READY');
 
@@ -943,7 +948,7 @@ test('specialists can be invoked under an active milestone without touching ledg
           plan_version: contract.plan_version,
           evidence_basis: finalEvidence,
         },
-        { caller: 'bobcat' }
+        { caller: 'steamroller' }
       );
       assert.equal(strixResult.verdict, 'ACCEPT');
 
@@ -984,7 +989,7 @@ for (const role of ['jaguar', 'puma', 'bobcat', 'strix-halo']) {
             }
           : (wrapped ? { ok: true, response } : response),
       output: async (contract, { spine, dir }) => {
-        const options = { caller: role === 'strix-halo' ? 'bobcat' : 'bulldozer' };
+        const options = { caller: 'bulldozer' };
         for (wrapped of [true, false]) {
           for (response of [
             '{"status":"READY"}',
@@ -1057,7 +1062,7 @@ const stage2Packets = {
   }),
 };
 
-function directWorkerFixture(t, { objective, boundedScope, criterion, workerReply, zenVerdicts = ['GO'] }) {
+function directWorkerFixture(t, { objective, boundedScope, criterion, workerReply, zenVerdicts = ['GO'], legacy = false }) {
   const dir = mkdtempSync(join(tmpdir(), 'ntg-packet-correction-'));
   for (const filePath of boundedScope) {
     const fullPath = join(dir, filePath);
@@ -1065,6 +1070,14 @@ function directWorkerFixture(t, { objective, boundedScope, criterion, workerRepl
     writeFileSync(fullPath, 'baseline\n');
   }
   const calls = [];
+  const plan = {
+    goal: objective, constraints: [], decision_invariants: [], plan_version: 'v1', track: 'S',
+    milestones: [{
+      id: 'm1', title: 'm1', objective, bounded_scope: boundedScope,
+      acceptance_criteria: [criterion], non_goals: [], dependencies: [],
+    }],
+  };
+  if (legacy) legacyLedger(plan).save(join(dir, 'ledger.json'));
   const controller = new SteamrollerController({
     ledgerPath: join(dir, 'ledger.json'),
     track: 'S',
@@ -1078,13 +1091,7 @@ function directWorkerFixture(t, { objective, boundedScope, criterion, workerRepl
         { slug: 'gemini-4-hydrogen-medium', description: 'Gemini 4 Hydrogen (Medium)' },
       ],
     }),
-    plan: {
-      goal: objective, constraints: [], decision_invariants: [], plan_version: 'v1', track: 'S',
-      milestones: [{
-        id: 'm1', title: 'm1', objective, bounded_scope: boundedScope,
-        acceptance_criteria: [criterion], non_goals: [], dependencies: [],
-      }],
-    },
+    ...(legacy ? {} : { plan }),
     requireInitialPlanning: false,
     invokeSpecialist: async (role, packet) => {
       calls.push(role);
@@ -1113,9 +1120,10 @@ function directWorkerFixture(t, { objective, boundedScope, criterion, workerRepl
 const criterionEvidence = (criterion, result) => [{ classification: 'OBSERVED', criterion, result }];
 
 test('stage-2 B-h1 packets: DONE from a lightweight role is re-asked once with the field, allowed status values and result array, then the run reaches Zen', async t => {
-  const replies = [stage2Packets.pumaReroute, stage2Packets.bobcatReadyNullRef('README.md'), stage2Packets.pumaDone('README.md')];
+  const replies = [stage2Packets.pumaReroute, { ...stage2Packets.bobcatReadyNullRef('README.md'), candidate_artifact_ref: {} }, stage2Packets.pumaDone('README.md')];
   const corrections = [];
   const f = directWorkerFixture(t, {
+    legacy: true,
     objective: 'Fix typo in README.md',
     boundedScope: ['README.md'],
     criterion: 'README typo fixed',
@@ -1151,8 +1159,9 @@ test('stage-2 B-h1 packets: DONE from a lightweight role is re-asked once with t
 });
 
 test('stage-2 B-h1 packets: DONE again after the one correction fails the milestone as before, with both attempts in the ledger', async t => {
-  const replies = [stage2Packets.pumaReroute, stage2Packets.bobcatReadyNullRef('README.md')];
+  const replies = [stage2Packets.pumaReroute, { ...stage2Packets.bobcatReadyNullRef('README.md'), candidate_artifact_ref: {} }];
   const f = directWorkerFixture(t, {
+    legacy: true,
     objective: 'Fix typo in README.md',
     boundedScope: ['README.md'],
     criterion: 'README typo fixed',
@@ -1185,13 +1194,13 @@ test('a valid lightweight packet is accepted on the first call with no correctio
   });
   const result = await f.controller.runMilestone('m1');
   assert.equal(result.verified, true);
-  assert.deepEqual(f.calls, ['puma', 'zen']);
+  assert.deepEqual(f.calls, ['bobcat', 'zen']);
   assert.equal('packet_corrections' in f.controller.state.evidence.m1.candidates[0].payload, false);
 });
 
-test('stage-2 B-h2 packets: each handoff correction names candidate_artifact_ref and its string shape until a bound packet passes', async t => {
+test('stage-2 B-h2 packets: an object requires correction but a null ref does not', async t => {
   const file = 'src/handler.mjs';
-  const replies = [stage2Packets.bobcatReadyNullRef(file), stage2Packets.bobcatDoneObjectRef(file, 'kind')];
+  const replies = [stage2Packets.bobcatDoneObjectRef(file, 'kind'), stage2Packets.bobcatReadyNullRef(file)];
   const corrections = [];
   let dir;
   const f = directWorkerFixture(t, {
@@ -1213,16 +1222,14 @@ test('stage-2 B-h2 packets: each handoff correction names candidate_artifact_ref
   const result = await f.controller.runMilestone('m1');
   assert.equal(result.verified, true);
   assert.equal(result.worker_role, 'bobcat');
-  assert.deepEqual(f.calls, ['bobcat', 'bobcat', 'bobcat', 'zen']);
-  assert.equal(corrections.length, 2);
+  assert.deepEqual(f.calls, ['bobcat', 'bobcat', 'zen']);
+  assert.equal(corrections.length, 1);
   for (const { invalid_handoff } of corrections) {
     assert.equal(invalid_handoff.error, 'INVALID_HANDOFF_PACKET');
-    assert.match(invalid_handoff.reason, /DONE must bind immutable delivered artifact versions in candidate_artifact_ref/);
-    assert.match(invalid_handoff.reason, /string/);
-    assert.match(invalid_handoff.reason, /null|object/);
+    assert.deepEqual(invalid_handoff.candidate.candidate_artifact_ref, stage2Packets.bobcatDoneObjectRef(file).candidate_artifact_ref);
   }
-  assert.equal(corrections[0].invalid_handoff.candidate.candidate_artifact_ref, null);
-  assert.equal(typeof corrections[1].invalid_handoff.candidate.candidate_artifact_ref, 'object');
+  assert.equal(f.controller.state.evidence.m1.candidates[0].candidate_artifact_ref,
+    computeDeliveredTreeDigest([file], { cwd: dir }));
 });
 
 test('specialists receive milestone packet slice and never ledger or global authority', async t => {
@@ -1301,17 +1308,17 @@ test('specialist routing strictly enforces NTG 2.0 caller-role boundaries', asyn
         plan_version: contract.plan_version,
         evidence_basis: observed,
       };
-      // 1. Steamroller, Bulldozer, and Bobcat are all permitted to invoke Strix Halo
-      for (const caller of ['steamroller', 'bulldozer', 'bobcat']) {
+      // 1. Steamroller and legacy Bulldozer may invoke Halo.
+      for (const caller of ['steamroller', 'bulldozer']) {
         const res = await spine.invokeSpecialist('strix-halo', boundSlice, { caller });
         assert.equal(res.verdict, 'ACCEPT');
       }
 
       // 2. Bobcat cannot invoke Jaguar, Puma, or Bobcat
-      for (const forbidden of ['jaguar', 'puma', 'bobcat']) {
+      for (const forbidden of ['jaguar', 'puma', 'bobcat', 'strix-halo']) {
         await assert.rejects(
           spine.invokeSpecialist(forbidden, { task: 'work' }, { caller: 'bobcat' }),
-          new RegExp(`Bobcat may invoke only Strix Halo; cannot invoke "${forbidden}"`)
+          /no delegation authority/
         );
       }
 
@@ -1364,7 +1371,7 @@ test('Strix Halo REVISE leads to repair and re-check before Bobcat READY', async
           return { verdict: 'REVISE', defect: 'Missing boundary check on empty input' };
         }
         return {
-          caller: packet.caller ?? 'bobcat',
+          caller: packet.caller ?? 'steamroller',
           candidate_id_or_run_id: packet.candidate_id_or_run_id,
           reviewed_diff_digest: packet.reviewed_diff_digest,
           acceptance_criteria_digest: packet.acceptance_criteria_digest,
@@ -1377,8 +1384,7 @@ test('Strix Halo REVISE leads to repair and re-check before Bobcat READY', async
       return { status: 'READY' };
     },
     output: async (contract, { spine, dir }) => {
-      // Bobcat simulates implementation and checks with Strix Halo
-      const check1 = await spine.invokeStrixHalo({ task: 'check v1' }, { caller: 'bobcat' });
+      const check1 = await spine.invokeStrixHalo({ task: 'check v1' }, { caller: 'steamroller' });
       assert.equal(check1.verdict, 'REVISE');
       assert.equal(check1.defect, 'Missing boundary check on empty input');
 
@@ -1395,7 +1401,7 @@ test('Strix Halo REVISE leads to repair and re-check before Bobcat READY', async
           plan_version: contract.plan_version,
           evidence_basis: observed,
         },
-        { caller: 'bobcat' }
+        { caller: 'steamroller' }
       );
       assert.equal(check2.verdict, 'ACCEPT');
 
@@ -1421,7 +1427,7 @@ test('Strix Halo NEEDS_DEEP escalates through Bobcat and Bulldozer without bypas
       return { status: 'READY' };
     },
     output: async (contract, { spine }) => {
-      const strix = await spine.invokeStrixHalo({ task: 'check' }, { caller: 'bobcat' });
+      const strix = await spine.invokeStrixHalo({ task: 'check' }, { caller: 'steamroller' });
       assert.equal(strix.verdict, 'NEEDS_DEEP');
       // Bobcat reports NEEDS_DEEP to Bulldozer; Bulldozer returns NEEDS_DEEP candidate
       return candidate(contract, {
@@ -1984,7 +1990,6 @@ test('advisorGateEnabled: enabled by default, mandatory on Track M/L, Track S op
 });
 
 test('Strix advisor gate is enabled by default; Track S allows opt-out via NTG_STRIX=0 while Track M enforces Halo', async t => {
-  const tasks = [];
   const trackSPlan = {
     goal: 'Single bounded Track S edit',
     constraints: [],
@@ -2002,39 +2007,23 @@ test('Strix advisor gate is enabled by default; Track S allows opt-out via NTG_S
     }],
   };
   const f = fixture(t, { initialPlan: trackSPlan, review: request => verdict(request) });
-  const spine = f.resume({
-    invokeRole: async (role, packet, runnerOptions = {}) => {
-      tasks.push(packet.task);
-      return f.options.invokeRole(role, packet, runnerOptions);
-    },
-    invokeSpecialist: async (role, packet, opts) => {
-      tasks.push(packet.task);
-      return f.options.invokeSpecialist(role, packet, opts);
-    },
-  });
+  const spine = f.resume();
   process.env.NTG_STRIX = '0';
   try {
     assert.equal((await spine.runMilestone('one')).verified, true);
-    assert.ok(!tasks[0].includes('ADVISOR_GATE'));
-    assert.ok(tasks[0].includes('advisor gate is disabled for this run'));
+    assert.deepEqual(f.calls, ['bobcat', 'zen']);
+    assert.equal(spine.state.halo_reviews?.one, undefined);
   } finally {
     delete process.env.NTG_STRIX;
   }
 
-  const tasksM = [];
   const fM = fixture(t, { review: request => verdict(request) });
-  const spineM = fM.resume({
-    invokeRole: async (role, packet, runnerOptions = {}) => {
-      tasksM.push(packet.task);
-      return fM.options.invokeRole(role, packet, runnerOptions);
-    },
-  });
+  const spineM = fM.resume();
   process.env.NTG_STRIX = '0';
   try {
     assert.equal((await spineM.runMilestone('one')).verified, true);
-    assert.ok(tasksM[0].includes('set ADVISOR_GATE REQUIRED for substantive work'));
-    assert.ok(tasksM[0].includes('Track M policy is active'));
-    assert.ok(!tasksM[0].includes('advisor gate is disabled'));
+    assert.deepEqual(fM.calls, ['bulldozer', 'bobcat', 'strix-halo', 'zen']);
+    assert.equal(spineM.state.halo_reviews.one.verdict, 'ACCEPT');
   } finally {
     delete process.env.NTG_STRIX;
   }
@@ -2296,18 +2285,18 @@ test('SteamrollerController: Track L/S/M classification, authority-decoupled rou
     requiresSubstantiveCode: true,
     targetFiles: ['src/api.mjs'],
   });
-  assert.equal(reroutedPuma.reroutedFrom, 'puma');
-  assert.equal(reroutedPuma.signal, 'REROUTE_REQUIRED');
+  assert.equal(reroutedPuma.reroutedFrom, null);
+  assert.equal(reroutedPuma.bobcatAccess, 'no_shell');
   assert.equal(reroutedPuma.role, 'bobcat');
-  assert.equal(reroutedPuma.slug, 'gemini-4-hydrogen-medium');
+  assert.equal(reroutedPuma.slug, 'gemini-4-hydrogen-low');
 
   const mRoute = controller.selectWorkerRoute({
     track: 'M',
     task: 'Coordinate multi-file milestone',
     targetFiles: ['a.mjs', 'b.mjs', 'c.mjs'],
   });
-  assert.equal(mRoute.role, 'bulldozer');
-  assert.equal(mRoute.slug, 'gemini-4-neon-high');
+  assert.equal(mRoute.role, 'bobcat');
+  assert.equal(mRoute.slug, 'gemini-4-hydrogen-medium');
 
   const overriddenPuma = controller.resolveRoleModel('puma', { modelOverride: 'gemini-4-hydrogen-medium' });
   assert.equal(overriddenPuma.overridden, true);
@@ -2376,7 +2365,7 @@ test('TrackRunner: Track L Halo binding, staleness rejection, high-risk Zen esca
   assert.equal(lResult.track, 'L');
   assert.equal(lResult.assurance_badge, 'HALO_LIGHTWEIGHT');
   assert.equal(lResult.zen_status, 'OMITTED');
-  assert.equal(lResult.rerouted_from, 'puma');
+  assert.equal(lResult.bobcat_access, 'no_shell');
   assert.equal(lResult.worker_role, 'bobcat');
   assert.equal(new LightweightLog(logPath).getByRunId('run-l-1')?.assurance_badge, 'HALO_LIGHTWEIGHT');
 
@@ -2388,8 +2377,8 @@ test('TrackRunner: Track L Halo binding, staleness rejection, high-risk Zen esca
     acceptanceCriteria: ['readme present'],
     planVersion: 'v1',
   });
-  assert.equal(lDeep.rerouted_from, 'puma');
-  assert.equal(lDeep.worker_role, 'bulldozer');
+  assert.equal(lDeep.bobcat_access, 'no_shell');
+  assert.equal(lDeep.worker_role, 'bobcat');
 
   // Stale Halo diff digest must be rejected
   await assert.rejects(
@@ -2469,7 +2458,7 @@ test('TrackRunner: Track L Halo binding, staleness rejection, high-risk Zen esca
       contract,
       candidate: { candidate_artifact_ref: 'sha256:cand-1', verification_evidence: ['checked'] },
       haloReview: {
-        caller: 'bulldozer',
+        caller: 'steamroller',
         candidate_id_or_run_id: 'sha256:cand-1',
         reviewed_diff_digest: diffDigest,
         acceptance_criteria_digest: criteriaDigest,
@@ -2523,7 +2512,7 @@ test('SteamrollerController.recoverMilestone: Bulldozer (Neon High) + on-demand 
     { slug: 'claude-opus-5-5-low', description: 'Claude Opus 5.5 (Low)' },
     { slug: 'claude-opus-5-5-high', description: 'Claude Opus 5.5 (High)' },
   ];
-  const ledger = new AuthoritativeLedger({
+  const ledger = legacyLedger({
     goal: 'Recover milestone',
     constraints: [],
     decision_invariants: [],
@@ -2747,20 +2736,16 @@ test('Issue #232: Strix Halo binding fails closed without host hydration across 
     assert.equal(ledger.halo_reviews.m1.is_stale, true);
   }
 
-  // 3. Track M rejects + marks STALE if Halo returns different evidence_basis
+  // 3. Track M binds to the original evidence, not the reviewer's observations.
   {
-    const { ledger, contract, cand } = makeSmLedger();
+    const { ledger, contract, cand: snapshot } = makeSmLedger();
+    const cand = structuredClone(snapshot);
     const smRunner = makeRunner({
       ledger,
-      haloImpl: async (req) => ({
-        caller: req.caller,
-        candidate_id_or_run_id: req.candidate_id_or_run_id,
-        reviewed_diff_digest: req.reviewed_diff_digest,
-        acceptance_criteria_digest: req.acceptance_criteria_digest,
-        plan_version: req.plan_version,
-        evidence_basis: ['stale-evidence-only'],
-        verdict: 'ACCEPT',
-      }),
+      haloImpl: async req => {
+        cand.verification_evidence = ['changed after request'];
+        return { ...req, evidence_basis: ['independent observations'], verdict: 'ACCEPT' };
+      },
     });
     await assert.rejects(
       smRunner.verifyTrackSMCandidate({ track: 'M', milestoneId: 'm1', contract, candidate: cand }),
@@ -2811,7 +2796,7 @@ test('Issue #232: Strix Halo binding fails closed without host hydration across 
         return { status: 'READY' };
       },
       output: async (contract, { spine }) => {
-        await spine.invokeStrixHalo({ task: 'partial review' }, { caller: 'bobcat' });
+        await spine.invokeStrixHalo({ task: 'partial review' }, { caller: 'steamroller' });
         return candidate(contract, { candidate_artifact_ref: 'sha256:pending-test' });
       },
     });
@@ -2820,6 +2805,32 @@ test('Issue #232: Strix Halo binding fails closed without host hydration across 
       /missing required binding field/
     );
     assert.ok(!fPending.calls.includes('zen'), 'incomplete pending Halo must block before Zen');
+  }
+
+  // A fresh model answer describes observations. Its request snapshot is
+  // independent from the copy sent to the model and from the current evidence.
+  {
+    const input = ['submitted'];
+    const run = await makeRunner({
+      haloImpl: async req => {
+        req.evidence_basis[0] = 'overwritten in model request';
+        return { ...req, verdict: 'ACCEPT', evidence_basis: ['read doc.txt'] };
+      },
+    }).runTrackL({
+      runId: 'independent', task: 'Update doc.txt', boundedScope: ['doc.txt'],
+      acceptanceCriteria: criteria, planVersion: 'v1', evidenceBasis: input,
+    });
+    assert.deepEqual(run.record.halo_review.evidence_basis, ['submitted']);
+    assert.deepEqual(run.record.halo_review.reviewer_observations, ['read doc.txt']);
+    await assert.rejects(makeRunner({
+      haloImpl: async req => {
+        input[0] = 'changed';
+        return { ...req, verdict: 'ACCEPT', evidence_basis: ['read doc.txt'] };
+      },
+    }).runTrackL({
+      runId: 'changed', task: 'Update doc.txt', boundedScope: ['doc.txt'],
+      acceptanceCriteria: criteria, planVersion: 'v1', evidenceBasis: input,
+    }), /STALE/);
   }
 
   // 6. Exact 5-field match passes Track L close AND Track M pre-Zen gate
@@ -3076,7 +3087,8 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     task: 'Fix typo in README.md',
     targetFiles: ['README.md'],
   });
-  assert.equal(docRoute.role, 'puma');
+  assert.equal(docRoute.role, 'bobcat');
+  assert.equal(docRoute.bobcatAccess, 'no_shell');
   assert.equal(docRoute.slug, 'gemini-4-hydrogen-low');
 
   // architecture.md doc edit -> Track L + Puma, never Track M / Bulldozer
@@ -3090,7 +3102,8 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     task: 'Fix wording in docs/architecture.md',
     targetFiles: ['docs/architecture.md'],
   });
-  assert.equal(archDocRoute.role, 'puma');
+  assert.equal(archDocRoute.role, 'bobcat');
+  assert.equal(archDocRoute.bobcatAccess, 'no_shell');
 
   // Read-only locate/inspect -> Jaguar even when targetFiles is non-empty
   const locateRoute = controller.selectWorkerRoute({
@@ -3098,7 +3111,8 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     task: 'Locate saveLedger callers',
     targetFiles: ['src/core/ledger-kernel.mjs', 'scripts/ntg-vnext.mjs'],
   });
-  assert.equal(locateRoute.role, 'jaguar');
+  assert.equal(locateRoute.role, 'bobcat');
+  assert.equal(locateRoute.bobcatAccess, 'read_only');
 
   // 5-file trivial mechanical rename -> Puma, not Bulldozer by keyword alone
   const renameRoute = controller.selectWorkerRoute({
@@ -3107,7 +3121,8 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     targetFiles: ['a.mjs', 'b.mjs', 'c.mjs', 'd.mjs', 'e.mjs'],
     isMechanicalEdit: true,
   });
-  assert.equal(renameRoute.role, 'puma');
+  assert.equal(renameRoute.role, 'bobcat');
+  assert.equal(renameRoute.bobcatAccess, 'no_shell');
 
   // 1-file substantive state/API change -> Bobcat + Track S
   const substantiveTrack = controller.classifyTrack({
@@ -3135,7 +3150,7 @@ test('Issue #235: SteamrollerController semantic routing selects Puma/Jaguar/Bob
     targetFiles: ['src/db.mjs', 'src/runtime.mjs', 'src/ledger.mjs'],
     crossFileDependency: true,
   });
-  assert.equal(migrationRoute.role, 'bulldozer');
+  assert.equal(migrationRoute.role, 'bobcat');
 });
 
 test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S directly to Bobcat/Puma/Jaguar without Bulldozer hop, reserving Bulldozer for coordinator/recovery work', async t => {
@@ -3183,6 +3198,7 @@ test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S direct
       },
       invokeSpecialist: async (role, packet) => {
         calls.push(role);
+        if (role === 'strix-halo') return { ...packet, verdict: 'ACCEPT' };
         return typeof workerReply === 'function' ? workerReply(role, packet, dir) : workerReply;
       },
       requireInitialPlanning: false,
@@ -3246,8 +3262,8 @@ test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S direct
     },
   });
   assert.equal(pumaRun.result.verified, true);
-  assert.equal(pumaRun.result.worker_role, 'puma');
-  assert.deepEqual(pumaRun.calls, ['puma', 'zen']);
+  assert.equal(pumaRun.result.worker_role, 'bobcat');
+  assert.deepEqual(pumaRun.calls, ['bobcat', 'zen']);
   assert.ok(!pumaRun.calls.includes('bulldozer'));
   const pumaCand = pumaRun.state.evidence.m1.candidates[0];
   assert.deepEqual(
@@ -3291,8 +3307,8 @@ test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S direct
     workerReply: () => ({ status: 'READY', facts: ['src/ledger.mjs:10 saveLedger'] }),
   });
   assert.equal(jaguarRun.result.verified, true);
-  assert.equal(jaguarRun.result.worker_role, 'jaguar');
-  assert.deepEqual(jaguarRun.calls, ['jaguar', 'zen']);
+  assert.equal(jaguarRun.result.worker_role, 'bobcat');
+  assert.deepEqual(jaguarRun.calls, ['bobcat', 'zen']);
   assert.ok(!jaguarRun.calls.includes('bulldozer'));
   const jaguarCand = jaguarRun.state.evidence.m1.candidates[0];
   assert.deepEqual(
@@ -3301,37 +3317,32 @@ test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S direct
   );
   assert.ok(jaguarCand.verification_evidence.includes('src/ledger.mjs:10 saveLedger'));
 
-  // 4. Lightweight worker REROUTE_REQUIRED escalates cleanly to Bobcat without Bulldozer
+  // 4. A worker cannot increase its own authority by returning a reroute.
   const rerouteToBobcat = await runDirectCase({
     objective: 'Fix typo in README.md',
     boundedScope: ['README.md'],
     criterion: 'README typo fixed',
-    workerReply: (role, _packet, dir) => {
-      if (role === 'puma') {
-        return { status: 'REROUTE_REQUIRED', reroute_to: 'bobcat', reason: 'needs code awareness' };
-      }
-      writeFileSync(join(dir, 'README.md'), 'Updated via Bobcat\n');
-      return { status: 'READY', artifact: join(dir, 'README.md') };
-    },
+    workerReply: () => ({ status: 'REROUTE_REQUIRED', reroute_to: 'bobcat', reason: 'needs code awareness' }),
   });
-  assert.equal(rerouteToBobcat.result.verified, true);
+  assert.equal(rerouteToBobcat.result.verified, false);
+  assert.equal(rerouteToBobcat.result.status, 'BLOCKED');
   assert.equal(rerouteToBobcat.result.worker_role, 'bobcat');
-  assert.deepEqual(rerouteToBobcat.calls, ['puma', 'bobcat', 'zen']);
+  assert.deepEqual(rerouteToBobcat.calls, ['bobcat']);
 
-  // 5. Track S Zen NO-GO routes recovery repair to Bulldozer (Hydrogen XHigh)
+  // 5. Track S Zen NO-GO routes repair to Bobcat and requires fresh Halo.
   const recoveryRun = await runDirectCase({
     objective: 'Implement stateful API validation handler',
     boundedScope: ['src/handler.mjs'],
     criterion: 'handler validates state transitions',
-    workerReply: (_role, _packet, dir) => {
-      writeFileSync(join(dir, 'src/handler.mjs'), 'export function validate() { return false; }\n');
+    workerReply: (_role, packet, dir) => {
+      writeFileSync(join(dir, 'src/handler.mjs'), `export function validate() { return ${!!packet.repair}; }\n`);
       return { status: 'READY', changes_made: ['src/handler.mjs'] };
     },
     zenVerdicts: ['NO-GO', 'GO'],
   });
   assert.equal(recoveryRun.result.verified, true);
-  assert.equal(recoveryRun.result.worker_role, 'bulldozer');
-  assert.deepEqual(recoveryRun.calls, ['bobcat', 'zen', 'bulldozer', 'zen']);
+  assert.equal(recoveryRun.result.worker_role, 'bobcat');
+  assert.deepEqual(recoveryRun.calls, ['bobcat', 'zen', 'bobcat', 'strix-halo', 'zen']);
 
   // 6. Direct worker READY without verification_evidence AND without any host-observed
   // artifact, bounded-tree diff, or verify command result is rejected as BLOCKED before Zen.
@@ -3343,9 +3354,9 @@ test('Issue #235 / PR #231 Finding 1: Durable runMilestone routes Track S direct
   });
   assert.equal(emptyClaimRun.result.status, 'BLOCKED');
   assert.equal(emptyClaimRun.result.verified, false);
-  assert.equal(emptyClaimRun.result.worker_role, 'puma');
+  assert.equal(emptyClaimRun.result.worker_role, 'bobcat');
   assert.ok(!emptyClaimRun.calls.includes('zen'));
-  assert.deepEqual(emptyClaimRun.calls, ['puma', 'puma', 'puma']);
+  assert.deepEqual(emptyClaimRun.calls, ['bobcat', 'bobcat', 'bobcat']);
 
   // 7. Explicit worker verification_evidence is preserved as-is without host synthesis.
   const explicitWorkerEvidence = [
@@ -3477,7 +3488,7 @@ test('PR #231 Finding 2: delivered_tree_digest is durably bound before Zen and r
   assert.equal(gateRetryZenCalls, 0);
 });
 
-test('runMilestone forwards Bulldozer Neon XHigh escalation through #exact to real invokeTransport on high-risk recovery', async t => {
+test('runMilestone forwards Bobcat Neon High escalation to native transport on high-risk recovery', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ntg-run-milestone-xhigh-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'one.txt'), 'initial\n');
@@ -3563,7 +3574,7 @@ console.log(JSON.stringify({
   assert.equal(res.verified, true);
   assert.deepEqual(
     readFileSync(callsFile, 'utf8').trim().split('\n'),
-    ['gemini-4-neon-xhigh']
+    ['gemini-4-neon-high']
   );
 });
 
@@ -3672,6 +3683,11 @@ test('R2 regression: Hydrogen local skill stays on worker assignment and never l
     const capturedWorkers = [];
     const capturedBulldozerPackets = [];
     const capturedZenRequests = [];
+    legacyLedger({
+      goal: 'Fix typo in README.md', track: 'S',
+      milestones: [{ id: 'm1', objective: 'Fix typo in README.md', bounded_scope: ['README.md'],
+        acceptance_criteria: ['README typo fixed'] }],
+    }).save(join(dir, 'ledger.json'));
     const controller = new SteamrollerController({
       ledgerPath: join(dir, 'ledger.json'),
       track: 'S',
@@ -3680,24 +3696,6 @@ test('R2 regression: Hydrogen local skill stays on worker assignment and never l
       handleSignals: false,
       modelRouter: new ModelRouter({ installedModels }),
       requireInitialPlanning: false,
-      plan: {
-        goal: 'Fix typo in README.md',
-        constraints: [],
-        decision_invariants: [],
-        plan_version: 'v1',
-        track: 'S',
-        milestones: [
-          {
-            id: 'm1',
-            title: 'm1',
-            objective: 'Fix typo in README.md',
-            bounded_scope: ['README.md'],
-            acceptance_criteria: ['README typo fixed'],
-            non_goals: [],
-            dependencies: [],
-          },
-        ],
-      },
       invokeSpecialist: async (role, packet) => {
         capturedWorkers.push({ role, packet });
         return {

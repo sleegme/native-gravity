@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createStubAgyScript } from './fixtures/agy-install-stub.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -34,45 +35,6 @@ const NEW_VERSION = '0.0.2-new';
 
 function escapeRegExp(string) {
   return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function createStubAgyScript() {
-  return `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
-import process from 'node:process';
-
-const logFile = process.env.STUB_AGY_LOG_FILE;
-if (logFile) {
-  appendFileSync(logFile, JSON.stringify({
-    argv: process.argv.slice(2),
-    env_home: process.env.HOME,
-  }) + '\\n');
-}
-
-const args = process.argv.slice(2);
-if (args[0] === '--version') {
-  process.stdout.write((process.env.STUB_AGY_VERSION || '1.3.0') + '\\n');
-  process.exit(0);
-}
-
-if (args[0] === 'plugin' && args[1] === 'uninstall') {
-  process.stdout.write('Uninstalled native-gravity\\n');
-  process.exit(0);
-}
-
-if (args[0] === 'plugin' && args[1] === 'install') {
-  process.stdout.write('Installed plugin\\n');
-  process.exit(0);
-}
-
-if (args[0] === 'plugin' && args[1] === 'list') {
-  process.stdout.write(JSON.stringify([{ name: 'native-gravity', enabled: true }]) + '\\n');
-  process.exit(0);
-}
-
-process.stderr.write('Unknown stub agy command: ' + args.join(' ') + '\\n');
-process.exit(1);
-`;
 }
 
 function createUpgradeStubScript() {
@@ -216,6 +178,7 @@ function createHarness() {
       HOME: tempHome,
       PATH: `${binDir}:${process.env.PATH}`,
       STUB_AGY_LOG_FILE: agyLog,
+      STUB_AGY_INITIAL: 'enabled',
       STUB_UPGRADE_LOG_FILE: upgradeLog,
       STUB_INSTALL_LOG_FILE: installLog,
       NTG_SELF_UPDATE_CMD: `${process.execPath} ${upgradeStubPath}`,
@@ -285,6 +248,7 @@ test('update via bun global install runs bun add -g and prints old -> new versio
     const calls = h.readAgyCalls();
     assert.deepEqual(calls.map((call) => call.argv), [
       ['--version'],
+      ['plugin', 'list', '--json'],
       ['plugin', 'uninstall', 'native-gravity'],
       ['plugin', 'install', install.root],
       ['plugin', 'list', '--json'],
@@ -314,9 +278,10 @@ test('update via npm global install runs npm install -g and prints old -> new ve
     );
 
     const calls = h.readAgyCalls();
-    assert.equal(calls.length, 4);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
-    assert.deepEqual(calls[2].argv, ['plugin', 'install', install.root]);
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(calls[2].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[3].argv, ['plugin', 'install', install.root]);
   } finally {
     h.cleanup();
   }
@@ -362,7 +327,7 @@ test('update --no-self-update skips the package upgrade and reinstalls in place'
     const res = h.runUpdate(install, ['--no-self-update']);
     assert.equal(res.status, 0, `failed with stderr: ${res.stderr}`);
     assert.deepEqual(h.readUpgradeCalls(), []);
-    assert.equal(h.readAgyCalls().length, 4);
+    assert.equal(h.readAgyCalls().length, 5);
   } finally {
     h.cleanup();
   }
@@ -409,9 +374,10 @@ test('update via curl install re-runs the sh installer and reinstalls from the n
     );
 
     const calls = h.readAgyCalls();
-    assert.equal(calls.length, 4);
-    assert.deepEqual(calls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
-    assert.deepEqual(calls[2].argv, ['plugin', 'install', newRoot]);
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[1].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(calls[2].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(calls[3].argv, ['plugin', 'install', newRoot]);
   } finally {
     h.cleanup();
   }
@@ -440,8 +406,8 @@ test('update via irm install selects the PowerShell one-liner', () => {
     );
 
     const calls = h.readAgyCalls();
-    assert.equal(calls.length, 4);
-    assert.deepEqual(calls[2].argv, ['plugin', 'install', newRoot]);
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[3].argv, ['plugin', 'install', newRoot]);
   } finally {
     h.cleanup();
   }
@@ -886,7 +852,7 @@ test('update succeeds cleanly when registry latest matches installed version via
       res.stdout,
       new RegExp(`Updated native-gravity ${escapeRegExp(OLD_VERSION)} -> ${escapeRegExp(NEW_VERSION)}`)
     );
-    assert.equal(h.readAgyCalls().length, 4);
+    assert.equal(h.readAgyCalls().length, 5);
   } finally {
     h.cleanup();
   }
@@ -1142,7 +1108,7 @@ test('update --no-self-update succeeds cleanly even when Bun global manifest has
     const res = h.runUpdate(install, ['--no-self-update']);
     assert.equal(res.status, 0, `expected --no-self-update to bypass self-update conflict check; stderr=${res.stderr}`);
     assert.deepEqual(h.readUpgradeCalls(), []);
-    assert.equal(h.readAgyCalls().length, 4);
+    assert.equal(h.readAgyCalls().length, 5);
   } finally {
     h.cleanup();
   }

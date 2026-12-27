@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { workerAssignment } from "../core/model-router.mjs";
 
 export const LIGHTWEIGHT_MAX_READ_LINES = 150;
 export const LIGHTWEIGHT_MAX_FILES = 6;
@@ -40,6 +41,7 @@ export function isDocOrConfigFile(filePath) {
  * isolated lexical triggers (#235).
  */
 export function analyzeWorkSemantics({
+  legacy = false,
   task = "",
   targetFiles = [],
   milestoneCount = 1,
@@ -127,16 +129,9 @@ export function analyzeWorkSemantics({
 
   const isSubstantive = !isReadOnlyDiscovery && !isMechanical && !needsCoordinator;
 
-  let recommendedRole;
-  if (needsCoordinator) {
-    recommendedRole = "bulldozer";
-  } else if (isReadOnlyDiscovery) {
-    recommendedRole = "jaguar";
-  } else if (isMechanical) {
-    recommendedRole = "puma";
-  } else {
-    recommendedRole = "bobcat";
-  }
+  // Size changes planning, not access. A large search is still read-only.
+  const recommendedRole = legacy && needsCoordinator ? "bulldozer"
+    : isReadOnlyDiscovery ? "jaguar" : isMechanical ? "puma" : "bobcat";
 
   let recommendedTrack;
   if (milestoneCount > 1 || needsCoordinator) {
@@ -154,6 +149,7 @@ export function analyzeWorkSemantics({
     recommendedTrack = "L";
   }
 
+  const assignment = workerAssignment(recommendedRole, legacy);
   return {
     effectiveFiles,
     allFilesDocOrConfig,
@@ -164,7 +160,8 @@ export function analyzeWorkSemantics({
     needsCoordinator,
     requiresShell: Boolean(requiresShell),
     highRisk: highRiskFlag,
-    recommendedRole,
+    recommendedRole: assignment.role,
+    bobcatAccess: assignment.bobcatAccess,
     recommendedTrack,
   };
 }
@@ -174,6 +171,7 @@ export function analyzeWorkSemantics({
  * or should reroute cleanly to Bobcat (Hydrogen Medium) / Bulldozer (Neon High / XHigh).
  */
 export function evaluateLightweightSuitability({
+  legacy = false,
   role,
   task = "",
   targetFiles = [],
@@ -215,8 +213,8 @@ export function evaluateLightweightSuitability({
       return {
         suitable: false,
         signal: "REROUTE_REQUIRED",
-        rerouteTo: "bulldozer",
-        reason: "cross-cutting or coordinator-grade task exceeds jaguar read-only scope; reroute to bulldozer",
+        rerouteTo: legacy ? "bulldozer" : "bobcat",
+        reason: "cross-cutting work exceeds jaguar read-only scope",
       };
     }
     return {
@@ -230,15 +228,15 @@ export function evaluateLightweightSuitability({
     return {
       suitable: false,
       signal: "REROUTE_REQUIRED",
-      rerouteTo: "bulldozer",
-      reason: `target file count (${targetFiles.length}) exceeds lightweight cap (${LIGHTWEIGHT_MAX_FILES}); reroute to bulldozer`,
+      rerouteTo: legacy ? "bulldozer" : "bobcat",
+      reason: `target file count (${targetFiles.length}) exceeds lightweight cap (${LIGHTWEIGHT_MAX_FILES})`,
     };
   }
   if (semantics.needsCoordinator) {
     return {
       suitable: false,
       signal: "REROUTE_REQUIRED",
-      rerouteTo: normalized === "jaguar" ? "bobcat" : "bulldozer",
+      rerouteTo: legacy && normalized !== "jaguar" ? "bulldozer" : "bobcat",
       reason: "task requires cross-cutting or coordinator-grade execution unsuitable for Gemini 4 Hydrogen Low",
     };
   }

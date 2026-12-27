@@ -6,18 +6,15 @@
 
 ## What is NTG?
 
-Native Gravity 2.0 (NTG 2.0) is an Antigravity-native (`agy`) hybrid orchestration plugin centered on interactive **Steamroller** + **`LedgerKernel`** (`src/core/ledger-kernel.mjs`) and **`LightweightLog`** (`src/core/lightweight-log.mjs`).
+Native Gravity is an Antigravity CLI (`agy`) plugin. Start with `/ntg <task>` and say whether you want independent review or unattended execution.
 
-Simply describe a task with `/ntg <task>`. Steamroller automatically classifies complexity across **Track L (`HALO_LIGHTWEIGHT`)**, **Track S (`ZEN_DURABLE`)**, and **Track M (`ZEN_DURABLE`)**, selects Direct/Lightweight specialists or **Bulldozer** (`Gemini 4 Neon High` / `XHigh`), runs quality review (**Strix Halo**) and independent verification (**Zen**), and persists durable progress outside conversation memory.
+For clear, bounded work without an existing ledger or a separate review or execution request, edit and test in this conversation. There is no ledger, independent verdict or automatic resume. Clarify uncertain scope and get permission for destructive actions. For reviewed work, approve a plan, initialize the ledger, use `begin` before edits and `submit` afterward. Halo is required only for risky or explicitly escalated submissions.
 
-## Key Capabilities
+## Who checks the work?
 
-- **Autonomous Track L / S / M routing:** Small, bounded low-risk edits run cleanly through **Track L (`HALO_LIGHTWEIGHT`)** with mandatory bound Strix Halo review; substantive single-milestone (**Track S**) and multi-milestone (**Track M**) tasks run with one plain-language approval and independent Zen verification.
-- **Independent summative verification:** Zen runs as a non-mutating summative gate (`NTG_ACTIVE_ROLE=zen`) separated cleanly from Strix Halo formative quality reviews (`ACCEPT | REVISE | ESCALATE`) and stale/invalidated diffs.
-- **Capability vs. authority separation:** Dynamic model routing (`ModelRouter` in `src/core/model-router.mjs`) optimizes model capability without ever granting extra shell, write, delegation, or verification permissions. Tasks unsuitable for `Hydrogen Low` (`Jaguar`/`Puma`) reroute cleanly to `Bobcat` or `Bulldozer`.
-- **Universal safety guard & observation-first telemetry:** `hooks/shell-safety-guard.py` enforces mutation and privilege boundaries across both `run_command` and file tools, while `hooks/telemetry-guard.py` replaces hard per-turn count blocks with observation-first loop detection.
-- **Durable crash recovery & tactical/material replanning:** `LedgerKernel` tracks owner-token locks, re-validates stale verdicts whenever `plan_version` advances (both Tactical and Material replans), and preserves full 1.x `.ntg/ledger.json`, `plan.json`, and `plugin.json` compatibility (`src/core/v1-compat.mjs`).
-- **Google AI Studio provider & safe quota failover:** Supports Antigravity (`agy`), direct Google AI Studio (`google-ai-studio` via `scripts/studio-runner.mjs`), and hybrid `auto` mode (`--provider <agy|google-ai-studio|auto>` / `NTG_PROVIDER`, default `agy`), with per-role model overrides (`src/core/studio-config.mjs`, `NTG_STUDIO_MODEL_<ROLE>`, `.ntg/studio-models.json`), `GOOGLE_AI_STUDIO_API_KEY` (or `GOOGLE_API_KEY`) redaction, `ROLE_AUTHORITY_TABLE`-filtered guarded tool calls (`src/core/studio-tool-adapter.mjs` + `hooks/shell-safety-guard.py`), and transparent AGY quota failover for read-only roles (`piledriver`, `strix-halo`, `jaguar`, `instinct`) while effectful/delegating roles fail closed with state-aware handoff.
+- **Unattended work:** Bobcat implements, recovers interrupted reports and repairs. The controller runs checks and calls Strix Halo. Track L needs fresh Halo acceptance, with Zen only on escalation. In durable work Halo is conditional on S and required at every M milestone.
+- **Final review:** Zen never edits. It checks the whole S/M result once at the end, so an early mistake may be found later. Old ledgers retain their previous procedure and roles.
+- **Access:** Models do not grant permissions. The [organization chart and hook limits](docs/architecture.md) explain Bobcat’s three access levels, the owner’s unguarded workflow tool and what happens if a hook fails.
 
 ## Installation
 
@@ -83,9 +80,7 @@ Enter `/ntg` in an `agy` session:
 /ntg <task>
 ```
 
-1. NTG classifies your task (Track L/S/M) and, for Track S/M, shows one concise plain-language plan for confirmation.
-2. Execution, Strix Halo review, recovery (Bulldozer + on-demand Instinct), and independent Zen verification proceed automatically.
-3. Visualize live milestone progress at any time:
+For reviewed or unattended S/M work, confirm the plan first. To see the recorded milestone graph:
 
 ```text
 /ntg graph

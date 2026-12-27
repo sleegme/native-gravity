@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createStubAgyScript } from './fixtures/agy-install-stub.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -45,71 +46,6 @@ function findSystemBinary(name) {
     if (existsSync(candidate)) return candidate;
   }
   return null;
-}
-
-function createStubAgyScript() {
-  return `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
-import process from 'node:process';
-
-const logFile = process.env.STUB_AGY_LOG_FILE;
-if (logFile) {
-  appendFileSync(logFile, JSON.stringify({
-    argv: process.argv.slice(2),
-    env_home: process.env.HOME,
-    timestamp: Date.now(),
-  }) + '\\n');
-}
-
-const args = process.argv.slice(2);
-const first = args[0];
-
-if (first === '--version') {
-  if (process.env.STUB_AGY_VERSION_EXIT && process.env.STUB_AGY_VERSION_EXIT !== '0') {
-    process.exit(Number(process.env.STUB_AGY_VERSION_EXIT));
-  }
-  const ver = process.env.STUB_AGY_VERSION || '1.3.0';
-  process.stdout.write(ver + '\\n');
-  process.exit(0);
-}
-
-if (first === 'plugin') {
-  const sub = args[1];
-  if (sub === 'uninstall') {
-    if (process.env.STUB_AGY_UNINSTALL_EXIT && process.env.STUB_AGY_UNINSTALL_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_UNINSTALL_EXIT);
-      process.stderr.write(process.env.STUB_AGY_UNINSTALL_ERR || 'uninstall failed\\n');
-      process.exit(exitCode);
-    }
-    process.stdout.write(process.env.STUB_AGY_UNINSTALL_OUT || 'Uninstalled native-gravity\\n');
-    process.exit(0);
-  }
-  if (sub === 'install') {
-    if (process.env.STUB_AGY_INSTALL_EXIT && process.env.STUB_AGY_INSTALL_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_INSTALL_EXIT);
-      process.stderr.write(process.env.STUB_AGY_INSTALL_ERR || 'install failed\\n');
-      process.exit(exitCode);
-    }
-    process.stdout.write(process.env.STUB_AGY_INSTALL_OUT || 'Installed plugin\\n');
-    process.exit(0);
-  }
-  if (sub === 'list') {
-    if (process.env.STUB_AGY_LIST_EXIT && process.env.STUB_AGY_LIST_EXIT !== '0') {
-      const exitCode = Number(process.env.STUB_AGY_LIST_EXIT);
-      process.stderr.write(process.env.STUB_AGY_LIST_ERR || 'list failed\\n');
-      process.exit(exitCode);
-    }
-    const listOut = process.env.STUB_AGY_LIST_OUT !== undefined
-      ? process.env.STUB_AGY_LIST_OUT
-      : JSON.stringify([{ name: 'native-gravity', enabled: true }]);
-    process.stdout.write(listOut + '\\n');
-    process.exit(0);
-  }
-}
-
-process.stderr.write('Unknown stub agy command: ' + args.join(' ') + '\\n');
-process.exit(1);
-`;
 }
 
 function createStubBunScript() {
@@ -429,7 +365,7 @@ test('acceptance: install.sh succeeds with PATH containing no npx, npm or bunx (
     const agyCalls = h.readAgyInvocations();
     assert.equal(agyCalls.length, 4);
     assert.deepEqual(agyCalls[0].argv, ['--version']);
-    assert.deepEqual(agyCalls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(agyCalls[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(agyCalls[2].argv, ['plugin', 'install', expectedTarget]);
     assert.deepEqual(agyCalls[3].argv, ['plugin', 'list', '--json']);
 
@@ -458,7 +394,7 @@ test('offline harness test: bun runner executes shared core against stub agy whe
     const agyCalls = h.readAgyInvocations();
     assert.equal(agyCalls.length, 4);
     assert.deepEqual(agyCalls[0].argv, ['--version']);
-    assert.deepEqual(agyCalls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(agyCalls[1].argv, ['plugin', 'list', '--json']);
     assert.deepEqual(agyCalls[2].argv, ['plugin', 'install', expectedTarget]);
     assert.deepEqual(agyCalls[3].argv, ['plugin', 'list', '--json']);
 

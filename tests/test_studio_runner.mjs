@@ -221,7 +221,7 @@ test('multi-turn tool loop executes functionCalls, feeds functionResponses back,
     // Verify tools declarations sent on turn 1
     assert.deepEqual(
       requests[0].tools[0].functionDeclarations.map((d) => d.name),
-      ['read_file', 'list_dir', 'write_file', 'edit_file', 'run_command', 'invoke_subagent']
+      ['read_file', 'list_dir', 'write_file', 'edit_file', 'run_command']
     );
 
     // Verify functionResponse for write_file sent on turn 2
@@ -693,7 +693,7 @@ test('invokeStudio executes authorized invoke_subagent delegations with isolated
       'run_command',
       'invoke_subagent',
     ]);
-    assert.deepEqual(seenToolNamesByRole['strix-halo'], ['read_file', 'list_dir']);
+    assert.deepEqual(seenToolNamesByRole['strix-halo'], ['read_file', 'list_dir', 'run_command']);
     assert.equal(res.toolCalls.length, 2);
     assert.equal(res.toolCalls[0].name, 'invoke_subagent');
     assert.equal(res.toolCalls[0].target_role, 'strix-halo');
@@ -722,7 +722,7 @@ test('PR #247 re-review: structured packet fields, body-read TIMEOUT, cwd-local 
     let childModelUrl = null;
     let childPrompt = '';
     let turn = 0;
-    const delRes = await invokeStudio('bobcat', { task: 'Implement feature' }, {
+    const delRes = await invokeStudio('steamroller', { task: 'Check feature' }, {
       model: 'gemini-2.5-flash',
       apiKey: SECRET,
       enableTools: true,
@@ -754,7 +754,7 @@ test('PR #247 re-review: structured packet fields, body-read TIMEOUT, cwd-local 
     });
     assert.equal(delRes.ok, true, JSON.stringify(delRes));
     assert.ok(childModelUrl.includes('gemini-2.5-pro-custom-local'), childModelUrl);
-    assert.ok(childPrompt.includes('"caller": "bobcat"'));
+    assert.ok(childPrompt.includes('"caller": "steamroller"'));
     assert.ok(childPrompt.includes('"reviewed_diff_digest": "sha256:abc"'));
     assert.ok(childPrompt.includes('"bounded_scope"'));
     assert.ok(childPrompt.includes('"acceptance_criteria"'));

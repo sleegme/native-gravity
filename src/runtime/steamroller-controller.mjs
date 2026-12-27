@@ -1,12 +1,12 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 import {
   AuthoritativeLedger,
   InvalidTransitionError,
+  MAX_REPAIR_ATTEMPTS,
   StaleVerdictError,
   computeDeliveredTreeDigest,
   deepClone,
@@ -15,8 +15,15 @@ import {
   normalizeCandidateArtifactRef,
   validateZenVerdictPacket,
 } from "../core/ledger-kernel.mjs";
-import { LedgerIntegrityError, acquireLedgerLock } from "../core/lock-manager.mjs";
-import { LightweightLog } from "../core/lightweight-log.mjs";
+import { LedgerIntegrityError, acquireLedgerLock, verifyLedgerIntegrity, verifyLedgerOwnership } from "../core/lock-manager.mjs";
+import {
+  bindHaloAnswer,
+  publicHaloFailure,
+  redactReview,
+  LightweightLog,
+  LightweightLogError,
+  validateHaloReviewBinding,
+} from "../core/lightweight-log.mjs";
 import {
   AuthorityExpansionError,
   ModelRouter,
@@ -25,6 +32,8 @@ import {
   PROVIDER_STUDIO,
   UnresolvedModelSlugError,
   getRoleAuthority,
+  bobcatAccess,
+  workerAssignment,
   normalizeProvider,
   normalizeRoleName,
   realAgyRefusalUnderNodeTest,
@@ -45,6 +54,7 @@ import {
   buildScopeMap,
   checkCoverageTable,
   checkTestIntegrity,
+  directWorkspaceDigest,
   isPathInScope,
   runCoverageProbes,
   scopeChanges,
@@ -63,6 +73,17 @@ import {
   redactTelemetryValue,
 } from "../../scripts/telemetry.mjs";
 import { invokeNativeSpecialist } from "./native-specialist.mjs";
+import { isFailedChildStatus } from "../core/child-status.mjs";
+import { decideReceiptOutcome, isReceiptTransport, zenReceipt } from "../core/receipt-decision.mjs";
+import { invokeReview } from "./provider-review.mjs";
+import { invokeRoleResult, publicRolePacket } from "./role-result.mjs";
+import { runVerifyCommands } from "./host-verification.mjs";
+import {
+  officialCall,
+  readOfficialResult,
+  configuredOfficialRoles,
+  officialRoleEnabled,
+} from "./official-subagent.mjs";
 import {
   InitialPlanningRequiredError,
   PILEDRIVER_MODES,
@@ -107,11 +128,11 @@ export const SALVAGE_TIMEOUT_MS = 600_000;
 export const SALVAGE_MAX_CALLS = 25;
 
 const SALVAGE_INSTRUCTION =
-  "The previous Bulldozer session for this milestone ended early (transport failure) " +
+  "The previous session for this milestone ended early (transport failure) " +
   "after producing changes. You are in packet-only salvage mode: do not dispatch any worker and do not " +
   "edit any file — both are denied by the supervisor. Using only the milestone contract, the salvage " +
   "change summary and the verify results below, return the complete result JSON packet for the " +
-  "already-completed work, binding the actual delivered artifacts in candidate_artifact_ref. Anything " +
+  "already-completed work. Do not run commands; the host fingerprints the files. Anything " +
   "you cannot attest from this material goes to unresolved_unknowns as UNKNOWN. Do not invoke Zen, " +
   "write the ledger or claim global completion.";
 
@@ -126,7 +147,7 @@ export function advisorGateEnabled(env = process.env, { track = null } = {}) {
   return true;
 }
 
-export const MAX_REPAIR_ATTEMPTS = 2;
+export { MAX_REPAIR_ATTEMPTS };
 
 function failureClassOf(milestoneId, entry) {
   return `${milestoneId}:${entry?.status ?? "unknown"}:${entry?.evidence?.failed_step?.tool ?? "unknown"}`;
@@ -201,8 +222,8 @@ const REPAIR_INSTRUCTION_BASE =
   "The Zen reviewer returned NO-GO for this milestone's delivered candidate. " +
   "Perform a targeted repair using the packet's repair findings: fix the named defects " +
   "without re-executing completed work, and keep every change inside bounded_scope. " +
-  "Return your own JSON result packet binding the actual delivered artifacts in " +
-  "candidate_artifact_ref; anything you cannot attest goes to unresolved_unknowns as UNKNOWN. ";
+  "Return your own JSON result packet; the host fingerprints the files. " +
+  "Anything you cannot attest goes to unresolved_unknowns as UNKNOWN. ";
 
 function declaredChangePaths(changesMade) {
   const entries = Array.isArray(changesMade) ? changesMade : [changesMade];
@@ -298,6 +319,7 @@ export class SteamrollerController {
   #invokeSpecialist;
   #invokeHalo;
   #invokeZen;
+  #nativeProvider;
   #invokePlanner;
   #reviewPlanningAdvice;
   #planningDecision;
@@ -328,6 +350,7 @@ export class SteamrollerController {
     invokeSpecialist = null,
     invokeHalo = null,
     invokeZen = null,
+    nativeProvider = false,
     piledriverMode = undefined,
     requireInitialPlanning = undefined,
     runnerOptions = {},
@@ -377,6 +400,7 @@ export class SteamrollerController {
     this.#invokeSpecialist = invokeSpecialist;
     this.#invokeHalo = invokeHalo;
     this.#invokeZen = invokeZen;
+    this.#nativeProvider = Boolean(nativeProvider);
     this.#piledriverMode = normalizePiledriverMode(piledriverMode, {
       requireInitialPlanning,
       defaultMode: "auto",
@@ -390,6 +414,10 @@ export class SteamrollerController {
       new TrackRunner({
         ledger: null,
         ledgerPath: this.ledgerPath,
+        saveOwnedLedger: ledger => {
+          if (ledger !== this.#ledger) throw new StaleVerdictError("Ledger ownership changed");
+          this.#saveLedger();
+        },
         lightweightLog: this.lightweightLog,
         invokePlanner: (req) => this.#invokeInitialPiledriver(req),
         invokeWorker:
@@ -514,13 +542,13 @@ export class SteamrollerController {
         if (existsSync(ledgerPath)) throw new Error("Refusing to replace an existing ledger");
         const effectivePlan = this.#track ? { ...plan, track: this.#track } : plan;
         this.ledger = new AuthoritativeLedger(effectivePlan);
-        this.ledger.save(this.ledgerPath);
+        this.#saveLedger({ initial: true });
       } else {
         this.ledger = AuthoritativeLedger.load(ledgerPath);
         if (this.#track && this.ledger.track !== this.#track) {
           this.ledger.track = this.#track;
           this.ledger.assurance_badge = "ZEN_DURABLE";
-          this.ledger.save(this.ledgerPath);
+          this.#saveLedger();
         } else if (!this.#track && this.ledger.track) {
           this.#track = this.ledger.track;
         }
@@ -585,8 +613,17 @@ export class SteamrollerController {
     return normalized;
   }
 
-  #saveLedger() {
+  #verifyOwnership(initial = false) {
+    this.#open();
+    if (!this.ledgerPath) return;
+    const verify = initial ? verifyLedgerOwnership : verifyLedgerIntegrity;
+    verify(this.ledgerPath, { expectedToken: this.#releaseLock.ownerToken });
+  }
+
+  #saveLedger({ initial = false, owner = this.#releaseLock } = {}) {
+    if (owner !== this.#releaseLock) throw new StaleVerdictError("Ledger ownership ended before save");
     if (this.ledgerPath && this.#ledger) {
+      this.#verifyOwnership(initial);
       this.#ledger.save(this.ledgerPath);
     }
   }
@@ -716,6 +753,7 @@ export class SteamrollerController {
    */
   selectWorkerRoute({
     track = "S",
+    bobcatAccess: requestedAccess,
     task = "",
     targetFiles = [],
     preferredRole = null,
@@ -737,8 +775,18 @@ export class SteamrollerController {
       provider !== undefined && provider !== null
         ? normalizeProvider(provider, { required: true, env: this.#runnerOptions?.env })
         : this.provider;
+    const legacy = this.#ledger && !this.#ledger.execution_policy;
     const pick = (role, extra = {}) => {
+      if (!legacy && role === "bulldozer") {
+        role = "bobcat";
+        extra.reason = recoveryMode ? "Bounded Bobcat repair" : "Single-worker Bobcat implementation";
+      }
       const shouldEscalate = Boolean(extra.escalated);
+      const assignment = workerAssignment(role, legacy);
+      role = assignment.role;
+      const access = role === "bobcat"
+        ? bobcatAccess(assignment.bobcatAccess, extra.semantics?.bobcatAccess, requestedAccess)
+        : undefined;
       let slug = null;
       let routeProvider = effectiveProvider;
       let fallbackFrom = null;
@@ -748,6 +796,7 @@ export class SteamrollerController {
           if (effectiveProvider === PROVIDER_STUDIO || effectiveProvider === PROVIDER_AUTO) {
             const route = this.resolveRouteForProvider(role, {
               provider: effectiveProvider,
+              bobcatAccess: access,
               modelOverride: modelOverrides?.[role],
               ...(shouldEscalate ? { escalate: true } : {}),
             });
@@ -757,6 +806,7 @@ export class SteamrollerController {
             fallbackReason = route.fallback_reason ?? null;
           } else {
             const route = this.resolveRoleModel(role, {
+              bobcatAccess: access,
               modelOverride: modelOverrides?.[role],
               ...(shouldEscalate ? { escalate: true } : {}),
             });
@@ -784,7 +834,8 @@ export class SteamrollerController {
         provider: routeProvider,
         ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
         ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
-        authority: getRoleAuthority(role),
+        authority: getRoleAuthority(role, { bobcatAccess: access }),
+        ...(access ? { bobcatAccess: access } : {}),
         reroutedFrom: null,
         signal: null,
         reason: null,
@@ -796,17 +847,25 @@ export class SteamrollerController {
       task,
       targetFiles,
       milestoneCount: 1,
+      legacy,
       requiresMutation,
       requiresShell,
       requiresSubstantiveCode,
       isMechanicalEdit,
       crossFileDependency,
       requiresCoordinator,
-      recoveryMode,
+      recoveryMode: legacy && recoveryMode,
       highRisk,
       riskClass,
     });
 
+    const preference = normalizeRoleName(preferredRole);
+    if (!legacy && ["jaguar", "puma"].includes(preference)) return pick(preference, { semantics });
+    if (!legacy && (recoveryMode || String(track).toUpperCase() === "M")) {
+      return pick("bobcat", {
+        semantics, escalated: Boolean(recoveryMode && (highRisk || escalateBulldozer)),
+      });
+    }
     if (
       recoveryMode ||
       (String(track).toUpperCase() === "M" &&
@@ -834,6 +893,7 @@ export class SteamrollerController {
       const normalizedPref = normalizeRoleName(preferredRole);
       if (["jaguar", "puma"].includes(normalizedPref)) {
         const suitability = evaluateLightweightSuitability({
+          legacy,
           role: normalizedPref,
           task,
           targetFiles,
@@ -855,16 +915,19 @@ export class SteamrollerController {
           });
         }
       }
+      if (!["jaguar", "puma", "bobcat", "bulldozer"].includes(normalizedPref)) {
+        throw new InvalidTransitionError(`Invalid worker role '${normalizedPref}'`);
+      }
       return pick(normalizedPref, { semantics });
     }
 
     return pick(semantics.recommendedRole, {
       semantics,
       reason:
-        semantics.recommendedRole === "jaguar"
-          ? "Read-only factual discovery routes to Jaguar"
-          : semantics.recommendedRole === "puma"
-            ? "Small reversible doc/config/mechanical edit routes to Puma"
+        semantics.isReadOnlyDiscovery
+          ? "Read-only factual discovery"
+          : semantics.isMechanical
+            ? "Mechanical edit without shell"
             : semantics.recommendedRole === "bulldozer"
               ? "Cross-cutting or coordinator-grade work routes to Bulldozer"
               : "Substantive code/state/test implementation routes to Bobcat",
@@ -875,10 +938,32 @@ export class SteamrollerController {
    * Requests a cross-caller Strix Halo quality review on behalf of Steamroller,
    * Bulldozer, or Bobcat and optionally records it in LedgerKernel.
    */
-  async requestHaloReview({
+  async requestHaloReview(options = {}) {
+    if (this.#closed) throw new StaleVerdictError("Controller is closed");
+    // Injected ledgers have no openLedger lifetime. Take a scoped lease, and
+    // never adopt a stale snapshot merely because its old owner has left.
+    if (!this.#ledger || !this.ledgerPath || this.#releaseLock) return this.#requestHaloReview(options);
+    const release = acquireLedgerLock(this.ledgerPath, { handleSignals: false });
+    this.#releaseLock = release;
+    try {
+      if (JSON.stringify(this.#ledger) !== JSON.stringify(AuthoritativeLedger.load(this.ledgerPath))) {
+        throw new StaleVerdictError("Injected ledger no longer matches the owned snapshot");
+      }
+      return await this.#requestHaloReview(options);
+    } finally {
+      if (this.#releaseLock === release) {
+        release();
+        this.#releaseLock = undefined;
+      }
+    }
+  }
+
+  async #requestHaloReview({
     caller = "steamroller",
     track = "M",
     milestoneId = null,
+    result_ref,
+    resultRef = result_ref,
     candidate_id_or_run_id,
     reviewed_diff_digest,
     acceptance_criteria_digest,
@@ -888,13 +973,16 @@ export class SteamrollerController {
     context_digest = null,
     invokeHalo = null,
   } = {}) {
+    if (this.#ledger?.execution_policy && caller !== "steamroller") {
+      throw new InvalidTransitionError("Only Steamroller may request Halo");
+    }
     const request = buildHaloReviewRequest({
       caller,
       candidate_id_or_run_id,
       reviewed_diff_digest,
       acceptance_criteria_digest,
       plan_version,
-      evidence_basis,
+      evidence_basis: deepClone(evidence_basis),
       track,
       acceptance_criteria,
       context_digest,
@@ -919,7 +1007,7 @@ export class SteamrollerController {
                   "strix-halo",
                   {
                     task:
-                      "Review the candidate diff and acceptance criteria and return a bare JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE.\n" +
+                      "Review the candidate diff and acceptance criteria and return a bare JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE. Echo candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest and plan_version exactly. In evidence_basis report your own non-empty observations, not a copy of the submitted evidence.\n" +
                       JSON.stringify(req),
                     ...req,
                   },
@@ -929,16 +1017,65 @@ export class SteamrollerController {
     if (typeof handler !== "function") {
       throw new Error("No Strix Halo handler available");
     }
-    const review = await handler(request);
-    if (this.ledger && String(track).toUpperCase() !== "L" && milestoneId) {
-      return this.ledger.recordHaloReview({
-        ...review,
+    const durable = this.ledger && milestoneId && String(track).toUpperCase() !== "L";
+    const invocation = durable ? this.ledger.haloInvocation(milestoneId, request, resultRef) : null;
+    const owner = this.#releaseLock;
+    const ledger = this.#ledger;
+    if (ledger) this.#verifyOwnership();
+    const response = await invokeReview(handler, deepClone(request), haloOpts);
+    if (this.#closed || owner !== this.#releaseLock || ledger !== this.#ledger) {
+      const { failedStatus } = decideReceiptOutcome(response, { handler: true });
+      throw new StaleVerdictError(this.#redactText(`Stale Halo reply${failedStatus ? ` (${failedStatus})` : ""}: ownership ended`));
+    }
+    if (ledger) this.#verifyOwnership();
+    let review;
+    try {
+      review = bindHaloAnswer(response, {
+        ...request, milestone_id: milestoneId ?? candidate_id_or_run_id,
+        run_id: milestoneId ?? candidate_id_or_run_id,
+        result_ref: invocation?.result_ref ?? resultRef,
+        delivered_tree_digest: invocation?.candidate.delivered_tree_digest,
+      }, { ...this.#runnerOptions, handler: true });
+    } catch (error) {
+      if (error instanceof LightweightLogError) {
+        const status = error.failedStatus ?? error.rejection ??
+          (error.outcome === "stale" ? "STALE" : "INVALID_REVIEW");
+        this.#recordHaloReviewFailure(invocation, status, error.message, error.outcome === "failed_status");
+      }
+      throw error;
+    }
+    const check = validateHaloReviewBinding(review, { ...request, evidence_basis });
+    if (!check.valid) throw new StaleVerdictError(check.reason);
+    if (durable) {
+      if (!invocation || !this.ledger.isCurrentHaloInvocation(invocation)) {
+        throw new StaleVerdictError("Halo request does not match the active candidate invocation");
+      }
+      const record = this.ledger.recordHaloReview({
         milestone_id: milestoneId,
         caller: request.caller,
-        ...(review?.plan_version !== undefined ? { plan_version: review.plan_version } : {}),
-      });
+        ...review,
+      }, { resultRef: invocation?.result_ref ?? resultRef });
+      if (record.verdict !== "ACCEPT") {
+        // A non-ACCEPT verdict is a completed review outcome, but it must not
+        // leave the candidate active for a later acceptMilestone.
+        this.#recordHaloReviewFailure(
+          invocation,
+          record.verdict,
+          `Halo review verdict is '${record.verdict}', not 'ACCEPT'`
+        );
+      }
+      return record;
     }
     return review;
+  }
+
+  #recordHaloReviewFailure(invocation, status, reason, childFailed = false) {
+    if (!invocation) return;
+    this.#verifyOwnership();
+    this.ledger.recordHaloFailure(invocation, status, {
+      classification: "OBSERVED", error: this.#redactText(String(reason)), child_status: status,
+    }, childFailed);
+    this.#saveLedger();
   }
 
   /**
@@ -950,6 +1087,7 @@ export class SteamrollerController {
     milestoneId,
     failureReason = "",
     invokeBulldozer = null,
+    invokeBobcat = null,
     invokeInstinct = null,
     triggerInstinct = false,
     escalateInstinct = false,
@@ -961,6 +1099,7 @@ export class SteamrollerController {
       throw new Error("SteamrollerController.recoverMilestone requires a LedgerKernel instance");
     }
     const attemptInfo = this.ledger.recordRecoveryAttempt(milestoneId);
+    this.#saveLedger();
 
     const altSummaries = recommendNeedsAlt(this.ledger.evidence, this.ledger._verification_history);
     const matchingAlt = altSummaries.find((s) => s.milestone_id === milestoneId);
@@ -975,7 +1114,8 @@ export class SteamrollerController {
         ? this.resolveRouteForProvider(role, routeOpts)
         : this.resolveRoleModel(role, routeOpts);
     const recoveryProviderOpt = this.#provider !== undefined ? { provider: this.#provider } : {};
-    const bulldozerRoute = resolveRecoveryRoute("bulldozer", { escalate: shouldEscalateBulldozer });
+    const worker = this.ledger.execution_policy ? "bobcat" : "bulldozer";
+    const route = resolveRecoveryRoute(worker, { escalate: shouldEscalateBulldozer });
     const shouldInvokeInstinct = Boolean(triggerInstinct || repeatedStagnation);
 
     let instinctAdvice = null;
@@ -989,7 +1129,7 @@ export class SteamrollerController {
 
     if (shouldInvokeInstinct && typeof instinctFn === "function") {
       instinctRoute = resolveRecoveryRoute("instinct", { escalate: escalateInstinct });
-      instinctAdvice = await instinctFn(
+      instinctAdvice = await invokeRoleResult(() => instinctFn(
         {
           milestone_id: milestoneId,
           failure_reason: failureReason,
@@ -997,7 +1137,7 @@ export class SteamrollerController {
           evidence,
         },
         { ...recoveryProviderOpt, slug: instinctRoute.slug }
-      );
+      ), this.#runnerOptions);
       this.ledger.recordAltAdvice({
         milestone_id: milestoneId,
         task: failureReason,
@@ -1011,18 +1151,20 @@ export class SteamrollerController {
       });
     }
 
-    const bulldozerFn =
-      invokeBulldozer ??
+    this.#saveLedger();
+    const workerFn =
+      (worker === "bobcat" ? invokeBobcat : invokeBulldozer) ??
       (this.#invokeRole
         ? (packet, opts) =>
-            this.#invokeRole("bulldozer", packet, { ...this.#runnerOptions, ...opts })
+            this.#invokeRole(worker, packet, { ...this.#runnerOptions, ...opts })
         : null);
-    if (typeof bulldozerFn !== "function") {
-      throw new Error("SteamrollerController.recoverMilestone requires invokeBulldozer or invokeRole");
+    if (typeof workerFn !== "function") {
+      throw new Error(`Missing ${worker} recovery handler`);
     }
 
-    const bulldozerResult = await bulldozerFn(
+    const workerResult = await invokeRoleResult(() => workerFn(
       {
+        ...this.ledger.buildMilestoneHandoffPacket(milestoneId),
         milestone_id: milestoneId,
         mode: "RECOVERY",
         attempt: attemptInfo.attempt,
@@ -1031,19 +1173,19 @@ export class SteamrollerController {
         instinct_advice: instinctAdvice,
         evidence,
       },
-      { ...recoveryProviderOpt, slug: bulldozerRoute.slug }
-    );
+      { ...recoveryProviderOpt, slug: route.slug, timeout: this.#runnerOptions.timeout ?? 3_600_000 }
+    ), this.#runnerOptions);
 
     return {
       milestone_id: milestoneId,
-      recovery_lead: "bulldozer",
-      bulldozer_slug: bulldozerRoute.slug,
+      recovery_lead: worker,
+      [`${worker}_slug`]: this.#redactText(route.slug),
       attempt: attemptInfo.attempt,
       max_recovery_retries: attemptInfo.max_recovery_retries,
       instinct_invoked: Boolean(instinctAdvice !== null),
-      instinct_slug: instinctRoute?.slug ?? null,
+      instinct_slug: this.#redactText(instinctRoute?.slug ?? null),
       instinct_advice: instinctAdvice,
-      bulldozer_result: bulldozerResult,
+      [`${worker}_result`]: workerResult,
     };
   }
 
@@ -1067,6 +1209,16 @@ export class SteamrollerController {
    * Executes a Track L lightweight task through Steamroller semantic routing and TrackRunner.
    */
   async runTrackL(options = {}) {
+    if (this.#closed || this.#busy) throw new InvalidTransitionError("Controller is closed or busy");
+    this.#busy = true;
+    try {
+      return await this.#runTrackL(options);
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  async #runTrackL(options) {
     const activeProvider =
       options.provider !== undefined && options.provider !== null
         ? normalizeProvider(options.provider, { required: true, env: this.#runnerOptions?.env })
@@ -1081,6 +1233,7 @@ export class SteamrollerController {
       task: options.task || options.goal || "",
       targetFiles: options.boundedScope || [],
       preferredRole: options.workerRole || null,
+      bobcatAccess: options.bobcatAccess,
       requiresMutation: options.requiresMutation,
       requiresShell: Boolean(options.requiresShell),
       requiresSubstantiveCode: Boolean(options.requiresSubstantiveCode),
@@ -1113,6 +1266,7 @@ export class SteamrollerController {
           ? Boolean(options.requirePlanningDecision)
           : this.#requirePlanningDecision,
       workerRole: route.role,
+      bobcatAccess: route.bobcatAccess,
       modelSlug: route.slug,
     });
   }
@@ -1126,6 +1280,10 @@ export class SteamrollerController {
       }
       throw error;
     }
+  }
+
+  #redactReview(value) {
+    return redactReview(value, this.#runnerOptions);
   }
 
   #redactText(text, extraOpts = {}) {
@@ -1148,7 +1306,7 @@ export class SteamrollerController {
 
   async #exact(role, instruction, contract, invokeOptions = {}) {
     const roleInvoker = this.#invokeRole ?? invoke;
-    const output = await this.#step(
+    const dispatch = () => this.#step(
       { tool: "runner.invoke", args: { role } },
       () =>
         roleInvoker(
@@ -1159,10 +1317,14 @@ export class SteamrollerController {
           {
             ...this.#runnerOptions,
             ...invokeOptions,
-            invokeSpecialist: (r, s, o) => this.invokeSpecialist(r, s, o),
+            ...(role === "bulldozer" && !this.#ledger.execution_policy
+              ? { invokeSpecialist: (r, s, o) => this.invokeSpecialist(r, s, o) } : {}),
           }
         )
     );
+    if (role === "strix-halo") return dispatch();
+    const options = this.#mergeNativeSpecialistOptions(invokeOptions);
+    const output = await invokeRoleResult(dispatch, options);
     if (!output?.ok) {
       const error = new Error(
         this.#redactText(`${role} invocation failed: ${JSON.stringify(output)}`, invokeOptions)
@@ -1187,7 +1349,7 @@ export class SteamrollerController {
       error.invocationOutput = parsed;
       throw error;
     }
-    return parsed.packet;
+    return publicRolePacket(parsed.packet, options);
   }
 
   /**
@@ -1213,7 +1375,8 @@ export class SteamrollerController {
       slice = maybeSlice ?? {};
       options = maybeOptions ?? {};
     }
-    const caller = typeof options === "string" ? options : (options?.caller ?? "bulldozer");
+    const caller = typeof options === "string" ? options :
+      (options?.caller ?? (this.#ledger.execution_policy ? "steamroller" : "bulldozer"));
 
     const activeMilestoneId = this.state.current_milestone;
     if (activeMilestoneId === null) {
@@ -1222,7 +1385,14 @@ export class SteamrollerController {
 
     const normalizedRole = typeof role === "string" ? role.trim().toLowerCase() : "";
     const normalizedCaller = typeof caller === "string" ? caller.trim().toLowerCase() : "";
-    const targetRole = normalizedRole === "strix_halo" ? "strix-halo" : normalizedRole;
+    const assignment = workerAssignment(normalizedRole, !this.#ledger.execution_policy);
+    const targetRole = assignment.role;
+    if (targetRole === "bobcat") {
+      options = {
+        ...(typeof options === "string" ? { caller: options } : options),
+        bobcatAccess: bobcatAccess(options?.bobcatAccess, assignment.bobcatAccess),
+      };
+    }
     const callerRole = normalizedCaller === "strix_halo" ? "strix-halo" : normalizedCaller;
 
     const SPECIALIST_ROLES = ["jaguar", "puma", "bobcat", "strix-halo"];
@@ -1230,21 +1400,11 @@ export class SteamrollerController {
       throw new TypeError(`Unknown or disallowed specialist role: "${role}"`);
     }
 
-    if (callerRole === "steamroller" || callerRole === "bulldozer") {
-      if (!SPECIALIST_ROLES.includes(targetRole)) {
-        throw new Error(
-          `${callerRole === "steamroller" ? "Steamroller" : "Bulldozer"} cannot invoke "${targetRole}"`
-        );
-      }
-    } else if (callerRole === "bobcat") {
-      if (targetRole !== "strix-halo") {
-        throw new Error(`Bobcat may invoke only Strix Halo; cannot invoke "${targetRole}"`);
-      }
-    } else if (["jaguar", "puma", "strix-halo", "excavator"].includes(callerRole)) {
+    if (["jaguar", "puma", "bobcat", "strix-halo", "excavator"].includes(callerRole)) {
       throw new Error(
         `Specialist "${callerRole}" has no delegation authority and cannot invoke subagents`
       );
-    } else {
+    } else if (callerRole !== "steamroller" && (callerRole !== "bulldozer" || this.#ledger.execution_policy)) {
       throw new Error(`Caller "${caller}" is not authorized to invoke specialists under a milestone`);
     }
 
@@ -1293,6 +1453,7 @@ export class SteamrollerController {
         ? slice.harness
         : composeModelAwareHarness({
             role: targetRole,
+            bobcatAccess: options?.bobcatAccess,
             track: this.#track ?? this.#ledger.track ?? "S",
           });
 
@@ -1315,26 +1476,52 @@ export class SteamrollerController {
         };
 
     return this.#step(failedStep, async () => {
-      const requestPacket = async (requestSlice) => {
-        let result;
+      const credentials = this.#mergeNativeSpecialistOptions(options);
+      const dispatch = (requestSlice) => {
         if (this.#invokeSpecialist) {
-          result = await this.#invokeSpecialist(targetRole, requestSlice, options);
+          return this.#invokeSpecialist(targetRole, requestSlice, options);
         } else if (this.#invokeRole && this.#invokeRole !== invoke) {
-          result = await this.#invokeRole(targetRole, requestSlice, {
+          return this.#invokeRole(targetRole, requestSlice, {
             ...this.#runnerOptions,
             ...options,
           });
         } else {
-          result = await this.#nativeSpecialistGate(targetRole, requestSlice, options);
+          return this.#nativeSpecialistGate(targetRole, requestSlice, options);
         }
-
+      };
+      const requestPacket = async (requestSlice) => {
+        let result = targetRole === "strix-halo" ? await invokeReview(dispatch, requestSlice, credentials)
+          : await invokeRoleResult(() => dispatch(requestSlice), credentials);
         if (typeof result === "string") {
           result = { ok: true, response: result };
         }
         if (!result || typeof result !== "object") {
           return result;
         }
-        if (result.ok === false) {
+        // A review must reach binding intact. Only an undecided transport
+        // failure belongs to this invocation layer.
+        if (targetRole === "strix-halo") {
+          if (isReceiptTransport(result) && typeof result.response === "string") {
+            const parsed = parseResponsePacket({ ok: true, response: result.response });
+            if (!parsed.ok) throw new InvalidResponseFormatError(targetRole, parsed.error);
+            result = { ...result, response: parsed.packet };
+          }
+          // A legacy coordinator may invoke the specialist before delivery.
+          // Its pending record is bound by verifyTrackSMCandidate at handoff.
+          const { apiKey, env } = credentials;
+          const decision = decideReceiptOutcome(result, { expected: packet, deferEchoBinding: true, apiKey, env });
+          if (decision.outcome === "confidential") throw new InvalidResponseFormatError(targetRole, "CONFIDENTIAL_REVIEW");
+          const failure = publicHaloFailure(decision, { apiKey, env });
+          if (failure) return deepFreeze(failure);
+          if (decision.echoed && this.#ledger?.execution_policy) return deepFreeze(deepClone(result));
+          if (decision.outcome !== "ok_false" || result.verdict !== undefined || result.ok !== false) {
+            // Bare specialist calls can also return a non-review status.
+            const decoded = decision.valid || (decision.unwrapped && decision.receipt?.status &&
+              !Object.hasOwn(decision.receipt, "response") && !Object.hasOwn(decision.receipt, "packet"));
+            return deepFreeze(deepClone(decoded ? decision.packet : result));
+          }
+        }
+        if (result.ok === false && !isFailedChildStatus(result.status)) {
           const error = new Error(
             this.#redactText(`${targetRole} invocation failed: ${JSON.stringify(result)}`, options)
           );
@@ -1348,24 +1535,25 @@ export class SteamrollerController {
           }
           throw error;
         }
-        if (typeof result.response !== "string") {
-          return deepFreeze(deepClone(result));
+        if (isReceiptTransport(result)) {
+          const parsed = typeof result.response === "string" ? parseResponsePacket({ ok: true, response: result.response })
+            : { ok: true, packet: result.response };
+          if (!parsed.ok) throw new InvalidResponseFormatError(targetRole, parsed.error);
+          result = publicRolePacket(parsed.packet, credentials);
         }
-        const parsed = parseResponsePacket(result);
-        if (!parsed.ok) {
-          throw new InvalidResponseFormatError(targetRole, parsed.error);
-        }
-        return deepFreeze(deepClone(parsed.packet));
+        return deepFreeze(deepClone(result));
       };
 
+      const profile = slice.salvage ? null : ["read_only", "read_only_no_shell"].includes(options?.bobcatAccess) ? "jaguar"
+        : options?.bobcatAccess === "no_shell" ? "puma" : targetRole;
       const lightweightCheck = (resultPacket) =>
-        ["jaguar", "puma"].includes(targetRole) &&
+        ["jaguar", "puma"].includes(profile) &&
         resultPacket &&
         typeof resultPacket === "object" &&
         ("facts" in resultPacket ||
           "changes_made" in resultPacket ||
           resultPacket.status === "REROUTE_REQUIRED")
-          ? validateLightweightResult(targetRole, resultPacket)
+          ? validateLightweightResult(profile, resultPacket)
           : { valid: true };
 
       // A malformed Jaguar / Puma packet is re-asked once with a precise correction
@@ -1393,7 +1581,7 @@ export class SteamrollerController {
             deepClone({
               ...packet,
               task:
-                `${describeLightweightCorrection(targetRole, check)}\n` +
+          `${describeLightweightCorrection(profile, check)}\n` +
                 (typeof packet.task === "string" ? packet.task : String(packet.objective ?? "")),
               invalid_result: {
                 role: targetRole,
@@ -1416,7 +1604,7 @@ export class SteamrollerController {
         ["ACCEPT", "REVISE", "ESCALATE"].includes(parsedPacket?.verdict)
       ) {
         // Record pending Halo receipt unhydrated so fail-closed validation rejects incomplete receipts (#232).
-        this.#pendingHaloReviews.set(activeMilestoneId, { ...parsedPacket, caller: callerRole });
+        this.#pendingHaloReviews.set(activeMilestoneId, { caller: callerRole, ...parsedPacket });
       }
       return parsedPacket;
     });
@@ -1456,7 +1644,7 @@ export class SteamrollerController {
     if (roleInvoker !== invoke) {
       return await this.#exact(
         "strix-halo",
-        "Review the candidate diff and acceptance criteria and return a JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE.",
+        "Review the candidate diff and acceptance criteria and return a JSON Halo review packet with verdict ACCEPT, REVISE, or ESCALATE. Echo candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest and plan_version exactly. In evidence_basis report your own non-empty observations, not a copy of the submitted evidence.",
         req,
         providerOpt
       );
@@ -1525,7 +1713,7 @@ export class SteamrollerController {
   }
 
   async invokeStrixHalo(slice, options = {}) {
-    const caller = typeof options === "string" ? options : (options?.caller ?? "bobcat");
+    const caller = typeof options === "string" ? options : (options?.caller ?? "steamroller");
     return this.invokeSpecialist(
       "strix-halo",
       slice,
@@ -1605,9 +1793,7 @@ export class SteamrollerController {
       return await this.#exact(
         "piledriver",
         "Return a bounded advisory plan as JSON. Do not implement, delegate workers, " +
-          "write ledger state, or claim completion. You have no shell: never run commands " +
-          "(including git or grep); inspect only with read-only file tools (view_file, " +
-          "list_dir, find_by_name, grep_search) and put command-based checks in the plan.",
+          "write ledger state, or claim completion. Use read_file or run_command for file inspection only (ls, cat, head, tail, wc, grep, rg, git ls-files, git diff HEAD, git show, git log, git status, git blame, git grep). No tests, writes, scripts or delegation.",
         { task, replan_context: this.buildReplanContext() }
       );
     } finally {
@@ -1655,10 +1841,7 @@ export class SteamrollerController {
           "may be wrong, materially different hypotheses (each with evidence basis " +
           "OBSERVED/INFERRED/UNKNOWN and a discriminating test), recommendation and " +
           "unknowns. Advisory only: do not implement, delegate workers, write ledger " +
-          "state, adopt a plan or claim completion or a verdict. You have no shell: " +
-          "never run commands; inspect only with read-only file tools (view_file, " +
-          "list_dir, find_by_name, grep_search) and put command-based checks in the " +
-          "advice.",
+          "state, adopt a plan or claim a verdict. Use read_file or run_command for file inspection only (ls, cat, head, tail, wc, grep, rg, git ls-files, git diff HEAD, git show, git log, git status, git blame, git grep). No tests, writes, scripts or delegation.",
         contract,
         { escalate: options.escalate === true }
       );
@@ -1678,13 +1861,13 @@ export class SteamrollerController {
   async #invokeInitialPiledriver(req) {
     const providerOpt = req?.provider !== undefined ? { provider: req.provider } : {};
     if (typeof this.#invokePlanner === "function") {
-      return await this.#invokePlanner(req, providerOpt);
+      return invokeRoleResult(() => this.#invokePlanner(req, providerOpt), this.#runnerOptions);
     }
     return await this.#exact(
       "piledriver",
       "Return a bounded advisory plan/risk/dependency assessment as JSON for this task. " +
         "Do not implement, delegate workers, write ledger state, or claim completion. " +
-        "You are READ_ONLY and have no shell; Steamroller retains sole plan-adoption authority.",
+        "Use read_file or run_command for file inspection only (ls, cat, head, tail, wc, grep, rg, git ls-files, git diff HEAD, git show, git log, git status, git blame, git grep). No tests, writes, scripts or delegation. Steamroller alone adopts plans.",
       req,
       providerOpt
     );
@@ -1705,6 +1888,7 @@ export class SteamrollerController {
       computeAdvisoryDigest(record?.advice, { planVersion });
     const decisionResult = await resolveSupervisorPlanningDecision({
       record,
+      credentials: this.#runnerOptions,
       advisoryDigest,
       reviewPlanningAdvice: reviewPlanningAdvice ?? this.#reviewPlanningAdvice,
       planningDecision: planningDecision ?? this.#planningDecision,
@@ -1929,7 +2113,510 @@ export class SteamrollerController {
    * Executes a durable Track S or Track M milestone directly under SteamrollerController (#234).
    * DONE is an explicit pre-review candidate status; only independent Zen GO promotes completion.
    */
+  #workspace() {
+    if (this.#ledger.direct_sessions.some(session => session.plan_version === this.#ledger.plan_version)) {
+      return this.cwd;
+    }
+    return this.#resolveScopeCwd(this.#ledger.milestones.flatMap(m => m.bounded_scope));
+  }
+
+  #directRisk(id) {
+    const milestone = this.#ledger.milestones.find(m => m.id === id);
+    if (!milestone) throw new InvalidTransitionError("Expected an approved milestone");
+    // Classify this milestone, not the size or dependency count of the whole project.
+    const { decision_signals: risk } = evaluateInitialPlanningNeed({
+      task: milestone.objective || milestone.title,
+      targetFiles: milestone.bounded_scope,
+      highRisk: milestone.high_risk,
+      requiresShell: milestone.requires_shell,
+      requiresSubstantiveCode: milestone.requires_substantive_code,
+      crossFileDependency: milestone.cross_file_dependency,
+      requiresCoordinator: milestone.requires_coordinator,
+      isMechanicalEdit: milestone.is_mechanical_edit,
+    });
+    return risk.high_risk || risk.architectural || risk.needs_coordinator;
+  }
+
+  #workspaceBinding(scope) {
+    const cwd = realpathSync(this.cwd);
+    return {
+      workspace: createHash("sha256").update(cwd).digest("hex"),
+      outside: directWorkspaceDigest(scope, { cwd, ledgerPath: this.ledgerPath }),
+    };
+  }
+
+  beginDirect(id = this.#ledger.nextMilestone(), { escalate = false } = {}) {
+    this.#idle();
+    if (!this.#releaseLock) throw new InvalidTransitionError("Direct work needs a locked ledger");
+    const risk = this.#directRisk(id);
+    const scope = this.#ledger.milestones.find(m => m.id === id).bounded_scope;
+    const baseline = this.#ledger.directSession(id)?.baseline ?? {
+      ...this.#workspaceBinding(scope),
+      ...(this.#ledger.integrated ? {
+        outside_plan: this.#workspaceBinding(this.#ledger.milestones.flatMap(m => m.bounded_scope)).outside,
+      } : {}),
+      scope: snapshotScope(scope, { cwd: this.cwd }),
+      tests: snapshotTestIntegrity(scope, { cwd: this.cwd }),
+    };
+    const contract = this.#ledger.beginDirect(id, baseline, risk || escalate, this.cwd);
+    this.#saveLedger();
+    return {
+      ...contract, author: "current_conversation", status: "BEGUN",
+      halo_required: this.#ledger.directSession(id).halo_required,
+      coverage_sites: runCoverageProbes(contract.coverage, { cwd: this.cwd }),
+    };
+  }
+
+  #checkDirectWorkspace(contract, baseline) {
+    const binding = this.#workspaceBinding(contract.bounded_scope);
+    if (baseline.workspace === binding.workspace) {
+      if (baseline.outside === binding.outside) return;
+      if (baseline.outside_plan && this.#ledger.checkRepairSiblings(contract.milestone_id, this.cwd) &&
+          baseline.outside_plan === this.#workspaceBinding(this.#ledger.milestones.flatMap(m => m.bounded_scope)).outside) {
+        return;
+      }
+    }
+    throw new InvalidTransitionError("Workspace changed outside approved bounded_scope; restore the files or approve a revised plan");
+  }
+
+  async submitDirect(packet, { milestoneId = this.#ledger.current_milestone, escalate = false } = {}) {
+    this.#open();
+    if (this.#busy || !this.#releaseLock) throw new InvalidTransitionError("Direct submit requires exclusive ownership");
+    const session = this.#ledger.prepareDirectSubmission(milestoneId, this.#directRisk(milestoneId) || escalate);
+    if (session.assistant && !session.assistant.used) {
+      throw new InvalidTransitionError("Finish the pending assistant request before submitting");
+    }
+    this.#saveLedger(); // A raised risk requirement survives even a rejected packet.
+    const allowed = new Set(["milestone_id", "plan_version", "status", "changes_made",
+      "verification_evidence", "unresolved_unknowns", "scope_deviations", "coverage_table"]);
+    if (!packet || typeof packet !== "object" || Array.isArray(packet) ||
+        Object.keys(packet).some(key => !allowed.has(key)) ||
+        (packet.milestone_id !== undefined && packet.milestone_id !== milestoneId) ||
+        (packet.plan_version !== undefined && packet.plan_version !== session.plan_version) ||
+        (packet.status !== undefined && packet.status !== "DONE") ||
+        (packet.scope_deviations !== undefined &&
+          (!Array.isArray(packet.scope_deviations) || packet.scope_deviations.length))) {
+      throw new InvalidHandoffPacketError("Invalid direct submission fields, scope or identity");
+    }
+    const contract = this.#ledger.buildMilestoneHandoffPacket(milestoneId);
+    const { baseline, halo_required: requireHalo } = session;
+    this.#checkDirectWorkspace(contract, baseline);
+    const scope = contract.bounded_scope;
+    const cwd = this.cwd;
+    const current = snapshotScope(scope, { cwd });
+    const delta = scopeChanges(baseline.scope, current);
+    const files = [...new Set([
+      ...delta.changed, ...delta.added, ...this.#ledger.repairChanges(milestoneId, current),
+    ])].sort();
+    if (!Array.isArray(packet.changes_made) ||
+        JSON.stringify([...packet.changes_made].sort()) !== JSON.stringify(files)) {
+      throw new InvalidHandoffPacketError("List all changes since the first begin in changes_made; restore the files or approve a revised plan");
+    }
+    const candidate = publicRolePacket({
+      ...deepClone(packet), milestone_id: milestoneId, plan_version: session.plan_version,
+      changes_made: files, status: "DONE", author: session.author,
+      unresolved_unknowns: packet.unresolved_unknowns ?? [], scope_deviations: [],
+      candidate_artifact_ref: computeDeliveredTreeDigest(scope, { cwd }),
+    }, this.#runnerOptions);
+    contract.coverage_sites = runCoverageProbes(contract.coverage, { cwd });
+    const check = this.#runCheck(candidate, {
+      contract, coverageProbes: contract.coverage, coverageCwd: cwd, testBaseline: baseline.tests,
+    });
+    verifyLedgerIntegrity(this.ledgerPath, { milestoneId });
+    this.#checkDirectWorkspace(contract, baseline);
+    if (check.failures.length) {
+      throw new InvalidHandoffPacketError(`${check.failures.join("; ")}; restore the files or approve a revised plan`);
+    }
+    if (candidate.candidate_artifact_ref !== check.treeDigest) {
+      throw new StaleVerdictError("Approved checks changed the submitted files");
+    }
+    return this.#finishDirect(candidate, {
+      contract, coverageCwd: cwd, requireHalo, direct: true,
+      track: this.#ledger.integrated ? "M" : this.#ledger.track ?? "S",
+      treeDigest: check.treeDigest, verifyResults: check.verifyResults,
+    });
+  }
+
+  #official(role, packet) {
+    return officialCall(role, packet, {
+      env: this.#effectiveNativeEnv(), cwd: this.cwd,
+      route: () => this.resolveRouteForProvider(role, { provider: this.provider }),
+    });
+  }
+
+  // Official children are the default for interactive AGY direct sessions.
+  // An explicit NTG_SUBAGENTS value is an opt-in list (empty means opt out),
+  // and explicit non-AGY provider routing stays on its native provider.
+  #officialAllowed(role) {
+    if (this.provider !== PROVIDER_AGY) return false;
+    return officialRoleEnabled(role, this.#effectiveNativeEnv());
+  }
+
+  #nativeOfficialReason(role) {
+    if (this.provider !== PROVIDER_AGY) {
+      return `official subagents require the agy provider (current: ${this.provider})`;
+    }
+    // For the three official AGY roles an unset NTG_SUBAGENTS always takes the
+    // official path; reaching here with the agy provider means the role was
+    // explicitly excluded (or is not an official role).
+    return `${role} not enabled for official subagents`;
+  }
+
+  #officialFailure(role, reason, extra = {}) {
+    return {
+      role,
+      status: "BLOCKED",
+      verified: false,
+      adopted: false,
+      reason: this.#redactText(`Official ${role} subagent unavailable: ${reason || "unknown reason"}`),
+      ...extra,
+    };
+  }
+
+  async directAssistant(role, { task, conversationId, requestId } = {}) {
+    this.#open();
+    if (this.#busy || !this.#releaseLock || !["bobcat", "piledriver"].includes(role)) {
+      throw new InvalidTransitionError("Expected a direct worker or planning request");
+    }
+    const session = this.#ledger.prepareDirectSubmission(this.#ledger.current_milestone, false);
+    const contract = this.#ledger.buildMilestoneHandoffPacket(session.milestone_id);
+    this.#checkDirectWorkspace(contract, session.baseline);
+    const env = this.#effectiveNativeEnv();
+    const before = computeDeliveredTreeDigest(contract.bounded_scope, { cwd: this.cwd });
+    let ticket = session.assistant;
+    let reason;
+    if (requestId) {
+      if (!ticket || ticket.used || ticket.id !== requestId || ticket.call?.TypeName !== role) {
+        throw new InvalidTransitionError("Unknown or consumed assistant request");
+      }
+      task = ticket.task;
+      try {
+        if (!conversationId) throw new Error("Official subagent conversation is required");
+        const result = await readOfficialResult(ticket, conversationId, env, this.cwd, this.#runnerOptions.stopWaitMs, this.#runnerOptions.apiKey);
+        if (!result) return { role, status: "WAITING_FOR_STOP", request_id: requestId,
+          conversation_id: conversationId, retryable: true, adopted: false };
+        if (role === "piledriver" && ticket.before !== computeDeliveredTreeDigest(contract.bounded_scope, { cwd: this.cwd })) {
+          throw new Error("Planning changed files");
+        }
+        ticket.used = true;
+        ticket.via = "invoke_subagent";
+        ticket.conversation_id = conversationId;
+        ticket.refused_calls = result.refused_calls;
+        this.#saveLedger();
+        const childStatus = result.packet?.status;
+        if (isFailedChildStatus(childStatus)) {
+          const reason = this.#redactText(
+            typeof result.packet?.reason === "string" && result.packet.reason.trim()
+              ? result.packet.reason
+              : `Official ${role} child reported status '${childStatus}'`
+          );
+          return {
+            role,
+            via: ticket.via,
+            status: childStatus,
+            reason,
+            ...(Array.isArray(result.packet?.blockers)
+              ? { blockers: result.packet.blockers }
+              : {}),
+            packet: result.packet,
+            refused_calls: result.refused_calls,
+            verified: false,
+            adopted: false,
+          };
+        }
+        return { role, via: ticket.via, ...result, adopted: false };
+      } catch (error) {
+        // A failed official receipt is never replayed through native agy --print.
+        reason = this.#redactText(error.message);
+        ticket.used = true;
+        ticket.reason = reason;
+        this.#saveLedger();
+        return { role, status: "NEEDS_INSPECTION", reason, verified: false, adopted: false };
+      }
+    }
+    if (!task?.trim() || conversationId || (ticket && !ticket.used)) {
+      throw new InvalidTransitionError("Provide a task and finish any previous assistant request");
+    }
+    if (this.#officialAllowed(role)) {
+      ticket = this.#official(role, { task, contract });
+      if (ticket.call) {
+        session.assistant = { ...ticket, task, before };
+        this.#saveLedger();
+        return { role, request_id: ticket.id, invoke_subagent: ticket.call, adopted: false };
+      }
+      const failure = this.#officialFailure(role, ticket.reason);
+      session.assistant = {
+        role, via: "invoke_subagent", reason: failure.reason, used: true, failed: true,
+      };
+      this.#saveLedger();
+      return failure;
+    }
+    reason = this.#nativeOfficialReason(role);
+    session.assistant = { role, via: this.provider, reason, used: true };
+    this.#saveLedger();
+    const packet = role === "bobcat"
+      ? await this.invokeBobcat({ task, ...contract }, { timeout: 3_600_000 })
+      : await this.#exact("piledriver", "Return read-only planning advice as JSON. Do not implement.", { task, contract });
+    const childStatus = packet?.status;
+    if (isFailedChildStatus(childStatus)) {
+      const failureReason = this.#redactText(
+        typeof packet?.reason === "string" && packet.reason.trim()
+          ? packet.reason
+          : `${role} reported status '${childStatus}'`
+      );
+      return {
+        role,
+        via: this.provider,
+        status: childStatus,
+        reason: failureReason,
+        ...(Array.isArray(packet?.blockers) ? { blockers: packet.blockers } : {}),
+        packet,
+        verified: false,
+        adopted: false,
+      };
+    }
+    return { role, via: this.provider, reason, packet, adopted: false };
+  }
+
+  async #finishDirect(candidate, options) {
+    const milestoneId = options.contract.milestone_id;
+    const session = this.#ledger.directSession(milestoneId);
+    this.#busy = true;
+    let result;
+    try {
+      result = await this.#registerAndReview(candidate, options);
+    } catch (error) {
+      if (error instanceof LedgerIntegrityError || session.status === "BEGUN") throw error;
+      if (this.#ledger.current_milestone === milestoneId) {
+        this.#ledger.recordBlockedOrFailure({
+          milestoneId, status: error.haloReview?.verdict ?? error.rejection ??
+            (error.outcome === "stale" ? "STALE" : "INVOCATION_FAILURE"),
+          evidence: { classification: "OBSERVED", error: this.#redactText(String(error)) },
+        });
+        this.#saveLedger();
+      }
+      if (!error.haloReview) throw error;
+      return { status: error.haloReview.verdict, halo_review: error.haloReview,
+        halo_route: session.halo_route, verified: false };
+    } finally {
+      this.#busy = false;
+    }
+    if (result.status === "HALO_REVIEW_NEEDED") return result;
+    if (session.halo_route) result = { ...result, halo_route: session.halo_route };
+    if (this.#ledger.integrated && !this.#ledger.nextMilestone()) {
+      return { ...result, ...await this.#reviewIntegrated() };
+    }
+    return result;
+  }
+
+  async finishHalo(reviewId, conversationId) {
+    this.#open();
+    if (this.#busy || !this.#releaseLock) throw new InvalidTransitionError("Halo requires exclusive ledger ownership");
+    const owner = this.#releaseLock;
+    const ledger = this.#ledger;
+    this.#verifyOwnership();
+    const { session, ticket, candidate, contract, treeDigest, invocation } =
+      ledger.pendingDirectHalo(reviewId, this.cwd);
+    // Recovery may run while Stop is pending, even without a lease change.
+    // Check both identities before consuming the ticket or recording evidence.
+    const revalidate = failedStatus => {
+      if (this.#closed || owner !== this.#releaseLock || ledger !== this.#ledger ||
+          !ledger.isCurrentHaloInvocation(invocation) || session.halo_ticket !== ticket || ticket.used) {
+        throw new StaleVerdictError(`Stale official Halo reply${failedStatus ? ` (${failedStatus})` : ""}`);
+      }
+      this.#verifyOwnership();
+      ledger.pendingDirectHalo(reviewId, this.cwd);
+      this.#checkDirectWorkspace(contract, session.baseline);
+    };
+    this.#checkDirectWorkspace(contract, session.baseline);
+    const env = this.#effectiveNativeEnv();
+    let receipt = null;
+    if (!ticket.call) {
+      throw new InvalidTransitionError("Official Halo ticket unavailable");
+    }
+    if (!conversationId) {
+      const failure = this.#officialFailure("strix-halo", "missing --conversation-id", {
+        review_id: reviewId,
+      });
+      const failureStatus = failure.status ?? "BLOCKED";
+      session.halo_route = { via: "invoke_subagent", reason: failure.reason, failed: true };
+      ticket.used = true;
+      this.#ledger.recordBlockedOrFailure({
+        milestoneId: session.milestone_id,
+        invocation,
+        status: failureStatus,
+        evidence: {
+          classification: "OBSERVED",
+          error: failure.reason,
+          child_status: failureStatus,
+        },
+      });
+      ledger.releaseFailedHalo(session.milestone_id, { resultRef: invocation.result_ref, session });
+      this.#saveLedger({ owner });
+      return { ...failure, halo_route: session.halo_route };
+    }
+    let result;
+    try {
+      result = await readOfficialResult(ticket, conversationId, env, this.cwd, this.#runnerOptions.stopWaitMs, this.#runnerOptions.apiKey);
+    } catch (error) {
+      revalidate(error.failedStatus);
+      // Official receipt failures never fall through to native agy --print.
+      const reason = this.#redactReview(error.message);
+      const blockers = Array.isArray(error.haloReview?.blockers)
+        ? { blockers: this.#redactReview(error.haloReview.blockers) } : {};
+      const failedStatus = typeof error?.failedStatus === "string" ? error.failedStatus : null;
+      const status = failedStatus ?? "NEEDS_INSPECTION";
+      const refusedCalls = Array.isArray(error?.refused_calls) ? this.#redactReview(error.refused_calls) : null;
+      const refusal = refusedCalls
+        ? {
+            refused_calls: refusedCalls,
+            conversation_id: error.conversation_id ?? conversationId,
+            model: error.model ?? ticket.slug,
+            ...(refusedCalls.length ? { step: refusedCalls.at(-1).step_index } : {}),
+          }
+        : {};
+      session.halo_route = {
+        via: "invoke_subagent",
+        ...refusal,
+        failed: true,
+        reason,
+      };
+      ticket.used = true;
+      // Transcript/issuance failures end an official attempt. A decoded but
+      // stale or mismatched review is not a failed child invocation.
+      const identityRefusal = error.decodedHalo && (error.outcome === "mismatch" || !error.outcome);
+      const evidenceStatus = identityRefusal ? "INVALID_REVIEW" : status;
+      this.#ledger.recordBlockedOrFailure({
+        milestoneId: session.milestone_id,
+        invocation,
+        status: evidenceStatus,
+        evidence: {
+          classification: "OBSERVED",
+          error: reason,
+          child_status: evidenceStatus,
+          ...blockers,
+          ...refusal,
+        },
+      });
+      if (!error.decodedHalo || error.outcome === "failed_status") {
+        ledger.releaseFailedHalo(session.milestone_id, { resultRef: invocation.result_ref, session });
+      }
+      this.#saveLedger({ owner });
+      return {
+        status,
+        reason,
+        verified: false,
+        review_id: reviewId,
+        ...blockers,
+        halo_route: session.halo_route,
+      };
+    }
+    revalidate();
+    if (!result) return { status: "WAITING_FOR_STOP", review_id: reviewId,
+      conversation_id: conversationId, retryable: true, verified: false };
+    receipt = result.packet;
+    session.halo_route = { via: "invoke_subagent", conversation_id: conversationId,
+      model: ticket.slug, refused_calls: result.refused_calls };
+    ticket.used = true;
+    this.#saveLedger({ owner });
+    return this.#finishDirect(candidate.payload, {
+      contract, coverageCwd: this.cwd, treeDigest, verifyResults: ticket.verifyResults,
+      track: this.#ledger.integrated ? "M" : "S", requireHalo: true, direct: true,
+      resumed: { result_ref: candidate.result_ref, candidate_record: candidate }, receipt,
+    });
+  }
+
+  async #reviewIntegrated() {
+    this.#idle();
+    const cwd = this.#workspace();
+    const request = this.#ledger.finalGateRequest(cwd);
+    if (this.#ledger.final_gate) throw new InvalidTransitionError("Final gate already decided");
+    const direct = request.milestone_reviews && this.#workspaceBinding(request.contract.bounded_scope);
+    this.#busy = true;
+    try {
+      const response = zenReceipt(await invokeReview(this.#invokeZen, request, this.#runnerOptions), InvalidTransitionError, StaleVerdictError,
+        { milestone_id: request.milestone_id }, this.#runnerOptions);
+      if (direct) this.#checkDirectWorkspace(request.contract, direct);
+      const verdict = this.#ledger.recordFinalGate(response, cwd);
+      this.#saveLedger();
+      return { status: "REVIEWED", result_ref: request.result_ref, verdict, verified: verdict.verdict === "GO" };
+    } finally {
+      this.#busy = false;
+    }
+  }
+
   async runMilestone(milestoneId, options = {}) {
+    this.#idle();
+    const ledger = this.#ledger;
+    if (!ledger.execution_policy) return this.#executeMilestone(milestoneId, options);
+    let result;
+    for (;;) {
+      const direct = ledger.directSession(milestoneId);
+      if (direct?.status === "ABANDONED") {
+        const contract = ledger.buildMilestoneHandoffPacket(milestoneId);
+        this.#checkDirectWorkspace(contract, direct.baseline);
+        if (!checkTestIntegrity(contract.bounded_scope, direct.baseline.tests, { cwd: this.cwd }).ok) {
+          throw new InvalidTransitionError("Abandoned work failed test integrity; restore the files or approve a revised plan");
+        }
+      }
+      if ((direct && (direct.status !== "ABANDONED" || direct.failed_halo)) ||
+          (ledger.repair_queue.length && ledger.direct_sessions.some(session =>
+            session.plan_version === ledger.plan_version && session.status === "SUBMITTED"))) {
+        if (result?.verdict?.verdict === "NO-GO") return result;
+        throw new InvalidTransitionError("Direct author must handle submission or repair; use begin, submit or review");
+      }
+      if (ledger.integrated && !ledger.nextMilestone()) {
+        if (ledger.final_gate) {
+          throw new InvalidTransitionError("Final gate decided; repair targets or replan required");
+        }
+        result = { ...result, ...await this.#reviewIntegrated() };
+      } else if (ledger.pending_review && ledger.pending_review.milestone_id === milestoneId) {
+        result = await this.reviewCandidate(milestoneId);
+      } else {
+        let instinctAdvice;
+        const failures = (Object.hasOwn(ledger.evidence, milestoneId)
+      ? ledger.evidence[milestoneId]?.failure_evidence
+      : null) ?? [];
+        if (ledger.repair_attempted.includes(milestoneId)) {
+          return {
+            status: "BLOCKED", verified: false,
+            question: `Repair of '${milestoneId}' was already attempted this round. Inspect the result and replan?`,
+          };
+        }
+        if (ledger.repair_queue.length && !ledger.repair_attempted.length) {
+          const records = ledger._verification_history.filter(v =>
+            v.plan_version === ledger.plan_version && v.verdict === "NO-GO");
+          const decision = decideRepairAction({ noGoRecords: records, repairsUsed: ledger.repairs_used });
+          const repeated = records.length > 1 &&
+            records.at(-1).repair_needs.trim() === records.at(-2).repair_needs.trim();
+          if (decision.action !== "REPAIR" || repeated) {
+            return {
+              ...result, status: "BLOCKED", verified: false,
+              question: repairStopQuestion(milestoneId, {
+                repairsUsed: ledger.repairs_used, repeatedSignature: repeated || decision.repeatedSignature,
+              }),
+            };
+          }
+          if (records.length > 1) {
+            instinctAdvice = await this.requestAltFraming(records.at(-1).repair_needs, { milestone: milestoneId });
+          }
+        } else if (!ledger.repair_queue.length && failures.length >= 2) {
+          instinctAdvice = await this.requestAltFraming("Repeated milestone failure", { milestone: milestoneId });
+        }
+        result = await this.#executeMilestone(milestoneId, { ...options, instinctAdvice });
+        if (result.status === "HALO_ACCEPTED" && ledger.repair_queue.length) {
+          milestoneId = ledger.nextMilestone();
+          continue;
+        }
+        if (result.status === "HALO_ACCEPTED" && !ledger.nextMilestone()) continue;
+      }
+      if (result.verdict?.verdict !== "NO-GO") return result;
+      milestoneId = ledger.nextMilestone();
+      if (!milestoneId) return { ...result, question: "Which milestone needs repair? Replan before continuing." };
+    }
+  }
+
+  async #executeMilestone(milestoneId, options) {
     this.#idle();
     const milestoneDef = this.#ledger.milestones.find((m) => m.id === milestoneId) ?? null;
     const classification = this.classifyTrack({
@@ -1952,7 +2639,7 @@ export class SteamrollerController {
       ),
       trackOverride: options.track ?? this.#track ?? this.#ledger.track ?? null,
     });
-    const effectiveTrack = classification.track === "L" ? "S" : classification.track;
+    const effectiveTrack = this.#ledger.integrated ? "M" : classification.track === "L" ? "S" : classification.track;
 
     const planningOutcome = await this.ensureInitialPlanningPass({
       task: this.#ledger.goal || milestoneDef?.objective || milestoneId,
@@ -2008,13 +2695,14 @@ export class SteamrollerController {
       };
     }
 
-    let contract = this.#ledger.delegate(milestoneId);
+    let contract = this.#ledger.delegate(milestoneId, { cwd: this.#workspace() });
+    if (this.#ledger.repair_queue.length) contract.repair = this.#ledger.startRepair(milestoneId);
+    if (options.instinctAdvice) contract.instinct_advice = options.instinctAdvice;
     if (planningOutcome?.record?.status === "COMPLETED" && planningOutcome?.record?.advice) {
       contract.planning_advisory = planningOutcome.record.advice;
     }
     let coverageCwd = this.#resolveScopeCwd(contract.bounded_scope);
-    const requireHalo =
-      options.requireHalo !== undefined ? Boolean(options.requireHalo) : effectiveTrack === "M";
+    const requireHalo = effectiveTrack === "M" || Boolean(options.requireHalo || contract.repair);
     const coverageProbes = Array.isArray(contract.coverage) ? contract.coverage : [];
     const resolveExecutionRoute = (activeContract, attemptNum) => {
       const hasRelevantFailure = Array.isArray(activeContract.relevant_evidence)
@@ -2042,8 +2730,9 @@ export class SteamrollerController {
         track: effectiveTrack,
         task: activeContract.objective || milestoneDef?.title || this.#ledger.goal || "",
         targetFiles: activeContract.bounded_scope ?? [],
-        preferredRole: options.workerRole ?? milestoneDef?.worker_role ?? null,
-        requiresMutation: options.requiresMutation,
+        preferredRole: this.#ledger.execution_policy && ["jaguar", "puma"].includes(normalizeRoleName(milestoneDef?.worker_role))
+          ? milestoneDef.worker_role : options.workerRole ?? milestoneDef?.worker_role ?? null,
+        requiresMutation: milestoneDef?.requires_mutation === false ? false : options.requiresMutation,
         requiresShell: Boolean(options.requiresShell ?? milestoneDef?.requires_shell),
         requiresSubstantiveCode: Boolean(
           options.requiresSubstantiveCode ?? milestoneDef?.requires_substantive_code
@@ -2077,7 +2766,8 @@ export class SteamrollerController {
     const initialRoute = resolveExecutionRoute(contract, 0);
     enrichPacket(contract);
     let scopeBefore = snapshotScope(contract.bounded_scope, { cwd: coverageCwd });
-    let testBaseline = snapshotTestIntegrity(contract.bounded_scope, { cwd: coverageCwd });
+    let testBaseline = this.#ledger.directSession(milestoneId)?.baseline.tests ??
+      snapshotTestIntegrity(contract.bounded_scope, { cwd: coverageCwd });
     this.#saveLedger();
     this.#busy = true;
     try {
@@ -2089,7 +2779,7 @@ export class SteamrollerController {
         "Return architectural questions as NEEDS_DEEP through Steamroller. " +
         (advisorGateEnabled(process.env, { track: effectiveTrack })
           ? "For Bobcat, set ADVISOR_GATE REQUIRED for substantive work or NONE only " +
-            "for low-risk mechanical work; Bobcat, Bulldozer, or Steamroller may invoke Strix Halo when required. "
+            "for low-risk mechanical work; Bulldozer or Steamroller may invoke Strix Halo when required. "
           : "The Strix Halo advisor gate is disabled for this run: do not require or wait for " +
             "an advisor verdict; check implementation work through your own verification and " +
             "the coverage table instead. ") +
@@ -2102,8 +2792,7 @@ export class SteamrollerController {
         "Strix ACCEPT are not DONE. Return your own JSON result packet with " +
         "milestone_id, plan_version, explicit status DONE|BLOCKED|NEEDS_DEEP, " +
         "changes_made, verification_evidence, unresolved_unknowns, scope_deviations, " +
-        "blockers and escalation_needs as applicable. DONE must identify immutable " +
-        "delivered artifact versions in candidate_artifact_ref." +
+        "blockers and escalation_needs as applicable. The host fingerprints the files." +
         (coverageProbes.length
           ? " The packet's coverage_sites were enumerated by code: your DONE packet must carry the " +
             "merged coverage_table with exactly one row per site (site as file:line, disposition " +
@@ -2119,9 +2808,8 @@ export class SteamrollerController {
         "Do not invoke Zen, write the ledger or claim global completion.";
       const correctionInstruction =
         "Correct only the invalid result packet for this milestone using the existing " +
-        "delivered artifacts and evidence. Do not re-execute completed work or invent " +
-        "an artifact binding. Return the complete corrected JSON packet; if unable " +
-        "to bind the delivered artifact, return BLOCKED. " +
+        "delivered artifacts and evidence. Do not re-execute completed work. " +
+        "Return the complete corrected JSON packet; the host fingerprints the files. " +
         (coverageProbes.length
           ? "The corrected packet must carry a complete coverage_table: exactly one row per " +
             "site in coverage_sites (coverage_id and site as file:line must match, disposition " +
@@ -2139,14 +2827,22 @@ export class SteamrollerController {
           ...baseContract,
           harness: composeModelAwareHarness({
             role: "bulldozer",
+            modelSlug: routeOptions?.slug,
             track: effectiveTrack,
             contextDigest: baseContract.context_digest ?? contract.context_digest ?? null,
           }),
         };
+        return withSalvage("Bulldozer",
+          () => this.#exact("bulldozer", instructionText, coordPayload, coordInvokeOpts),
+          salvage => this.#exact("bulldozer", SALVAGE_INSTRUCTION,
+            { ...coordPayload, salvage }, { ...coordInvokeOpts, timeout: SALVAGE_TIMEOUT_MS }));
+      };
+      const withSalvage = async (worker, execute, recoverReport) => {
         try {
-          return await this.#exact("bulldozer", instructionText, coordPayload, coordInvokeOpts);
+          return await execute();
         } catch (error) {
-          const output = error?.invocationOutput;
+          if (error?.requires_state_aware_handoff || error?.invocationOutput?.requires_state_aware_handoff) throw error;
+          const output = error?.invocationOutput ?? (error.code === "ETIMEDOUT" ? { error: "TIMEOUT" } : null);
           if (salvageUsed || !output || !SALVAGEABLE_ERRORS.includes(output.error)) throw error;
           const salvageCwd = this.#resolveScopeCwd(contract.bounded_scope);
           const changes = scopeChanges(
@@ -2160,21 +2856,22 @@ export class SteamrollerController {
             original_error: this.#redactText(String(error?.message ?? error)).slice(0, 2000),
             changed_files: changes.changed,
             added_files: changes.added,
-            verify_results: this.#runVerifyCommands(contract.verify, salvageCwd),
+            verify_results: runVerifyCommands(contract.verify, salvageCwd, this.#runnerOptions),
           };
           try {
-            return await this.#exact(
-              "bulldozer",
-              SALVAGE_INSTRUCTION,
-              { ...coordPayload, salvage },
-              { ...coordInvokeOpts, timeout: SALVAGE_TIMEOUT_MS }
-            );
+            const before = computeDeliveredTreeDigest(contract.bounded_scope, { cwd: salvageCwd });
+            const packet = await recoverReport(salvage);
+            if (before !== computeDeliveredTreeDigest(contract.bounded_scope, { cwd: salvageCwd })) {
+              throw new Error("Report recovery modified the delivered work");
+            }
+            return packet;
           } catch (salvageError) {
+            if (salvageError instanceof LedgerIntegrityError) throw salvageError;
             const redactedSalvageError = this.#redactText(
               String(salvageError?.message ?? salvageError)
             );
             const blockers = [
-              "Bulldozer transport failure and salvage both failed: " + redactedSalvageError,
+              `${worker} transport failure and salvage both failed: ` + redactedSalvageError,
             ];
             this.#ledger.recordBlockedOrFailure({
               milestoneId,
@@ -2194,9 +2891,25 @@ export class SteamrollerController {
         }
       };
 
-      const normalizeDirectWorkerCandidate = (workerResult, executedRole, activeContract) => {
+      const normalizeDirectWorkerCandidate = (workerResult, executedRole, activeContract, access) => {
+        const discovery = executedRole === "jaguar" || ["read_only", "read_only_no_shell"].includes(access);
         if (!workerResult || typeof workerResult !== "object" || Array.isArray(workerResult)) {
           return workerResult;
+        }
+        if (this.#ledger.execution_policy) {
+          if ("halo_review" in workerResult || ("delegations" in workerResult &&
+              (!Array.isArray(workerResult.delegations) || workerResult.delegations.length))) {
+            throw new InvalidHandoffPacketError("Workers cannot delegate or submit Halo receipts");
+          }
+          if (workerResult.status === "DONE") {
+            return { ...deepClone(workerResult), worker_role: executedRole };
+          }
+          if (executedRole === "bobcat" && workerResult.status === "REROUTE_REQUIRED") {
+            return {
+              milestone_id: milestoneId, plan_version: contract.plan_version, status: "BLOCKED",
+              blockers: ["Scope exceeds one worker. Split the milestone and approve a revised plan?"],
+            };
+          }
         }
         if ("verdict" in workerResult || "zen_verdict" in workerResult || "result_ref" in workerResult) {
           return workerResult;
@@ -2211,12 +2924,10 @@ export class SteamrollerController {
         }
         if (
           workerResult.status !== "READY" &&
-          !(executedRole === "jaguar" && workerResult.status === "SUCCESS")
+          !(discovery && workerResult.status === "SUCCESS")
         ) {
           return workerResult;
         }
-        const hasExplicitCandRef = workerResult.candidate_artifact_ref !== undefined;
-        const hasExplicitArtRef = workerResult.artifact_ref !== undefined;
         let inspectedArtifactDigest = null;
         let inspectedArtifactBytes = null;
         if (typeof workerResult.artifact === "string" && existsSync(workerResult.artifact)) {
@@ -2232,15 +2943,10 @@ export class SteamrollerController {
         const currentTreeDigest = computeDeliveredTreeDigest(activeContract.bounded_scope, {
           cwd: liveCwd,
         });
-        let fallbackArtifactRef;
-        if (!hasExplicitCandRef && !hasExplicitArtRef) {
-          fallbackArtifactRef =
-            inspectedArtifactDigest !== null ? inspectedArtifactDigest : currentTreeDigest;
-        }
         const changesMade =
           workerResult.changes_made !== undefined
             ? workerResult.changes_made
-            : executedRole === "jaguar"
+            : discovery
               ? []
               : Array.isArray(activeContract.bounded_scope) && activeContract.bounded_scope.length > 0
                 ? [...activeContract.bounded_scope]
@@ -2255,7 +2961,7 @@ export class SteamrollerController {
             : [];
         let verificationEvidence;
         if (!isEvidenceEmpty(workerResult.verification_evidence)) {
-          verificationEvidence = workerResult.verification_evidence;
+          verificationEvidence = deepClone(workerResult.verification_evidence);
         } else {
           const workerProvidedFacts = [
             ...(Array.isArray(workerResult.facts) ? workerResult.facts : []),
@@ -2284,7 +2990,7 @@ export class SteamrollerController {
               added_files: changes.added,
             });
           } else if (
-            executedRole === "jaguar" &&
+            discovery &&
             workerProvidedFacts.length > 0 &&
             Object.keys(scopeAfter.files).length > 0
           ) {
@@ -2315,6 +3021,7 @@ export class SteamrollerController {
           plan_version: activeContract.plan_version,
           status: "DONE",
           worker_role: executedRole,
+          ...(workerResult.redacted_evidence ? { redacted_evidence: true } : {}),
           ...(Array.isArray(workerResult.packet_corrections)
             ? { packet_corrections: deepClone(workerResult.packet_corrections) }
             : {}),
@@ -2322,13 +3029,8 @@ export class SteamrollerController {
           verification_evidence: verificationEvidence,
           unresolved_unknowns: unresolvedUnknowns,
           scope_deviations: workerResult.scope_deviations ?? [],
-          ...(hasExplicitCandRef
-            ? { candidate_artifact_ref: workerResult.candidate_artifact_ref }
-            : {}),
-          ...(hasExplicitArtRef ? { artifact_ref: workerResult.artifact_ref } : {}),
-          ...(fallbackArtifactRef !== undefined
-            ? { candidate_artifact_ref: fallbackArtifactRef }
-            : {}),
+          candidate_artifact_ref: workerResult.candidate_artifact_ref,
+          artifact_ref: workerResult.artifact_ref,
           ...(workerResult.coverage_table !== undefined
             ? { coverage_table: workerResult.coverage_table }
             : {}),
@@ -2356,16 +3058,11 @@ export class SteamrollerController {
             "(status: READY|BLOCKED|REROUTE_REQUIRED, changes_made, verification_evidence)."
           );
         }
-        return (
-          "Execute only this bounded implementation task inside bounded_scope. Verify changes locally. " +
-          (advisorGateEnabled(process.env, { track: effectiveTrack })
-            ? "When required (ADVISOR_GATE: REQUIRED or Track M), obtain a fresh bound Strix Halo ACCEPT review before reporting READY. "
-            : "The Strix Halo advisor gate is disabled for this run: do not require or wait for an advisor verdict; check implementation work through your own verification and the coverage table instead. ") +
-          (effectiveTrack === "M"
-            ? "Track M policy is active: a fresh bound Strix Halo ACCEPT review is mandatory before Zen summative verification. "
-            : "") +
-          "Return a bare JSON result packet (READY|BLOCKED|DONE) with changes_made, verification_evidence, and candidate_artifact_ref."
-        );
+        return (contract.repair ? repairInstruction :
+          "Execute only this bounded implementation task inside bounded_scope. Verify changes locally. ") +
+          "Do not delegate. The controller obtains Halo and Zen. If one worker cannot finish, return BLOCKED. " +
+          (coverageProbes.length ? "Include a coverage_table row per coverage_sites entry (coverage_id, site, disposition COVERED or NOT_APPLICABLE). " : "") +
+          "Return a bare JSON result packet (READY|BLOCKED) with changes_made and verification_evidence. The host fingerprints the files.";
       };
 
       const invokeDirectWorker = async (currentRoute, activeContract, activeInvalidHandoff) => {
@@ -2376,7 +3073,9 @@ export class SteamrollerController {
           : activeContract;
 
         const callWorker = async (role, slug, pktContract, routeProvider = currentRoute.provider) => {
-          const prefix = buildDirectWorkerPrefix(role, activeInvalidHandoff);
+          const access = currentRoute.bobcatAccess;
+          const prefix = buildDirectWorkerPrefix(["read_only", "read_only_no_shell"].includes(access) ? "jaguar" :
+            access === "no_shell" ? "puma" : role, activeInvalidHandoff);
           const { harness: _ignoredHarness, ...baseContract } = pktContract ?? {};
           const workerSlice = {
             ...baseContract,
@@ -2385,27 +3084,39 @@ export class SteamrollerController {
             track: effectiveTrack,
             harness: composeModelAwareHarness({
               role,
+              bobcatAccess: access,
               modelSlug: slug,
               track: effectiveTrack,
               contextDigest: activeContract.context_digest,
             }),
           };
-          return await this.invokeSpecialist(role, workerSlice, {
+          const workerOptions = {
             caller: "steamroller",
             directMilestoneExecution: true,
+            ...(access ? { bobcatAccess: access } : {}),
             ...(slug && routeProvider === PROVIDER_AGY ? { slug } : {}),
-          });
+          };
+          if (role !== "bobcat" || !this.#ledger.execution_policy) {
+            return this.invokeSpecialist(role, workerSlice, workerOptions);
+          }
+          workerOptions.timeout = this.#runnerOptions.timeout ?? 3_600_000;
+          return withSalvage(role,
+            () => this.invokeSpecialist(role, workerSlice, workerOptions),
+            salvage => this.invokeSpecialist(role, {
+              ...workerSlice, salvage, task: `${SALVAGE_INSTRUCTION}\n${JSON.stringify({ ...baseContract, salvage })}`,
+            }, { ...workerOptions, bobcatAccess: "read_only",
+              timeout: Math.min(workerOptions.timeout, SALVAGE_TIMEOUT_MS), enableTools: false }));
         };
 
         let workerResult = await callWorker(targetRole, targetSlug, workerContract);
-        if (workerResult?.status === "REROUTE_REQUIRED") {
+        if (workerResult?.status === "REROUTE_REQUIRED" && targetRole !== "bobcat") {
           const nextRole = String(workerResult.reroute_to || "bobcat").trim().toLowerCase();
           if (!["bobcat", "bulldozer"].includes(nextRole)) {
             throw new InvalidHandoffPacketError(
               `Invalid REROUTE_REQUIRED target '${nextRole}' from '${targetRole}'`
             );
           }
-          if (nextRole === "bulldozer") {
+          if (nextRole === "bulldozer" && !this.#ledger.execution_policy) {
             const coordContract = {
               ...workerContract,
               rerouted_from: targetRole,
@@ -2441,7 +3152,7 @@ export class SteamrollerController {
 
         return {
           executedRole: targetRole,
-          packet: normalizeDirectWorkerCandidate(workerResult, targetRole, activeContract),
+          packet: normalizeDirectWorkerCandidate(workerResult, targetRole, activeContract, currentRoute.bobcatAccess),
         };
       };
 
@@ -2483,22 +3194,35 @@ export class SteamrollerController {
           }
           if (candidate.status !== "DONE") break;
           try {
+            const supplied = candidate.candidate_artifact_ref;
+            if (supplied === null || (typeof supplied === "string" && !supplied.trim())) {
+              candidate = { ...candidate, candidate_artifact_ref: undefined };
+            }
             candidate = normalizeCandidateArtifactRef(candidate, {
               errorClass: InvalidHandoffPacketError,
             });
             if (
-              typeof candidate.candidate_artifact_ref !== "string" ||
-              !candidate.candidate_artifact_ref.trim()
+              candidate.candidate_artifact_ref !== undefined &&
+              (typeof candidate.candidate_artifact_ref !== "string" || !candidate.candidate_artifact_ref.trim())
             ) {
               const receivedRef = candidate.candidate_artifact_ref;
               const receivedShape =
                 receivedRef === null ? "null" : Array.isArray(receivedRef) ? "array" : typeof receivedRef;
               throw new InvalidHandoffPacketError(
-                "DONE must bind immutable delivered artifact versions in candidate_artifact_ref as a string; " +
+                "Omit candidate_artifact_ref or supply a string; " +
                   `received ${receivedShape}`
               );
             }
             coverageCwd = this.#resolveScopeCwd(contract.bounded_scope);
+            // Aliases must agree, but only the host can bind the delivered tree.
+            const reportedTree = computeDeliveredTreeDigest(contract.bounded_scope, { cwd: coverageCwd });
+            // An existing legacy Halo receipt also binds a separate candidate ID.
+            // Never rewrite that ID or substitute it for the measured tree.
+            if (this.#ledger.execution_policy || !(candidate.halo_review || this.#pendingHaloReviews.has(milestoneId))) {
+              candidate.candidate_artifact_ref = reportedTree;
+            } else {
+              candidate.candidate_artifact_ref ??= reportedTree;
+            }
             const check = this.#runCheck(candidate, {
               contract,
               coverageProbes,
@@ -2509,6 +3233,9 @@ export class SteamrollerController {
             treeDigest = check.treeDigest;
             if (check.failures.length) {
               throw new InvalidHandoffPacketError(check.failures.join("; "));
+            }
+            if (reportedTree !== treeDigest) {
+              throw new StaleVerdictError("Approved checks changed the worker's delivered files");
             }
             break;
           } catch (error) {
@@ -2589,100 +3316,22 @@ export class SteamrollerController {
           };
         }
         if (candidate.status !== "DONE") {
-          throw new Error("Only explicit Bulldozer DONE may enter Zen review");
+          throw new Error(`Only explicit ${executedRole === "bulldozer" ? "Bulldozer" : executedRole} DONE may enter Zen review`);
         }
         if ("verdict" in candidate || "zen_verdict" in candidate || "result_ref" in candidate) {
-          throw new Error("Bulldozer cannot issue result references or Zen authority");
+          throw new Error(`${executedRole === "bulldozer" ? "Bulldozer" : executedRole} cannot issue result references or Zen authority`);
         }
-        const { result_ref, candidate_record } = this.#ledger.receiveCandidate(candidate, {
-          cwd: coverageCwd,
-          deliveredTreeDigest: treeDigest,
+        const reviewed = await this.#registerAndReview(candidate, {
+          contract, coverageCwd, treeDigest, verifyResults, requireHalo, track: effectiveTrack,
+          workerRole: executedRole,
         });
-        this.#saveLedger();
-        const { harness: _ignoredContractHarness, ...zenContract } = contract;
-        const request = deepFreeze(
-          deepClone({
-            milestone_id: contract.milestone_id,
-            plan_version: contract.plan_version,
-            result_ref,
-            contract: zenContract,
-            candidate: candidate_record,
-            ...(verifyResults ? { verify_results: verifyResults } : {}),
-            ...(treeDigest ? { delivered_tree_digest: treeDigest } : {}),
-          })
-        );
-        const pendingHalo = this.#pendingHaloReviews.get(milestoneId) ?? null;
-        this.#pendingHaloReviews.delete(milestoneId);
-        // Never hydrate missing binding fields on candidate.halo_review or pendingHalo (#232).
-        const preExistingHalo = candidate.halo_review ?? pendingHalo;
-
-        const trackVerification = await this.trackRunner.verifyTrackSMCandidate({
-          track: effectiveTrack,
-          milestoneId: contract.milestone_id,
-          candidate: candidate_record,
-          contract,
-          haloReview: preExistingHalo,
-          requireHalo,
-          caller: preExistingHalo?.caller ?? "steamroller",
-          currentDiffDigest: treeDigest,
-          invokeHalo: (req) => this.#invokeHaloGate(req),
-          invokeZen: async (smRequest) => {
-            const zenFn = this.#invokeZen;
-            if (typeof zenFn !== "function") {
-              throw new TypeError("An independent native Zen invocation is required");
-            }
-            const reqWithHalo =
-              smRequest?.halo_review && !request.halo_review
-                ? deepFreeze(deepClone({ ...request, halo_review: smRequest.halo_review }))
-                : request;
-            return deepClone(
-              await this.#step(
-                {
-                  tool: "zen_review",
-                  args: {
-                    milestone_id: contract.milestone_id,
-                    plan_version: contract.plan_version,
-                    result_ref,
-                  },
-                },
-                () => zenFn(reqWithHalo)
-              )
-            );
-          },
-        });
-        const verdict = deepClone(trackVerification.zen_verdict);
-        const postZenTreeDigest = computeDeliveredTreeDigest(contract.bounded_scope ?? [], {
-          cwd: coverageCwd,
-        });
-        this.#applyZenVerdict(contract, result_ref, verdict, {
-          candidateTreeDigest: candidate_record.delivered_tree_digest ?? treeDigest ?? null,
-          expectedTreeDigest: postZenTreeDigest,
-        });
-        this.#saveLedger();
-        if (verdict.verdict === "GO") {
-          return {
-            status: "DONE",
-            track: effectiveTrack,
-            worker_role: executedRole,
-            halo_status: trackVerification.halo_status,
-            halo_review: trackVerification.halo_review,
-            result_ref,
-            verdict,
-            verified: true,
-          };
-        }
+        if (reviewed.verified || reviewed.failed_review || this.#ledger.execution_policy) return reviewed;
+        const { verdict, result_ref } = reviewed;
         inRunNoGos.push(verdict);
         const decision = decideRepairAction({ noGoRecords: inRunNoGos, repairsUsed: attempt });
         if (decision.action !== "REPAIR") {
           return {
-            status: "DONE",
-            track: effectiveTrack,
-            worker_role: executedRole,
-            halo_status: trackVerification.halo_status,
-            halo_review: trackVerification.halo_review,
-            result_ref,
-            verdict,
-            verified: false,
+            ...reviewed,
             question: repairStopQuestion(milestoneId, {
               repairsUsed: attempt,
               repeatedSignature: decision.repeatedSignature,
@@ -2705,8 +3354,36 @@ export class SteamrollerController {
       if (error instanceof LedgerIntegrityError) {
         throw error;
       }
+      const errorText = this.#redactText(String(error));
+      // A native non-ACCEPT Halo verdict is a review outcome, not an invocation
+      // crash. Preserve the verdict at top level and release the active
+      // milestone exactly like the direct failed-review path. Programmatic
+      // injected providers keep their existing throw contract.
+      if (error?.haloReview && !error?.failedStatus && this.#nativeProvider) {
+        const status = typeof error.haloReview.verdict === "string"
+          ? error.haloReview.verdict
+          : "INVOCATION_FAILURE";
+        if (this.state.current_milestone === milestoneId) {
+          this.#ledger.recordBlockedOrFailure({
+            milestoneId,
+            status,
+            evidence: {
+              classification: "OBSERVED",
+              error: errorText,
+              child_status: status,
+            },
+          });
+          this.#saveLedger();
+        }
+        return {
+          track: effectiveTrack,
+          status,
+          verified: false,
+          halo_review: error.haloReview,
+          reason: errorText,
+        };
+      }
       if (this.state.current_milestone === milestoneId) {
-        const errorText = this.#redactText(String(error));
         const evidence = { classification: "OBSERVED", error: errorText };
         const bytes = Buffer.from(errorText, "utf8");
         const MAX_ERROR_BYTES = 8 * 1024;
@@ -2730,7 +3407,7 @@ export class SteamrollerController {
           : null;
         this.#ledger.recordBlockedOrFailure({
           milestoneId,
-          status: "INVOCATION_FAILURE",
+          status: error.rejection ?? (error.outcome === "stale" ? "STALE" : "INVOCATION_FAILURE"),
           evidence: {
             ...evidence,
             ...(error?.failedStep ? { failed_step: error.failedStep } : {}),
@@ -2744,6 +3421,159 @@ export class SteamrollerController {
     } finally {
       this.#busy = false;
     }
+  }
+
+  async #registerAndReview(candidate, {
+    contract, coverageCwd, treeDigest, verifyResults, requireHalo, track, workerRole, direct = false,
+    resumed = null, receipt = null,
+  }) {
+    const { milestone_id: milestoneId, plan_version } = contract;
+    const { result_ref, candidate_record } = resumed ?? this.#ledger.receiveCandidate(candidate, {
+      apiKey: this.#runnerOptions.apiKey, env: this.#runnerOptions.env,
+      cwd: coverageCwd, deliveredTreeDigest: treeDigest, direct,
+    });
+    this.#saveLedger();
+    const pendingHalo = this.#pendingHaloReviews.get(milestoneId) ?? null;
+    this.#pendingHaloReviews.delete(milestoneId);
+    // Legacy receipts still have to supply all their own binding fields.
+    const prior = this.#ledger.execution_policy ? null : candidate.halo_review ?? pendingHalo;
+    if (prior && candidate.redacted_evidence) {
+      throw new StaleVerdictError("Redacted worker evidence requires a fresh Halo review");
+    }
+    let review;
+    try {
+      review = await this.trackRunner.verifyTrackSMCandidate({
+        track, milestoneId, candidate: candidate_record, contract, requireHalo,
+        haloReview: receipt ?? prior, caller: prior?.caller ?? "steamroller",
+        prepareHalo: direct && !resumed ? request => {
+        const session = this.#ledger.directSession();
+        if (!this.#officialAllowed("strix-halo")) {
+          session.halo_route = {
+            via: this.provider,
+            reason: this.#nativeOfficialReason("strix-halo"),
+          };
+          this.#saveLedger();
+          return null;
+        }
+        const ticket = this.#official("strix-halo", {
+          milestone_id: milestoneId, result_ref, bounded_scope: contract.bounded_scope, request,
+        });
+        if (!ticket.call) {
+          const failure = this.#officialFailure("strix-halo", ticket.reason, { result_ref });
+          session.halo_route = { via: "invoke_subagent", reason: failure.reason, failed: true };
+          this.#saveLedger();
+          return { ...failure, halo_route: session.halo_route };
+        }
+        session.halo_ticket = { ...ticket, request, result_ref, milestone_id: milestoneId, verifyResults };
+        session.halo_status = "PENDING";
+        this.#ledger.next_action = "Halo review needed";
+        this.#saveLedger();
+        return { status: "HALO_REVIEW_NEEDED", verified: false, result_ref,
+          review_id: ticket.id, invoke_subagent: ticket.call };
+      } : null,
+      currentDiffDigest: treeDigest,
+      invokeHalo: req => this.#invokeHaloGate(req),
+      invokeZen: async request => {
+        if (direct) {
+          this.#checkDirectWorkspace(contract, this.#ledger.directSession().baseline);
+          if (treeDigest !== computeDeliveredTreeDigest(contract.bounded_scope, { cwd: coverageCwd })) {
+            throw new StaleVerdictError("Direct candidate changed before Zen");
+          }
+        }
+        if (this.#ledger.execution_policy) {
+          this.#ledger.stageSingleReview(requireHalo);
+          this.#saveLedger();
+        }
+        if (typeof this.#invokeZen !== "function") {
+          throw new TypeError("An independent native Zen invocation is required");
+        }
+        const packet = deepFreeze(deepClone({
+          ...request, ...(verifyResults ? { verify_results: verifyResults } : {}),
+        }));
+        return deepClone(await this.#step(
+          { tool: "zen_review", args: { milestone_id: milestoneId, plan_version, result_ref } },
+          () => this.#invokeZen(packet)
+        ));
+      },
+      });
+    } catch (error) {
+      // R10-2: a failed native/supplied child status is a failed review, not
+      // an invocation crash. Stop before acceptance, staging, or Zen while
+      // preserving the child's status at the top level.
+      if (error?.failedStatus) {
+        const failedStatus = error.failedStatus;
+        const reason = this.#redactReview(String(error?.message ?? error));
+        const review = this.#redactReview(error.haloReview);
+        const blockers = Array.isArray(review?.blockers) ? { blockers: review.blockers } : {};
+        // R11-2: a failed Halo is a failed review, not an active review that
+        // can be resumed. Record the child status as failure evidence and
+        // release the milestone/session so a fresh begin works without
+        // recover. The baseline and halo_required stay on the session.
+        if (this.#ledger.current_milestone === milestoneId) {
+          this.#ledger.recordBlockedOrFailure({
+            milestoneId,
+            status: failedStatus,
+            evidence: {
+              classification: "OBSERVED",
+              error: reason,
+              child_status: failedStatus,
+              ...blockers,
+            },
+          });
+          if (error.outcome === "failed_status") {
+            this.#ledger.releaseFailedHalo(milestoneId, { resultRef: result_ref });
+          }
+          this.#saveLedger();
+        }
+        return {
+          track,
+          result_ref,
+          status: failedStatus,
+          verified: false,
+          failed_review: true,
+          halo_status: "FAILED",
+          reason,
+          ...blockers,
+          ...(review ? { halo_review: review } : {}),
+        };
+      }
+      throw error;
+    }
+    if (review.pending) {
+      if (review.pending.status === "BLOCKED") {
+        // Official issuance failed before any review. Clear the active
+        // milestone so the author can recover with a fresh begin; never
+        // dispatch native Halo/Zen for this official attempt.
+        this.#ledger.recordBlockedOrFailure({
+          milestoneId,
+          status: "BLOCKED",
+          evidence: {
+            classification: "OBSERVED",
+            error: review.pending.reason ?? "Official Halo unavailable",
+          },
+        });
+        this.#ledger.releaseFailedHalo(milestoneId, { resultRef: result_ref });
+        this.#saveLedger();
+      }
+      return review.pending;
+    }
+    if (direct) this.#checkDirectWorkspace(contract, this.#ledger.directSession().baseline);
+    const result = {
+      track, result_ref, halo_status: review.halo_status, halo_review: review.halo_review,
+      ...(direct ? { author: "current_conversation" } : { worker_role: workerRole }),
+    };
+    if (this.#ledger.integrated) {
+      this.#ledger.acceptMilestone({ cwd: direct ? coverageCwd : this.#workspace() });
+      this.#saveLedger();
+      return { ...result, status: review.halo_review ? "HALO_ACCEPTED" : "STAGED", verified: false };
+    }
+    const verdict = deepClone(review.zen_verdict);
+    this.#applyZenVerdict(contract, result_ref, verdict, {
+      candidateTreeDigest: candidate_record.delivered_tree_digest ?? treeDigest ?? null,
+      expectedTreeDigest: computeDeliveredTreeDigest(contract.bounded_scope, { cwd: coverageCwd }),
+    });
+    this.#saveLedger();
+    return { ...result, status: "DONE", verdict, verified: verdict.verdict === "GO" };
   }
 
   #runCheck(candidate, { contract, coverageProbes, coverageCwd, testBaseline }) {
@@ -2781,7 +3611,7 @@ export class SteamrollerController {
     }
     let verifyResults = null;
     if (Array.isArray(contract.verify) && contract.verify.length) {
-      verifyResults = this.#runVerifyCommands(contract.verify, coverageCwd);
+      verifyResults = runVerifyCommands(contract.verify, coverageCwd, this.#runnerOptions);
       const failed = verifyResults.filter((result) => result.exit_code !== 0);
       if (failed.length) {
         failures.push(
@@ -2792,12 +3622,10 @@ export class SteamrollerController {
             )
             .join("; ")}`
         );
-      } else if (
-        candidate.worker_role &&
-        candidate.worker_role !== "bulldozer" &&
-        Array.isArray(candidate.verification_evidence)
-      ) {
+      } else if ((candidate.worker_role || candidate.author) &&
+          candidate.worker_role !== "bulldozer" && Array.isArray(candidate.verification_evidence)) {
         for (const res of verifyResults) {
+          if (res.redacted_evidence) candidate.redacted_evidence = true;
           candidate.verification_evidence.push({
             classification: "OBSERVED",
             source: "host_verify_command",
@@ -2808,7 +3636,7 @@ export class SteamrollerController {
         }
       }
     }
-    if (candidate.worker_role && candidate.worker_role !== "bulldozer") {
+    if ((candidate.worker_role || candidate.author) && candidate.worker_role !== "bulldozer") {
       const evidenceItems = Array.isArray(candidate.verification_evidence)
         ? candidate.verification_evidence
         : [candidate.verification_evidence];
@@ -2830,32 +3658,6 @@ export class SteamrollerController {
       .update(JSON.stringify(snapshotScope(contract.bounded_scope, { cwd: coverageCwd }).files))
       .digest("hex")}`;
     return { failures, verifyResults, treeDigest };
-  }
-
-  #runVerifyCommands(commands, cwd) {
-    if (!Array.isArray(commands) || !commands.length) return [];
-    return commands.map((command) => {
-      try {
-        const result = spawnSync(command, {
-          shell: true,
-          timeout: 120_000,
-          cwd,
-          encoding: "utf-8",
-          env: {
-            ...process.env,
-            ...(process.env.NTG_LIVE_TESTS === "1" ? {} : { SKIP_LIVE_TESTS: "1" }),
-          },
-        });
-        const combined = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-        return {
-          command,
-          exit_code: result.status ?? null,
-          tail: combined.slice(-500),
-        };
-      } catch (error) {
-        return { command, exit_code: null, tail: String(error?.message ?? error).slice(-500) };
-      }
-    });
   }
 
   #applyZenVerdict(contract, resultRef, verdict, opts = {}) {
@@ -2880,6 +3682,7 @@ export class SteamrollerController {
 
   async reviewCandidate(milestoneId = null) {
     this.#idle();
+    if (this.#ledger.integrated) return this.#reviewIntegrated();
     let targetId = milestoneId;
     if (targetId === null) {
       const state = this.state;
@@ -2904,6 +3707,26 @@ export class SteamrollerController {
     const liveTreeDigest = targetMilestone
       ? computeDeliveredTreeDigest(targetMilestone.bounded_scope ?? [], { cwd: coverageCwd })
       : null;
+    const pending = this.#ledger.pending_review;
+    const direct = this.#ledger.directSession(targetId);
+    if (this.#ledger.execution_policy) {
+      const candidate = (Object.hasOwn(this.#ledger.evidence, targetId)
+      ? this.#ledger.evidence[targetId]?.candidates?.at(-1)
+      : null) ?? null;
+      if (!pending || pending.milestone_id !== targetId || pending.result_ref !== candidate?.result_ref) {
+        throw new InvalidTransitionError("No persisted candidate awaiting Zen review");
+      }
+      if (this.#ledger.directHaloPolicy(targetId, candidate) !== null) {
+        this.#checkDirectWorkspace(targetMilestone, direct.baseline);
+      }
+      if (pending.requireHalo && !this.#ledger.isHaloReviewFresh(targetId, {
+        candidate_id_or_run_id: candidate.candidate_artifact_ref,
+        reviewed_diff_digest: liveTreeDigest,
+        evidence_basis: candidate.verification_evidence,
+      }).fresh) {
+        throw new StaleVerdictError("Pending review lacks fresh Halo ACCEPT");
+      }
+    }
 
     let opened;
     try {
@@ -2938,7 +3761,7 @@ export class SteamrollerController {
               : {}),
         })
       );
-      const verdict = deepClone(
+      const verdict = zenReceipt(
         await this.#step(
           {
             tool: "zen_review",
@@ -2949,13 +3772,14 @@ export class SteamrollerController {
               gate_only_retry: true,
             },
           },
-          () => zenFn(request)
-        )
+          () => invokeReview(zenFn, request, this.#runnerOptions)
+        ), Error, Error, {}, this.#runnerOptions
       );
       const postZenTreeDigest = computeDeliveredTreeDigest(
         opened.contract.bounded_scope ?? [],
         { cwd: coverageCwd }
       );
+      if (direct?.result_ref === opened.result_ref) this.#checkDirectWorkspace(opened.contract, direct.baseline);
       this.#applyZenVerdict(opened.contract, opened.result_ref, verdict, {
         candidateTreeDigest: opened.candidate_record?.delivered_tree_digest ?? null,
         expectedTreeDigest: postZenTreeDigest,
@@ -2997,6 +3821,9 @@ export class SteamrollerController {
     }
     const milestoneId = this.state.current_milestone;
     if (milestoneId === null) throw new Error("No interrupted invocation");
+    // A matching failed child ends its invocation in the same transition.
+    // Never charge a still-active invocation from historical rows: even a
+    // later timestamp and identical result_ref can belong to a prior session.
     this.#ledger.recordBlockedOrFailure({ milestoneId, status: "INVOCATION_FAILURE", evidence });
     this.#saveLedger();
   }
@@ -3027,7 +3854,7 @@ export class SteamrollerController {
 
   declareGlobalCompletion() {
     this.#idle();
-    return this.#ledger.declareGlobalCompletion();
+    return this.#ledger.declareGlobalCompletion({ cwd: this.#workspace() });
   }
 }
 

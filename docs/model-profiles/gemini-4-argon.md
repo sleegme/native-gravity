@@ -5,11 +5,13 @@
 
 > **Catalog status (#250):** Plain `gemini-4-argon-*` slugs are no longer exposed by `agy models` (AGY 1.5.23). Active NTG 2.2.0 routing maps Steamroller fallback (`gemini-4-carbon-medium`), Piledriver (`gemini-4-carbon-high`), Zen quota fallback (`gemini-4-carbon-high`), and Navi legacy fallback (`gemini-4-carbon-medium`) to **Gemini 4 Carbon**. The routing table and cost notes below are preserved as historical baseline evidence.
 
-`agy models` exposes `gemini-4-argon-low`, `gemini-4-argon-medium`,
+In the AGY 1.3.6 record, `agy models` exposed `gemini-4-argon-low`, `gemini-4-argon-medium`,
 and `gemini-4-argon-high`. The retired `gemini-3.1-pro-*` IDs are absent.
 Availability does not prove that a native tier selects any of these models.
 
-| Role | Selection (NTG 2.0) | Effort rationale |
+For new assignments see the [organization chart](../architecture.md). This table records a retired policy, not current defaults.
+
+| Historical role (retired policy) | Selection (NTG 2.0) | Effort rationale |
 |---|---|---|
 | Steamroller | `Carbon (Medium)` -> `gemini-4-argon-medium` (excludes `gemini-pro-orchestrator-g1-pro`) | Medium for interactive supervision and kernel orchestration |
 | Piledriver | `gemini-4-argon-high` | High for bounded architecture, milestone graphs, and difficult decisions |
@@ -24,8 +26,7 @@ Availability does not prove that a native tier selects any of these models.
 
 `ROLE_POLICY_TABLE` owns runner and Zen exact model selection, resolving
 against the installed catalog and failing closed on missing or ambiguous
-models. Piledriver, Steamroller and Zen keep `model: inherit` frontmatter
-because their invocation supplies the policy-resolved slug.
+models. Official subagent definitions omit `model` so the per-call selection takes effect. Native runner launches select the slug explicitly.
 
 ## Native model limitation and NTG 2.0 Excavator retirement
 
@@ -38,13 +39,9 @@ In 1.x, a throwaway copy of Excavator with `model: gemini-4-argon-high` failed
 registration and `scripts/excavator-agy.mjs` was temporarily used as a headless
 Argon High bridge. In **NTG 2.0**, Excavator (`agents/excavator.md`,
 `scripts/excavator-agy.mjs`, and `hooks/excavator-shell-guard.py`) has been
-**completely retired** and replaced by **Bulldozer** (`gemini-4-hydrogen-xhigh`,
-with guarded general `run_command` access) alongside **Instinct**
-(`claude-sonnet-5-5-high` / escalated `claude-opus-5-5-high`). Ordinary
-implementation stays with Bobcat (`gemini-4-hydrogen-medium`), and architectural
-questions continue to escalate as `NEEDS_DEEP` through Steamroller.
+**completely retired**. Bobcat implements and repairs new assignments. The controller can request read-only diagnosis from Instinct or planning advice from Piledriver.
 
-## Cost guidance
+## Historical cost guidance
 
 Argon costs **$2/M input tokens and $10/M output tokens** through 2026-11-30.
 From **2026-12-01**, the scheduled prices are **$4/M input and $20/M output**.
@@ -53,7 +50,7 @@ Current rates come from [#74](https://github.com/sleegme/native-gravity/issues/7
 the scheduled change was supplied by the owner on 2026-10-16. These are not
 measured AGY subscription charges.
 
-Keep simple and frequent tasks on Flash. Use Medium for constrained
+The historical recommendation was Flash for frequent tasks, Medium for constrained
 supervision, and High for difficult planning or independent verification.
 Keep prompts bounded and reuse stable cached context where supported.
 The **1M-output headroom is only for long-horizon tasks** that actually need

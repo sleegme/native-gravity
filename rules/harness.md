@@ -108,6 +108,12 @@ indirectly. Role and marker-scoped guards (`NTG_ACTIVE_ROLE`, `NTG_ZEN_VERIFY=1`
 behavioral backstops for reproduced failure modes, not complete sandboxes;
 honoring role boundaries does not depend on the guard failing to stop you.
 
+Read-only Bobcat, Halo, Piledriver and Instinct can use `run_command` for bounded searches (`ls`, `rg --files`, grep and allowlisted Git inspection), not tests or writes. `no_shell` and report recovery cannot run commands. A user-selected implementation assignment uses full Bobcat instead.
+
+Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. Only interactive work inside a new direct session uses these calls. Set `NTG_SUBAGENTS` before starting AGY to a comma-separated list to opt in only individually checked roles, or set it to an empty string to opt out and keep `agy --print` routing. Explicit `google-ai-studio` routing stays on Studio; `auto` may route to `agy --print` (or Studio) instead of official children. If an official call is unavailable or fails, NTG reports an actionable error and never falls back to `agy --print`; unattended runs, Zen, Instinct and Navi keep their existing execution paths. Hook registration identifies roles; an unknown child is not treated as an NTG role and cannot supply a verified review. A Stop receipt and the child transcript are local evidence, not protection against a same-user rewrite.
+
+For NTG-launched roles, `hooks.json` sends every PreToolUse call to `hooks/shell-safety-guard.py`. Its role and Bobcat access lists deny unlisted and unknown tools, including `run_workflow` and `swarm`. Agent `tools:` metadata does not constrain `agy -p`. The owner’s unscoped conversation keeps its tools: `run_workflow` is not checked for protected files such as `.ntg/ledger.json`. The permission hooks return a denial on internal exceptions. If a user or workspace hook crashes, times out or cannot start (for example, missing `python3`), AGY can still execute the tool.
+
 ## The BLOCKED gate
 
 A task may honestly stop as BLOCKED only when all four conditions hold:
@@ -142,6 +148,15 @@ to the exact artifact and plan state being completed.
 
 - Launching a reviewer is not a completed review; only the returned,
   inspected verdict is evidence.
+- A Halo receipt whose child `status` is a failure (`BLOCKED`,
+  `NEEDS_INSPECTION`, `NEEDS_DEEP`, `REROUTE_REQUIRED`, `FAILED`, `ERROR`,
+  `COMPLETED`, `INVALID_WORKER_RESULT`, `NO-GO`, a cancellation, or
+  `PLANNING_*`) is a failed review even when `verdict` is `ACCEPT` and every
+  binding matches. Native `agy --print`, supplied, and official receipts all
+  follow this rule; it never authorizes Zen, acceptance, or completion.
+- A scope entry ending in `/` that resolves to a non-directory (file, link,
+  FIFO, socket) is unreadable, not an approved deletion. It invalidates the
+  review/final gate rather than preserving an earlier deletion digest.
 - A verdict can authorize readiness or completion only against the complete
   governing acceptance contract, not a reduced or derived checklist.
 - A parent-authored summary may supplement but never becomes the sole
@@ -156,13 +171,12 @@ they do not force review on tasks whose contract does not require it.
 
 ## Completion ownership
 
-Worker statuses — `READY`, `BLOCKED` — are local
-signals to the delegating parent after the worker's own verification. Strix
-Halo `ACCEPT` is implementation-local. Bulldozer `DONE` is a pre-review
-candidate. None of these is milestone verification or project completion.
+See the [execution paths](../docs/architecture.md). For clear, bounded work without an existing ledger or a separate review or execution request, edit and test in this conversation. There is no ledger, independent verdict or automatic resume. Clarify uncertain scope and get permission for destructive actions. For reviewed work, approve a plan, initialize the ledger, use `begin` before edits and `submit` afterward. Halo is required only for risky or explicitly escalated submissions.
 
-Milestone verification requires an observed, current, candidate-matching Zen
-`GO`. Only Steamroller writes authoritative ledger state and only Steamroller
+Worker reports are candidates. A fresh Halo ACCEPT closes Track L unless escalated, but does not complete durable work. Unattended M requires Halo on every milestone. The controller orders work through `LedgerKernel`, runs deterministic checks, requests Halo, records results and resumes. Zen never edits. It judges the finished result once against all criteria. A fresh GO must match the plan version and current file fingerprints. Early mistakes may surface later. A fixable rejection sends the affected work back for repair and fresh checks, required Halo and a new final review.
+
+New durable ledgers record `bobcat-final-gate-v1` in `execution_policy`. Unmarked ledgers keep their old roles (Bulldozer, Jaguar and Puma) and per-milestone Zen procedure. Do not migrate them on resume.
+Only the controller through LedgerKernel writes authoritative ledger state and only Steamroller
 may declare global project completion, and only after directly observing the
 evidence rather than receiving a claim. Ledger state, not conversation, is
 authoritative.

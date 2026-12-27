@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { isDelegationAllowed } from "../src/core/studio-tool-adapter.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
@@ -58,9 +59,11 @@ test("governing contracts enforce capability vs authority decoupling and cross-c
   const canonical = readDoc("docs/specs/ntg-2.0-architecture-contract.md");
   const orchestration = readDoc("rules/orchestration.md");
 
+  assert.equal(isDelegationAllowed("steamroller", "strix-halo"), true);
+  assert.equal(isDelegationAllowed("bulldozer", "strix-halo"), true);
+  assert.equal(isDelegationAllowed("bobcat", "strix-halo"), false);
   for (const doc of [canonical, orchestration]) {
     assert.match(doc, /capability.*authority|decoupl/i);
-    assert.match(doc, /steamroller.*bulldozer.*bobcat/i);
     assert.match(doc, /reviewed_diff_digest/);
     assert.match(doc, /acceptance_criteria_digest/);
     assert.match(doc, /plan_version/);

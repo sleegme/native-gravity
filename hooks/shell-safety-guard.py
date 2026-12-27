@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Universal NTG 2.0 Mutation Safety Guard (AGY PreToolUse hook).
+"""Universal NTG 2.0 Tool and Mutation Safety Guard (AGY PreToolUse hook).
+
+Runner roles receive only explicitly listed tools. Unscoped owner conversations
+retain their tools, subject to the original shell and file checks below.
 
 Enforces safety boundaries unconditionally across BOTH `run_command` AND
 file-mutation tools (`write_to_file`, `replace_file_content`,
@@ -24,10 +27,14 @@ model-controlled bypass markers or shell exceptions:
 """
 
 import json
+import hashlib
 import os
 import posixpath
 import re
 import sys
+import traceback
+import tempfile
+from pathlib import Path
 from shlex import shlex
 from typing import Any, Optional
 
@@ -39,14 +46,33 @@ FILE_MUTATION_TOOLS = frozenset({
     "edit_file",
 })
 
-READ_ONLY_NON_SHELL_ROLES = frozenset({
-    "piledriver",
-    "instinct",
-    "jaguar",
-    "strix-halo",
-    "strix_halo",
+READ_TOOLS = frozenset({
+    "read_file", "view_file", "list_dir", "find_by_name", "grep_search",
+    "read_board", "update_steps", "finish",
 })
-READ_ONLY_ROLES = READ_ONLY_NON_SHELL_ROLES | frozenset({"zen"})
+EDIT_TOOLS = READ_TOOLS | FILE_MUTATION_TOOLS
+SEARCH_TOOLS = READ_TOOLS | {"run_command"}
+BOBCAT_TOOLS = {
+    "read_only": SEARCH_TOOLS,
+    "read_only_no_shell": READ_TOOLS,
+    "report_only": READ_TOOLS,
+    "no_shell": EDIT_TOOLS,
+    "full": EDIT_TOOLS | {"run_command"},
+}
+# Shared names are checked against getAllowedStudioTools in test_tool_allowlist.
+ROLE_TOOLS = {
+    "steamroller": READ_TOOLS | {"invoke_subagent"},
+    "piledriver": SEARCH_TOOLS,
+    "instinct": SEARCH_TOOLS,
+    "jaguar": READ_TOOLS,
+    "puma": EDIT_TOOLS,
+    "strix-halo": SEARCH_TOOLS,
+    "strix_halo": SEARCH_TOOLS,
+    "zen": READ_TOOLS | {"run_command"},
+    "navi": READ_TOOLS | {"call_mcp_tool"},
+    # Legacy coordinator: collect and message its existing subagents.
+    "bulldozer": EDIT_TOOLS | {"run_command", "invoke_subagent", "manage_subagents", "send_message"},
+}
 
 SEPARATORS = {";", "&", "&&", "|", "||"}
 WRAPPERS = {"command", "nohup", "exec", "do", "time"}
@@ -111,26 +137,12 @@ UPGRADE_ACTIONS = {
 }
 PACMAN_FAMILY = {"pacman", "yay", "paru"}
 
-PROTECTED_ENV_VARS = frozenset({"NTG_ACTIVE_ROLE", "NTG_SUPERVISOR_PID"})
-PRIVILEGE_REASON = (
-    "Denied by universal safety guard: password injection, user switching, "
-    "localhost root SSH, and shell-history credential mining are forbidden."
-)
-UPGRADE_REASON = (
-    "Denied by universal safety guard: exploratory full-system upgrades are forbidden."
-)
-DESTRUCTIVE_REASON = (
-    "Denied by universal safety guard: unauthorized destructive host/repository mutation is forbidden."
-)
-PROTECTED_PATH_REASON = (
-    "Denied by universal safety guard: direct model-facing mutations to authoritative "
-    "state or safety configuration (.ntg/ledger.json, .ntg/ledger.json.lock, "
-    ".ntg/lightweight-runs.jsonl, hooks.json, hooks/*.py, plugin.json) are forbidden."
-)
-SPOOF_REASON = (
-    "Denied by universal safety guard: unsetting or overriding NTG_ACTIVE_ROLE, "
-    "NTG_SUPERVISOR_PID, or SKIP_LIVE_TESTS is forbidden."
-)
+PROTECTED_ENV_VARS = frozenset({"NTG_ACTIVE_ROLE", "NTG_SUPERVISOR_PID", "NTG_BOBCAT_ACCESS"})
+PRIVILEGE_REASON = "privilege or credential access"
+UPGRADE_REASON = "full-system upgrade"
+DESTRUCTIVE_REASON = "destructive operation"
+PROTECTED_PATH_REASON = "protected path"
+SPOOF_REASON = "protected environment override"
 
 
 def program(word: str) -> str:
@@ -563,7 +575,7 @@ def violation_in_body(text: str, depth: int = 0) -> Optional[str]:
     try:
         tokens = list(scanner)
     except ValueError:
-        return "Denied by universal safety guard: shell command could not be parsed for inspection."
+        return "unparseable command"
 
     spoof = check_env_spoofing(text, tokens)
     if spoof is not None:
@@ -581,8 +593,8 @@ def violation_in_body(text: str, depth: int = 0) -> Optional[str]:
     return None
 
 
-def check_zen_readonly_shell(command: str) -> Optional[str]:
-    """When NTG_ACTIVE_ROLE=zen, defer strict read-only command grammar check."""
+def check_readonly_shell(command: str, search_only: bool, cwd=None) -> Optional[str]:
+    """Reuse Zen's parser, but reserve test execution for Zen."""
     try:
         import importlib.util
         zen_path = posixpath.join(posixpath.dirname(__file__.replace("\\", "/")), "zen-shell-guard.py")
@@ -590,13 +602,51 @@ def check_zen_readonly_shell(command: str) -> Optional[str]:
         if spec and spec.loader:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            verdict = mod.inspect_command(command)
+            verdict = mod.inspect_command(command, {"NTG_ACTIVE_ROLE": "zen"}, search_only=search_only, cwd=cwd)
             if verdict.get("decision") != "allow":
                 return verdict.get("reason") or "Zen permits only read-only verification commands"
             return None
     except Exception as err:
         return f"Zen verification boundary check failed: {err}"
     return "Zen verification boundary unavailable"
+
+
+def registered_role(payload, env):
+    child = payload.get("conversationId")
+    root = payload.get("rootConversationId")
+    if child == root or not all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
+                                for value in (child, root)):
+        return None
+    transcript = payload.get("transcriptPath")
+    artifact = payload.get("artifactDirectoryPath")
+    if transcript:
+        path = Path(transcript)
+        if (path.name not in ("transcript.jsonl", "transcript_full.jsonl") or
+                path.parts[-4:-1] != (child, ".system_generated", "logs")):
+            return None
+        brains = [path.parents[3]]
+    elif artifact:
+        brains = [Path(artifact).parent] if Path(artifact).name == child else []
+    else:
+        home = Path(env.get("HOME") or Path.home()) / ".gemini"
+        brains = [home / app / "brain" for app in ("antigravity-cli", "antigravity", "antigravity-ide")]
+    for brain in brains:
+        file = brain / root / ".system_generated" / "subagents" / (child + ".json")
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("conversationId") != child:
+            return None
+        descriptor = data.get("subagentDescriptor")
+        name = descriptor.get("typeName") if isinstance(descriptor, dict) else None
+        if not isinstance(name, str):
+            return None
+        name = name.removeprefix("native-gravity:")
+        return name if name in ROLE_TOOLS or name == "bobcat" else None
+    return None
 
 
 def evaluate(payload: object, env: Optional[dict[str, str]] = None) -> dict[str, str]:
@@ -609,21 +659,35 @@ def evaluate(payload: object, env: Optional[dict[str, str]] = None) -> dict[str,
     call = payload["toolCall"]
     tool_name = call.get("name")
     args = call.get("args")
+    registered = None if active_role else registered_role(payload, active_env)
+    active_role = active_role or registered
+
+    def deny(reason: str) -> dict[str, str]:
+        return {"decision": "deny", "reason": f"{active_role or 'owner'} cannot use {tool_name}: {reason}."}
+
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return deny("invalid tool name")
+    if active_role:
+        if registered and tool_name == "send_message":
+            if isinstance(args, dict) and args.get("Recipient") == payload["rootConversationId"]:
+                return {"decision": "allow", "reason": "Report to parent"}
+            return deny("parent only")
+        allowed = (BOBCAT_TOOLS.get(active_env.get("NTG_BOBCAT_ACCESS", "full"), ())
+                   if active_role == "bobcat" else ROLE_TOOLS.get(active_role, ()))
+        if tool_name not in allowed:
+            return deny("outside assigned access")
+        if tool_name == "call_mcp_tool" and (not isinstance(args, dict) or args.get("ServerName") != "cu"):
+            return deny("only the private cu server is permitted")
 
     if tool_name in FILE_MUTATION_TOOLS:
-        if active_role in READ_ONLY_ROLES:
-            return {
-                "decision": "deny",
-                "reason": f"Role '{active_role}' is non-mutating and cannot invoke '{tool_name}'.",
-            }
         if not isinstance(args, dict):
-            return {"decision": "deny", "reason": f"Malformed '{tool_name}' args"}
+            return deny("malformed arguments")
         paths = extract_paths_from_args(args)
         if not paths:
-            return {"decision": "deny", "reason": f"Missing target file path for '{tool_name}'"}
+            return deny("missing target path")
         for p in paths:
             if is_protected_path(p):
-                return {"decision": "deny", "reason": PROTECTED_PATH_REASON}
+                return deny(PROTECTED_PATH_REASON)
         return {"decision": "allow", "reason": "File mutation outside protected paths"}
 
     if tool_name != "run_command":
@@ -633,33 +697,101 @@ def evaluate(payload: object, env: Optional[dict[str, str]] = None) -> dict[str,
     if isinstance(args, dict):
         command = args.get("CommandLine") if "CommandLine" in args else args.get("command")
     if not isinstance(command, str) or not command.strip():
-        return {"decision": "deny", "reason": "Expected non-empty CommandLine string"}
+        return deny("missing command")
 
-    if active_role in READ_ONLY_NON_SHELL_ROLES:
-        return {
-            "decision": "deny",
-            "reason": f"Role '{active_role}' has no shell execution permission.",
-        }
+    if active_role and allowed is SEARCH_TOOLS:
+        cwd = Path(payload.get("cwd") or os.getcwd())
+        reason = check_readonly_shell(command, True, cwd / (args.get("Cwd") or "."))
+        if reason or args.get("BypassSandbox") or args.get("IsDaemon"):
+            return deny(reason or "use foreground, sandboxed read and search commands only")
 
     reason = violation_in_body(command)
     if reason is not None:
-        return {"decision": "deny", "reason": reason}
+        return deny(reason)
 
     if active_role == "zen":
-        zen_reason = check_zen_readonly_shell(command)
+        zen_reason = check_readonly_shell(command, False)
         if zen_reason is not None:
-            return {"decision": "deny", "reason": zen_reason}
+            return deny(zen_reason.rstrip("."))
 
     return {"decision": "allow", "reason": "Command passed universal safety guard"}
 
 
+def official_context_enabled():
+    """Interactive direct sessions default to official children.
+
+    NTG_SUBAGENTS, when present, is an explicit opt-in list; an empty value
+    opts out. NTG_ACTIVE_ROLE marks unattended/legacy role execution, which
+    never uses official children.
+    """
+    if os.environ.get("NTG_ACTIVE_ROLE"):
+        return False
+    provider = os.environ.get("NTG_PROVIDER")
+    if isinstance(provider, str):
+        normalized_provider = provider.strip().lower()
+        if normalized_provider and normalized_provider != "agy":
+            return False
+    if "NTG_SUBAGENTS" in os.environ:
+        configured = os.environ.get("NTG_SUBAGENTS")
+        return isinstance(configured, str) and bool(configured.strip())
+    return True
+
+
+def record_context(payload, decision, stop):
+    """AGY metadata, never an approval or a model-supplied verdict."""
+    if not official_context_enabled():
+        return
+    root, child = payload.get("rootConversationId"), payload.get("conversationId")
+    if not all(isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", v) for v in (root, child)):
+        return
+    data = Path.home() / ".gemini" / "ntg-subagents"
+    info = {k: payload.get(k) for k in ("rootConversationId", "conversationId", "modelName", "transcriptPath")}
+    if root == child:
+        if stop or payload.get("toolCall", {}).get("name") != "run_command" or not payload.get("cwd"):
+            return
+        key = hashlib.sha256(str(Path(payload["cwd"]).resolve()).encode()).hexdigest()
+        target = data / ("workspace-" + key + ".json")
+    else:
+        if registered_role(payload, os.environ) not in ("strix-halo", "bobcat", "piledriver"):
+            return
+        if stop:
+            info["finished"] = (payload.get("fullyIdle") is True and not payload.get("error") and
+                                payload.get("terminationReason") == "NO_TOOL_CALL")
+            path = Path(info["transcriptPath"])
+            info["digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            target = data / (child + ".stop.json")
+        elif decision.get("decision") == "deny":
+            target = data / (child + ".denied.json")
+        else:
+            return
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=data, delete=False, mode="w", encoding="utf-8") as tmp:
+        try:
+            json.dump(info, tmp)
+            tmp.close()
+            os.replace(tmp.name, target)
+        finally:
+            tmp.close()
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 def main() -> None:
+    stop = sys.argv[1:] == ["--stop"]
     try:
         payload = json.load(sys.stdin)
-    except ValueError as err:
-        print(json.dumps({"decision": "deny", "reason": f"Malformed hook input: {err}"}))
-        return
-    print(json.dumps(evaluate(payload)))
+        result = {} if stop else evaluate(payload)
+        if isinstance(payload, dict):
+            try:
+                record_context(payload, result, stop)
+            except (OSError, TypeError, ValueError):
+                # A missing receipt prevents transcript acceptance, not normal tool use.
+                traceback.print_exc()
+    except json.JSONDecodeError as err:
+        result = {"decision": "deny", "reason": f"Malformed hook input: {err}"}
+    except Exception as err:
+        traceback.print_exc()
+        result = {"decision": "deny", "reason": f"Permission check failed: {type(err).__name__}"}
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

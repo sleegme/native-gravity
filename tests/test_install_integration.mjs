@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createStubAgyScript } from './fixtures/agy-install-stub.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -20,54 +21,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 const LIVE_HOME = homedir();
 const LIVE_GEMINI = join(LIVE_HOME, '.gemini');
-
-function createStubAgyScript() {
-  return `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
-import process from 'node:process';
-
-const logFile = process.env.STUB_AGY_LOG_FILE;
-if (logFile) {
-  appendFileSync(
-    logFile,
-    JSON.stringify({
-      argv: process.argv.slice(2),
-      env_home: process.env.HOME,
-      timestamp: Date.now(),
-    }) + '\\n'
-  );
-}
-
-const args = process.argv.slice(2);
-const first = args[0];
-
-if (first === '--version') {
-  const ver = process.env.STUB_AGY_VERSION || '1.3.0';
-  process.stdout.write(ver + '\\n');
-  process.exit(0);
-}
-
-if (first === 'plugin') {
-  const sub = args[1];
-  if (sub === 'uninstall') {
-    process.stdout.write('Uninstalled native-gravity\\n');
-    process.exit(0);
-  }
-  if (sub === 'install') {
-    process.stdout.write('Installed plugin\\n');
-    process.exit(0);
-  }
-  if (sub === 'list') {
-    const listOut = JSON.stringify([{ name: 'native-gravity', enabled: true }]);
-    process.stdout.write(listOut + '\\n');
-    process.exit(0);
-  }
-}
-
-process.stderr.write('Unknown stub agy command: ' + args.join(' ') + '\\n');
-process.exit(1);
-`;
-}
 
 test('offline integration test: npm pack -> npm install into prefix -> run .bin/native-gravity -> verify stub agy -> rerun upgrade', () => {
   const tempPackDir = mkdtempSync(join(tmpdir(), 'ntg-int-pack-'));
@@ -151,13 +104,13 @@ test('offline integration test: npm pack -> npm install into prefix -> run .bin/
 
     // Verify stub agy calls:
     // 1) --version
-    // 2) plugin uninstall native-gravity
+    // 2) plugin list --json (absent; skip uninstall)
     // 3) plugin install <installedPkgRoot> (asserts plugin.json and package.json exist inside installedPkgRoot)
     // 4) plugin list --json (verification of plugin enabled status)
     const firstCalls = readAgyInvocations();
     assert.equal(firstCalls.length, 4, `expected 4 stub agy calls on first install, got ${firstCalls.length}`);
     assert.deepEqual(firstCalls[0].argv, ['--version']);
-    assert.deepEqual(firstCalls[1].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.deepEqual(firstCalls[1].argv, ['plugin', 'list', '--json']);
     assert.equal(firstCalls[2].argv[0], 'plugin');
     assert.equal(firstCalls[2].argv[1], 'install');
     const installedPkgRoot = firstCalls[2].argv[2];
@@ -179,13 +132,14 @@ test('offline integration test: npm pack -> npm install into prefix -> run .bin/
     assert.equal(secondRun.status, 0, `second run of .bin/native-gravity failed: ${secondRun.stderr}`);
 
     const allCalls = readAgyInvocations();
-    assert.equal(allCalls.length, 8, `expected 8 total stub agy calls after upgrade re-run, got ${allCalls.length}`);
+    assert.equal(allCalls.length, 9, `expected 9 total stub agy calls after upgrade re-run, got ${allCalls.length}`);
     assert.deepEqual(allCalls[4].argv, ['--version']);
-    assert.deepEqual(allCalls[5].argv, ['plugin', 'uninstall', 'native-gravity']);
-    assert.equal(allCalls[6].argv[0], 'plugin');
-    assert.equal(allCalls[6].argv[1], 'install');
-    assert.equal(allCalls[6].argv[2], installedPkgRoot);
-    assert.deepEqual(allCalls[7].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(allCalls[5].argv, ['plugin', 'list', '--json']);
+    assert.deepEqual(allCalls[6].argv, ['plugin', 'uninstall', 'native-gravity']);
+    assert.equal(allCalls[7].argv[0], 'plugin');
+    assert.equal(allCalls[7].argv[1], 'install');
+    assert.equal(allCalls[7].argv[2], installedPkgRoot);
+    assert.deepEqual(allCalls[8].argv, ['plugin', 'list', '--json']);
   } finally {
     rmSync(tempPackDir, { recursive: true, force: true });
     rmSync(tempPrefix, { recursive: true, force: true });

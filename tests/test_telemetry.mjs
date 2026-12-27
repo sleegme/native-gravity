@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MinimalSpine } from '../scripts/spine.mjs';
+import { legacyLedger } from './fixtures/legacy-ledger.mjs';
 import {
   isSecretEnvName,
   projectFailureTelemetry,
@@ -49,9 +50,9 @@ function fixture(t, { bulldozer, zen, piledriver, invokeSpecialist, initialPlan 
   });
   const ledgerPath = join(dir, 'ledger.json');
   const packets = [];
+  legacyLedger(initialPlan).save(ledgerPath);
   spine = new MinimalSpine({
     ledgerPath,
-    plan: initialPlan,
     invokeSpecialist,
     requireInitialPlanning: false,
     invokeRole: async (role, packet, runnerOptions = {}) => {

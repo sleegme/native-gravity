@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { redactDiagnosticValue } from "../../scripts/telemetry.mjs";
 import {
   ROLE_AUTHORITY_TABLE,
   getRoleAuthority,
+  bobcatAccess,
   isStudioSupportedRole,
   normalizeRoleName,
 } from "./model-router.mjs";
@@ -173,14 +175,14 @@ const TOOL_DECLARATION_MAP = Object.freeze({
   }),
 });
 
-function lookupRoleAuthority(role) {
+function lookupRoleAuthority(role, opts = {}) {
   const normalized = normalizeRoleName(role);
   if (!normalized || !Object.prototype.hasOwnProperty.call(ROLE_AUTHORITY_TABLE, normalized)) {
     return null;
   }
   return {
     role: normalized,
-    authority: getRoleAuthority(normalized),
+    authority: getRoleAuthority(normalized, opts),
   };
 }
 
@@ -249,24 +251,7 @@ function redactText(text, opts = {}) {
  * arbitrary JSON-compatible value.
  */
 export function redactStructuredValue(value, opts = {}, seen = new WeakSet()) {
-  if (typeof value === "string") {
-    return redactText(value, opts);
-  }
-  if (value && typeof value === "object") {
-    if (seen.has(value)) {
-      return "[circular]";
-    }
-    seen.add(value);
-    if (Array.isArray(value)) {
-      return value.map((item) => redactStructuredValue(item, opts, seen));
-    }
-    const out = {};
-    for (const [key, val] of Object.entries(value)) {
-      out[key] = redactStructuredValue(val, opts, seen);
-    }
-    return out;
-  }
-  return value;
+  return redactDiagnosticValue(value, text => redactText(text, opts), seen);
 }
 
 /**
@@ -339,8 +324,8 @@ export function isDelegationAllowed(callerRole, targetRole) {
  * Returns the ordered list of Studio tool names permitted for the given NTG role,
  * derived strictly from ROLE_AUTHORITY_TABLE. Fails closed on unknown roles.
  */
-export function getAllowedStudioTools(role) {
-  const resolved = lookupRoleAuthority(role);
+export function getAllowedStudioTools(role, opts = {}) {
+  const resolved = lookupRoleAuthority(role, opts);
   if (!resolved) {
     throw new StudioToolRoleError(role);
   }
@@ -369,11 +354,11 @@ export function getAllowedStudioTools(role) {
  * Returns true iff `toolName` is a known Studio tool permitted by ROLE_AUTHORITY_TABLE
  * for `role`. Unknown roles or unknown tools always return false (fail closed).
  */
-export function isToolAllowedForRole(role, toolName) {
+export function isToolAllowedForRole(role, toolName, opts = {}) {
   if (typeof toolName !== "string" || !STUDIO_TOOL_NAMES.includes(toolName)) {
     return false;
   }
-  const resolved = lookupRoleAuthority(role);
+  const resolved = lookupRoleAuthority(role, opts);
   if (!resolved) {
     return false;
   }
@@ -432,8 +417,8 @@ function buildInvokeSubagentDeclaration(allowedTargets) {
  * Returns role-filtered Gemini REST `functionDeclarations` derived strictly from
  * ROLE_AUTHORITY_TABLE. Fails closed on unknown roles.
  */
-export function getRoleFunctionDeclarations(role) {
-  const allowedTools = getAllowedStudioTools(role);
+export function getRoleFunctionDeclarations(role, opts = {}) {
+  const allowedTools = getAllowedStudioTools(role, opts);
   return Object.freeze(
     allowedTools.map((name) => {
       if (name === "invoke_subagent") {
@@ -447,10 +432,10 @@ export function getRoleFunctionDeclarations(role) {
 /**
  * Returns the Gemini REST `tools` array (`[{ functionDeclarations }]`) for `role`.
  */
-export function getGeminiToolsForRole(role) {
+export function getGeminiToolsForRole(role, opts = {}) {
   return Object.freeze([
     Object.freeze({
-      functionDeclarations: getRoleFunctionDeclarations(role),
+      functionDeclarations: getRoleFunctionDeclarations(role, opts),
     }),
   ]);
 }
@@ -462,6 +447,7 @@ function buildSanitizedChildEnv(normalizedRole, opts = {}) {
     delete childEnv[keyVar];
   }
   childEnv.NTG_ACTIVE_ROLE = normalizedRole;
+  childEnv.NTG_BOBCAT_ACCESS = bobcatAccess(opts.bobcatAccess);
   return childEnv;
 }
 
@@ -1439,7 +1425,7 @@ function execRunCommand(normalizedRole, args, cwd, opts) {
   const guardResult = runPreToolGuards(
     normalizedRole,
     "run_command",
-    { CommandLine: command },
+    { CommandLine: command, Cwd: path.resolve(cwd || process.cwd()) },
     opts
   );
   if (!guardResult.allowed) {
@@ -1817,7 +1803,7 @@ export async function executeStudioToolCall(role, functionCall, opts = {}) {
     );
   }
 
-  if (!isToolAllowedForRole(normalizedRole, rawToolName)) {
+  if (!isToolAllowedForRole(normalizedRole, rawToolName, opts)) {
     return redactStructuredValue(
       {
         ok: false,

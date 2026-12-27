@@ -17,14 +17,29 @@ denies the call. Selective minimal intervention occurs only when observed
 outputs/telemetry confirm a non-progressing identical loop.
 """
 
+import errno
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    import msvcrt
+
+    def try_lock(lock) -> None:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+else:
+    def try_lock(lock) -> None:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 SUPERVISOR_MARKER = "NTG_SUPERVISOR_PID"
 ACTIVE_ROLE_ENV = "NTG_ACTIVE_ROLE"
@@ -139,10 +154,14 @@ def compute_workspace_fingerprint(cwd: Path) -> Optional[str]:
 
 
 def save_session_state(state_path: Path, state: dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    os.replace(tmp, state_path)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_path.parent,
+                                      prefix=state_path.name + ".", suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            json.dump(state, tmp)
+        os.replace(tmp.name, state_path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def append_telemetry(log_path: Path, record: dict[str, Any]) -> None:
@@ -334,16 +353,12 @@ def _record_post_tool_use(
     log_path: Path,
     conversation_id: str,
     active_role: Optional[str],
-    active_env: dict[str, str],
+    state_path: Path,
+    current_fingerprint: Optional[str],
 ) -> dict[str, Any]:
     tool_name, args = extract_tool_call(payload)
     signature = call_signature(tool_name, args)
-    state_path = resolve_state_path(log_path, conversation_id, env=active_env)
     state = load_session_state(state_path)
-
-    cwd_val = payload.get("cwd")
-    cwd_path = Path(cwd_val) if isinstance(cwd_val, str) and cwd_val else Path.cwd()
-    current_fingerprint = compute_workspace_fingerprint(cwd_path)
     prev_fp = state.get("last_workspace_fingerprint")
     fp_changed = (
         current_fingerprint is not None
@@ -451,18 +466,42 @@ def evaluate(
     inferred_post = post_tool_use or any(
         k in payload for k in ("toolResult", "tool_result", "toolOutput", "tool_output")
     )
-    if inferred_post:
-        return _record_post_tool_use(payload, log_path, conversation_id, active_role, active_env)
-
-    tool_name, args = extract_tool_call(payload)
-    signature = call_signature(tool_name, args)
-
     state_path = resolve_state_path(log_path, conversation_id, env=active_env)
-    state = load_session_state(state_path)
-
-    cwd_val = payload.get("cwd") if isinstance(payload, dict) else None
+    cwd_val = payload.get("cwd")
     cwd_path = Path(cwd_val) if isinstance(cwd_val, str) and cwd_val else Path.cwd()
     current_fingerprint = compute_workspace_fingerprint(cwd_path)
+    # Lock a stable inode, not the state file that is atomically replaced.
+    # Keep both slow git probes outside the critical section.
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.with_suffix(".lock").open("ab") as lock:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                try_lock(lock)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print("Telemetry state lock timeout; observation skipped", file=sys.stderr)
+                    return {} if inferred_post else {"decision": "allow", "reason": "Telemetry lock timeout"}
+                time.sleep(min(0.01, remaining))
+        record = _record_post_tool_use if inferred_post else _record_pre_tool_use
+        return record(payload, log_path, conversation_id, active_role, state_path, current_fingerprint)
+
+
+def _record_pre_tool_use(
+    payload: dict[str, Any],
+    log_path: Path,
+    conversation_id: str,
+    active_role: Optional[str],
+    state_path: Path,
+    current_fingerprint: Optional[str],
+) -> dict[str, Any]:
+    tool_name, args = extract_tool_call(payload)
+    signature = call_signature(tool_name, args)
+    state = load_session_state(state_path)
 
     state["total_calls"] = int(state.get("total_calls", 0)) + 1
     same_as_last = state.get("last_signature") == signature

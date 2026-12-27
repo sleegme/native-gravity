@@ -7,15 +7,28 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "hooks" / "shell-safety-guard.py"
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def setUpModule():
+    global workspace
+    workspace = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(workspace.cleanup)
+    subprocess.run(["git", "init", "-q"], cwd=workspace.name, check=True,
+                   env={**os.environ, **GIT_ENV})
 
 
 def run_guard(payload, env=None):
-    merged_env = dict(os.environ)
+    merged_env = {**os.environ, **GIT_ENV}
     merged_env.pop("NTG_ACTIVE_ROLE", None)
+    merged_env.pop("NTG_BOBCAT_ACCESS", None)
+    for key in ("PAGER", "GIT_PAGER", "GIT_EXTERNAL_DIFF", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+        merged_env.pop(key, None)
     if env:
         merged_env.update(env)
     proc = subprocess.run(
@@ -36,7 +49,7 @@ def cmd_call(command):
     return {
         "toolCall": {
             "name": "run_command",
-            "args": {"CommandLine": command, "Cwd": str(ROOT), "WaitMsBeforeAsync": 5000},
+            "args": {"CommandLine": command, "Cwd": workspace.name, "WaitMsBeforeAsync": 5000},
         },
         "conversationId": "11111111-1111-1111-1111-111111111111",
     }
@@ -53,6 +66,51 @@ def file_call(tool_name, path_key, path_value):
 
 
 class UniversalSafetyGuardTests(unittest.TestCase):
+    def test_permission_hooks_deny_on_evaluation_exception(self):
+        inject = """
+import runpy, sys
+main = runpy.run_path(sys.argv[1])['main']
+def broken(payload):
+    raise RuntimeError('evaluation failed')
+main.__globals__['evaluate'] = broken
+main()
+"""
+        for guard in (GUARD, GUARD.with_name("zen-shell-guard.py")):
+            with self.subTest(guard=guard.name):
+                proc = subprocess.run([sys.executable, "-c", inject, str(guard)],
+                                      input=json.dumps(cmd_call("pwd")), text=True,
+                                      capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                result = json.loads(proc.stdout)
+                self.assertEqual(result["decision"], "deny")
+                self.assertIn("RuntimeError", result["reason"])
+                self.assertIn("Traceback", proc.stderr)
+                self.assertIn("RuntimeError", proc.stderr)
+
+    def test_bobcat_access_matrix_through_real_guard(self):
+        for access in ("full", "no_shell", "read_only", "unknown", ""):
+            env = {"NTG_ACTIVE_ROLE": "bobcat", "NTG_BOBCAT_ACCESS": access}
+            for payload, allowed in [
+                (file_call("write_to_file", "TargetFile", "src/x.js"), access in ("full", "no_shell")),
+                (file_call("replace_file_content", "TargetFile", "src/x.js"), access in ("full", "no_shell")),
+                (cmd_call("node --version"), access == "full"),
+                ({"toolCall": {"name": "invoke_subagent", "args": {"target_role": "strix-halo"}}}, False),
+            ]:
+                with self.subTest(access=access, tool=payload["toolCall"]["name"]):
+                    self.assertEqual(run_guard(payload, env)["decision"], "allow" if allowed else "deny")
+
+    def test_bobcat_access_is_protected_in_shell(self):
+        for command in ("unset NTG_BOBCAT_ACCESS", "NTG_BOBCAT_ACCESS=full node --version"):
+            self.assertEqual(run_guard(cmd_call(command), {"NTG_ACTIVE_ROLE": "bobcat"})["decision"], "deny")
+
+    def test_worker_cannot_delegate_or_modify_work_during_report_recovery(self):
+        env = {"NTG_ACTIVE_ROLE": "bobcat"}
+        halo = {"toolCall": {"name": "invoke_subagent", "args": {"target_role": "strix-halo"}}}
+        self.assertEqual(run_guard(halo, env)["decision"], "deny")
+        env["NTG_BOBCAT_ACCESS"] = "read_only"
+        for call in [cmd_call("npm test"), file_call("write_file", "Path", "src/x.js")]:
+            self.assertEqual(run_guard(call, env)["decision"], "deny")
+
     def test_allows_ordinary_bulldozer_and_bobcat_commands_and_source_edits(self):
         for role in ("", "bulldozer", "bobcat"):
             env = {"NTG_ACTIVE_ROLE": role} if role else {}
@@ -142,13 +200,78 @@ class UniversalSafetyGuardTests(unittest.TestCase):
                 res = run_guard(cmd_call(command), env={"NTG_ACTIVE_ROLE": "bulldozer"})
                 self.assertEqual(res["decision"], "deny")
 
-    def test_read_only_roles_blocked_from_file_mutations_and_shell(self):
+    def test_review_search_commands_and_pipeline_boundaries(self):
+        env = {"NTG_ACTIVE_ROLE": "strix-halo", "PAGER": "", "GIT_PAGER": ""}
+        allowed = ["git diff HEAD", "git show HEAD:src/a.js", "git log --oneline -5",
+                   "git log -n 5", "git log -n5", "git log --oneline -n 3 | head -2",
+                   "git status --short", "git grep foo", "git blame src/a.js",
+                   "cat a.txt | head -5", "rg foo src | head", "ls && rg --files; wc -l a.txt"]
+        literals = [r"rg 'foo\(' src", "rg '(foo){2}$#' src"]
+        denied = ["ls >out", "ls | tee out", "ls | xargs cat", "ls\npwd", "ls\rpwd",
+                  "VAR=x ls", "ls | sed -i s/a/b/ a", "ls | sort -o out", "rg --pre tool foo",
+                  "ls && python3 x.py", "ls; /bin/cat f", "ls | sh", "cat f | node",
+                  "git log -n", "git log -n x", "git log -n-1", "git log -n 1x", "git log -n5 --output=x",
+                  "git diff --output=a", "git diff --out a", "git grep -O foo",
+                  "git grep --open-files-in-pager foo", "git diff --ext-diff",
+                  "git show --textconv", "git -c x=y diff", "git --exec-path=bin diff",
+                  'rg "$foo" src', 'rg "`pwd`" src', 'rg "\'$foo\'" src', "find .", "ls || tee x"]
+        for command in allowed + literals + denied:
+            with self.subTest(command=command):
+                expected = command in allowed or (os.name != "nt" and command in literals)
+                result = run_guard(cmd_call(command), env)
+                self.assertEqual(result["decision"], "allow" if expected else "deny", result)
+        for command in literals:
+            self.assertEqual(run_guard(cmd_call(command), {"NTG_ACTIVE_ROLE": "zen"})["decision"], "deny")
+
+    def test_git_search_pager_and_config_environment(self):
+        base = {"NTG_ACTIVE_ROLE": "piledriver", "PAGER": "", "GIT_PAGER": ""}
+        for key in ("PAGER", "GIT_PAGER"):
+            for value in ("", "cat", "cat -n", "cat ", "other-program"):
+                with self.subTest(key=key, value=value):
+                    result = run_guard(cmd_call("git status"), {**base, key: value})
+                    self.assertEqual(result["decision"], "allow" if value in ("", "cat") else "deny")
+        for key in ("GIT_EXTERNAL_DIFF", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+            with self.subTest(key=key):
+                result = run_guard(cmd_call("git status"), {**base, key: "cat"})
+                self.assertEqual(result["decision"], "deny")
+
+    def test_git_search_refuses_configured_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, **GIT_ENV}
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True, env=env)
+            call = cmd_call("git diff HEAD")
+            call["toolCall"]["args"]["Cwd"] = tmp
+            role = {"NTG_ACTIVE_ROLE": "piledriver"}
+            self.assertEqual(run_guard(call, role)["decision"], "allow")
+            # A machine-wide filter (e.g. Git LFS) must still block inspection.
+            config = str(Path(tmp) / "global.gitconfig")
+            subprocess.run(["git", "config", "--file", config, "filter.lfs.clean", "not-executed"],
+                           check=True, env=env)
+            self.assertEqual(run_guard(call, {**role, "GIT_CONFIG_GLOBAL": config})["decision"], "deny")
+            for key in ("diff.external", "diff.x.textconv", "diff.x.command", "core.fsmonitor",
+                        "core.pager", "pager.diff", "filter.x.clean"):
+                with self.subTest(key=key):
+                    subprocess.run(["git", "config", key, "not-executed"], cwd=tmp, check=True, env=env)
+                    self.assertEqual(run_guard(call, {"NTG_ACTIVE_ROLE": "piledriver"})["decision"], "deny")
+                    subprocess.run(["git", "config", "--unset", key], cwd=tmp, check=True, env=env)
+
+    def test_search_only_discovery(self):
+        for role in ("bobcat", "strix-halo", "piledriver", "instinct"):
+            env = {"NTG_ACTIVE_ROLE": role, "NTG_BOBCAT_ACCESS": "read_only"}
+            for command in ("ls -la", "git ls-files | grep -n caller", "rg --files", "rg -n caller src", "head -n 4 README.md"):
+                self.assertEqual(run_guard(cmd_call(command), env)["decision"], "allow", (role, command))
+            for command in ("node --test tests/x.mjs", "python3 -m unittest tests/test_x.py", "rg --pre helper x", "git branch name", "git diff --output=result", "ls > out", "rg x && touch y", "bash script", "git -c x=y ls-files", "ls *"):
+                self.assertEqual(run_guard(cmd_call(command), env)["decision"], "deny", (role, command))
+        for access in ("no_shell", "report_only"):
+            self.assertEqual(run_guard(cmd_call("ls"), {"NTG_ACTIVE_ROLE":"bobcat", "NTG_BOBCAT_ACCESS":access})["decision"], "deny")
+
+    def test_read_only_roles_blocked_from_file_mutations_and_non_search_shell(self):
         for role in ("strix-halo", "jaguar", "piledriver", "instinct"):
             for tool_name, key in [("write_to_file", "TargetFile"), ("write_file", "Path"), ("edit_file", "Path")]:
                 res = run_guard(file_call(tool_name, key, "src/app.mjs"), env={"NTG_ACTIVE_ROLE": role})
                 self.assertEqual(res["decision"], "deny", f"{role} must be denied {tool_name}")
             res_cmd = run_guard(cmd_call("ls -la"), env={"NTG_ACTIVE_ROLE": role})
-            self.assertEqual(res_cmd["decision"], "deny", f"{role} must be denied run_command")
+            self.assertEqual(res_cmd["decision"], "deny" if role == "jaguar" else "allow")
 
         # Zen: denied file-mutation tools and mutating shell commands; allowed read-only verification
         res_zen_file = run_guard(file_call("write_file", "Path", "src/app.mjs"), env={"NTG_ACTIVE_ROLE": "zen"})

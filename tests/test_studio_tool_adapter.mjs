@@ -37,14 +37,14 @@ function withTempWorkspace(fn) {
 test("role-filtered Gemini functionDeclarations derive strictly from ROLE_AUTHORITY_TABLE across all 10 roles", () => {
   const expectedByRole = {
     steamroller: ["read_file", "list_dir", "invoke_subagent"],
-    piledriver: ["read_file", "list_dir"],
-    "strix-halo": ["read_file", "list_dir"],
-    strix_halo: ["read_file", "list_dir"],
+    piledriver: ["read_file", "list_dir", "run_command"],
+    "strix-halo": ["read_file", "list_dir", "run_command"],
+    strix_halo: ["read_file", "list_dir", "run_command"],
     jaguar: ["read_file", "list_dir"],
-    instinct: ["read_file", "list_dir"],
+    instinct: ["read_file", "list_dir", "run_command"],
     puma: ["read_file", "list_dir", "write_file", "edit_file"],
     zen: ["read_file", "list_dir", "run_command"],
-    bobcat: ["read_file", "list_dir", "write_file", "edit_file", "run_command", "invoke_subagent"],
+    bobcat: ["read_file", "list_dir", "write_file", "edit_file", "run_command"],
     bulldozer: ["read_file", "list_dir", "write_file", "edit_file", "run_command", "invoke_subagent"],
   };
 
@@ -148,7 +148,7 @@ test("READ_ONLY and non-shell roles are denied mutation and shell tools fail-clo
       );
       assert.equal(cmdRes.ok, false, `${role} run_command must fail`);
       assert.equal(cmdRes.denied, true, `${role} run_command must be denied`);
-      assert.equal(cmdRes.error, "ROLE_AUTHORITY_DENIED");
+      assert.equal(cmdRes.error, ["puma", "steamroller", "jaguar"].includes(role) ? "ROLE_AUTHORITY_DENIED" : "GUARD_DENIED");
     }
 
     const unknownRoleRes = await executeStudioToolCall(
@@ -825,13 +825,13 @@ test("F2 regression: redaction occurs before truncation across guard stderr, rea
 });
 
 test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, recursion/depth, and deadlineMs", async () => {
-  assert.deepEqual([...getAllowedDelegationTargets("bobcat")], ["strix-halo"]);
+  assert.deepEqual([...getAllowedDelegationTargets("bobcat")], []);
   assert.deepEqual(
     [...getAllowedDelegationTargets("bulldozer")],
     ["jaguar", "puma", "bobcat", "strix-halo"]
   );
   assert.deepEqual([...getAllowedDelegationTargets("jaguar")], []);
-  assert.equal(isDelegationAllowed("bobcat", "strix-halo"), true);
+  assert.equal(isDelegationAllowed("bobcat", "strix-halo"), false);
   assert.equal(isDelegationAllowed("bobcat", "zen"), false);
   assert.equal(isDelegationAllowed("bulldozer", "zen"), false);
   assert.equal(isDelegationAllowed("bulldozer", "excavator"), false);
@@ -839,7 +839,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
   assert.equal(isDelegationAllowed("steamroller", "navi"), false);
 
   const bobcatDecl = getRoleFunctionDeclarations("bobcat").find((d) => d.name === "invoke_subagent");
-  assert.deepEqual([...bobcatDecl.parameters.properties.target_role.enum], ["strix-halo"]);
+  assert.equal(bobcatDecl, undefined);
   const bulldozerDecl = getRoleFunctionDeclarations("bulldozer").find((d) => d.name === "invoke_subagent");
   assert.deepEqual(
     [...bulldozerDecl.parameters.properties.target_role.enum],
@@ -853,21 +853,22 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
       return { ok: true, verdict: "ACCEPT", caller: req.packet.caller, notes: "checked" };
     };
 
-    // Authorized bobcat -> strix-halo binds caller: "bobcat"
+    // Authorized controller -> Halo binds the controller, not the worker.
     const okRes = await executeStudioToolCall(
-      "bobcat",
+      "steamroller",
       { name: "invoke_subagent", args: { target_role: "strix_halo", task: "Review diff" } },
       { cwd, delegateHandler, deadlineMs: Date.now() + 5000 }
     );
     assert.equal(okRes.ok, true);
     assert.equal(okRes.target_role, "strix-halo");
-    assert.equal(okRes.caller, "bobcat");
+    assert.equal(okRes.caller, "steamroller");
     assert.equal(seen.length, 1);
-    assert.deepEqual(seen[0].delegationChain, ["bobcat", "strix-halo"]);
+    assert.deepEqual(seen[0].delegationChain, ["steamroller", "strix-halo"]);
 
     // Unauthorized target delegations fail closed without invoking handler
     for (const [caller, target] of [
       ["bobcat", "bulldozer"],
+      ["bobcat", "strix-halo"],
       ["bobcat", "zen"],
       ["bulldozer", "zen"],
       ["bulldozer", "piledriver"],
@@ -882,7 +883,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
       );
       assert.equal(denied.ok, false, `${caller} -> ${target} must fail`);
       assert.equal(denied.denied, true);
-      assert.equal(denied.error, "DELEGATION_TARGET_DENIED");
+      assert.equal(denied.error, caller === "bobcat" ? "ROLE_AUTHORITY_DENIED" : "DELEGATION_TARGET_DENIED");
     }
 
     // Non-delegating roles fail closed at ROLE_AUTHORITY_TABLE boundary
@@ -899,7 +900,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
 
     // Caller spoofing on strix-halo fails closed
     const spoofRes = await executeStudioToolCall(
-      "bobcat",
+      "bulldozer",
       {
         name: "invoke_subagent",
         args: {
@@ -933,7 +934,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
 
     // Forbidden conversational fields in packet fail closed
     const forbiddenRes = await executeStudioToolCall(
-      "bobcat",
+      "steamroller",
       {
         name: "invoke_subagent",
         args: { target_role: "strix-halo", task: "Review", packet: { messages: [] } },
@@ -945,7 +946,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
 
     // Missing delegateHandler fails closed
     const noHandlerRes = await executeStudioToolCall(
-      "bobcat",
+      "steamroller",
       { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
       { cwd }
     );
@@ -991,16 +992,16 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
     assert.equal(expiredCmdRes.error, "GUARD_TIMEOUT");
 
     const delTimeoutRes = await executeStudioToolCall(
-      "bobcat",
+      "steamroller",
       { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
       { cwd, delegateHandler, deadlineMs: expired }
     );
     assert.equal(delTimeoutRes.ok, false);
     assert.equal(delTimeoutRes.error, "TIMEOUT");
 
-    // 3-hop chain (steamroller -> bulldozer -> bobcat -> strix-halo) is permitted with default depth 4
+    // Legacy coordinator can request review without worker delegation.
     const deepOk = await executeStudioToolCall(
-      "bobcat",
+      "bulldozer",
       { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Final check" } },
       { cwd, delegateHandler, delegationChain: ["steamroller", "bulldozer"] }
     );
@@ -1010,7 +1011,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
     await assert.rejects(
       () =>
         executeStudioToolCall(
-          "bobcat",
+          "steamroller",
           { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
           {
             cwd,
@@ -1029,7 +1030,7 @@ test("invoke_subagent enforces ROLE_AUTHORITY_TABLE targets, caller binding, rec
     const cyclicObj = { ok: true, note: "safe" };
     cyclicObj.self = cyclicObj;
     const cyclicRes = await executeStudioToolCall(
-      "bobcat",
+      "steamroller",
       { name: "invoke_subagent", args: { target_role: "strix-halo", task: "Review" } },
       { cwd, delegateHandler: async () => cyclicObj }
     );

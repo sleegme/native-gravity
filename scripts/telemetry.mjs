@@ -28,7 +28,7 @@ const SECRET_ENV_NAME =
 // secret-bearing (checked in the replacer via isSecretEnvName), so DEBUG=1
 // survives while SECRET=..., MY_API_KEY=..., TOKEN=... are removed.
 const ENV_ASSIGNMENT_RE =
-  /\b([A-Za-z_][A-Za-z0-9_]*)=(?:("[^"]*")|('[^']*')|(\S+))/g;
+  /\b([A-Za-z_][A-Za-z0-9_]*)=(?:"[^"]*"|'[^']*'|(?:(?!,[A-Za-z_]\w*=)\S)+)/g;
 
 const SECRET_PATTERNS = [
   // PEM private-key blocks before the key body can be matched line-wise.
@@ -81,16 +81,26 @@ export function redactTelemetryText(text) {
  * @returns {*}
  */
 export function redactTelemetryValue(value) {
-  if (typeof value === "string") return redactTelemetryText(value);
-  if (Array.isArray(value)) return value.map(redactTelemetryValue);
-  if (value !== null && typeof value === "object") {
-    const clone = {};
-    for (const [key, item] of Object.entries(value)) {
-      clone[key] = redactTelemetryValue(item);
-    }
-    return clone;
+  return redactDiagnosticValue(value, redactTelemetryText);
+}
+
+// Blockers may use a path or an endpoint as a property name. Keep distinct
+// reasons even when two names redact to the same label.
+export function redactDiagnosticValue(value, mask, seen = new WeakSet()) {
+  if (typeof value === "string") return mask(value);
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[circular]";
+  seen.add(value);
+  const copy = item => redactDiagnosticValue(item, mask, seen);
+  if (Array.isArray(value)) return value.map(copy);
+  const entries = new Map();
+  for (const [key, item] of Object.entries(value)) {
+    const label = mask(key);
+    let name = label;
+    for (let n = 2; entries.has(name); n++) name = `${label} (${n})`;
+    entries.set(name, copy(item));
   }
-  return value;
+  return Object.fromEntries(entries);
 }
 
 /**

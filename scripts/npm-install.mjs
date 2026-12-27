@@ -58,7 +58,7 @@ Usage:
 
 Commands:
   install                 Install Native Gravity plugin via Antigravity CLI (default)
-  reinstall               Perform clean reinstall (uninstall first, then install)
+  reinstall               Check registration, remove an existing copy, then install and verify
   update [--no-self-update]
                           Upgrade to the latest release (npm, Bun, curl, or irm),
                           then clean reinstall
@@ -144,7 +144,7 @@ function runCommand(cmd, cmdArgs, { env = process.env, stdio = 'inherit' } = {})
   }
 }
 
-function verifyPluginInstalled({ env = process.env } = {}) {
+function findInstalledPlugin(env) {
   const check = spawnSync('agy', ['plugin', 'list', '--json'], { encoding: 'utf8', env });
   if (check.error) {
     console.error(`Failed to execute 'agy plugin list --json': ${check.error.message}`);
@@ -165,7 +165,15 @@ function verifyPluginInstalled({ env = process.env } = {}) {
     console.error("Plugin verification failed: 'agy plugin list --json' did not return a JSON array.");
     process.exit(1);
   }
-  const match = plugins.find((item) => item && typeof item === 'object' && item.name === 'native-gravity');
+  if (plugins.some(item => typeof item?.name !== 'string' || !item.name.trim())) {
+    console.error("Plugin verification failed: invalid record in 'agy plugin list --json'.");
+    process.exit(1);
+  }
+  return plugins.find(item => item.name === 'native-gravity');
+}
+
+function verifyPluginInstalled(env) {
+  const match = findInstalledPlugin(env);
   if (!match) {
     console.error("Plugin verification failed: 'native-gravity' not found in 'agy plugin list --json'.");
     process.exit(1);
@@ -892,6 +900,15 @@ function runUpdate() {
   return runReinstallChild(result.scriptPath);
 }
 
+function installPlugin(root, env = process.env, stdio = 'inherit') {
+  if (findInstalledPlugin(env)) {
+    runCommand('agy', ['plugin', 'uninstall', 'native-gravity'], { env, stdio });
+  }
+  runCommand('agy', ['plugin', 'install', root], { env, stdio });
+  verifyPluginInstalled(env);
+  writePostinstallStamp(root);
+}
+
 function runPostinstall(options = {}) {
   const scriptPath = options.scriptPath ?? fileURLToPath(import.meta.url);
   const root = options.packageRoot ?? packageRoot;
@@ -906,10 +923,7 @@ function runPostinstall(options = {}) {
   if (hasPostinstallStamp(root)) return 0;
   if (!checkAgyCli({ allowMissing: true, env })) return 0;
 
-  runCommand('agy', ['plugin', 'uninstall', 'native-gravity'], { env, stdio });
-  runCommand('agy', ['plugin', 'install', root], { env, stdio });
-  verifyPluginInstalled({ env });
-  writePostinstallStamp(root);
+  installPlugin(root, env, stdio);
   return 0;
 }
 
@@ -975,10 +989,7 @@ function main() {
   ensureBunGlobalTrusted();
   checkAgyCli();
 
-  runCommand('agy', ['plugin', 'uninstall', 'native-gravity']);
-  runCommand('agy', ['plugin', 'install', packageRoot]);
-  verifyPluginInstalled();
-  writePostinstallStamp(packageRoot);
+  installPlugin(packageRoot);
 }
 
 function isMainModule() {

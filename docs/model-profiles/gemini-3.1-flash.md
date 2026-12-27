@@ -11,14 +11,14 @@
 
 ## Recommended role mapping
 > Fit ratings are unmeasured hypotheses, not deployed routing; current
-> assignments are in [Internals](../internals.md#invocation-policy).
+> assignments are in the [organization chart](../architecture.md).
 
 | Role tier | Fit | Reason |
 |---|---|---|
 | planner | medium | fast at outlining; may under-specify edge cases |
-| executor (bobcat/puma) | strong | default tier |
+| executor | strong | historical hypothesis |
 | gate / reviewer | weak | not the primary choice |
-| specialist (jaguar discovery) | strong | read-only, bounded |
+| specialist (discovery) | strong | read-only, bounded |
 
 ## Gate-checklist variants
 - Check for "looks done" claims without a run/test output in evidence.

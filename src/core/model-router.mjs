@@ -118,6 +118,7 @@ export const ROLE_POLICY_TABLE = Object.freeze({
     role: "bobcat",
     family: "Gemini 4 Hydrogen",
     effort: "Medium",
+    escalated: Object.freeze({ family: "Gemini 4 Neon", effort: "High", provenance: "DESIGN_DEFAULT" }),
     provenance: "PO_CONFIRMED",
   }),
   jaguar: Object.freeze({
@@ -191,7 +192,8 @@ export const ROLE_AUTHORITY_TABLE = Object.freeze({
     role: "piledriver",
     readOnly: true,
     canMutateProjectFiles: false,
-    canRunCommand: false,
+    canRunCommand: true,
+    searchOnly: true,
     allowedDelegations: Object.freeze([]),
     canInvokeZen: false,
     canWriteLedger: false,
@@ -213,9 +215,10 @@ export const ROLE_AUTHORITY_TABLE = Object.freeze({
     role: "strix-halo",
     readOnly: true,
     canMutateProjectFiles: false,
-    canRunCommand: false,
+    canRunCommand: true,
+    searchOnly: true,
     allowedDelegations: Object.freeze([]),
-    allowedCallers: Object.freeze(["steamroller", "bulldozer", "bobcat"]),
+    allowedCallers: Object.freeze(["steamroller", "bulldozer"]),
     canInvokeZen: false,
     canWriteLedger: false,
     verificationRequirement: "HALO_REVIEW_ONLY",
@@ -226,7 +229,7 @@ export const ROLE_AUTHORITY_TABLE = Object.freeze({
     readOnly: false,
     canMutateProjectFiles: true,
     canRunCommand: true,
-    allowedDelegations: Object.freeze(["strix-halo"]),
+    allowedDelegations: Object.freeze([]),
     canInvokeZen: false,
     canWriteLedger: false,
     verificationRequirement: "LOCAL_PLUS_HALO_WHEN_REQUIRED",
@@ -269,7 +272,8 @@ export const ROLE_AUTHORITY_TABLE = Object.freeze({
     role: "instinct",
     readOnly: true,
     canMutateProjectFiles: false,
-    canRunCommand: false,
+    canRunCommand: true,
+    searchOnly: true,
     allowedDelegations: Object.freeze([]),
     canInvokeZen: false,
     canWriteLedger: false,
@@ -461,8 +465,41 @@ export function matchesPolicy(policy, model) {
 /**
  * Returns the immutable authority descriptor for a role, independent of any selected model.
  */
-export function getRoleAuthority(role) {
+export function bobcatAccess(...limits) {
+  // Editing without commands and discovery with search are incomparable.
+  let readOnly = false, noShell = false;
+  for (const value of limits) {
+    if (value === undefined || value === "full") continue;
+    if (value === "read_only") readOnly = true;
+    else if (value === "no_shell") noShell = true;
+    else if (value === "read_only_no_shell") readOnly = noShell = true;
+    else throw new AuthorityExpansionError("bobcat", `Unknown Bobcat access: ${String(value)}`);
+  }
+  if (readOnly && noShell) return "read_only_no_shell";
+  return readOnly ? "read_only" : noShell ? "no_shell" : "full";
+}
+
+export function workerAssignment(role, legacy = false) {
+  const name = normalizeRoleName(role);
+  if (!legacy && (name === "jaguar" || name === "puma")) {
+    return { role: "bobcat", bobcatAccess: name === "jaguar" ? "read_only" : "no_shell" };
+  }
+  return { role: name, ...(name === "bobcat" ? { bobcatAccess: "full" } : {}) };
+}
+
+export function getRoleAuthority(role, opts = {}) {
   const normalized = normalizeRoleName(role);
+  if (normalized === "bobcat") {
+    const access = bobcatAccess(opts.bobcatAccess);
+    if (access !== "full") {
+      return Object.freeze({
+        ...ROLE_AUTHORITY_TABLE.bobcat, readOnly: access !== "no_shell",
+        canMutateProjectFiles: access === "no_shell", canRunCommand: access === "read_only",
+        searchOnly: access === "read_only",
+        harnessTier: "lightweight",
+      });
+    }
+  }
   const authority = ROLE_AUTHORITY_TABLE[normalized];
   if (!authority) {
     throw new UnresolvedModelSlugError(role, `Unknown role: "${role}". No authority contract defined.`);
@@ -730,7 +767,8 @@ export function resolveNextPriorityCandidate(role, triedSlugs = [], opts = {}) {
  */
 export function resolveSlug(role, opts = {}) {
   const normalized = normalizeRoleName(role);
-  const basePolicy = ROLE_POLICY_TABLE[normalized];
+  const light = normalized === "bobcat" && bobcatAccess(opts.bobcatAccess) !== "full";
+  const basePolicy = light ? ROLE_POLICY_TABLE.jaguar : ROLE_POLICY_TABLE[normalized];
   if (!basePolicy) {
     throw new UnresolvedModelSlugError(
       role,
@@ -889,7 +927,7 @@ export function resolveStudioRoute(role, opts = {}) {
 
   const studio = resolveStudioModel(normalized, studioOpts);
   const cred = getStudioCredentialStatus(opts);
-  const authority = getRoleAuthority(normalized);
+  const authority = getRoleAuthority(normalized, opts);
 
   return Object.freeze({
     role: normalized,
@@ -907,7 +945,7 @@ export function resolveStudioRoute(role, opts = {}) {
 
 function buildAgyProviderRoute(normalized, policy, opts, requestedProvider) {
   const slug = resolveSlug(normalized, opts);
-  const authority = getRoleAuthority(normalized);
+  const authority = getRoleAuthority(normalized, opts);
   const overridden = opts.modelOverride !== undefined && opts.modelOverride !== null;
   const legacyFallback = normalized === "navi" && isNaviLegacyFallbackRequested(opts);
   return Object.freeze({
@@ -1002,7 +1040,7 @@ export class ModelRouter {
     const merged = { ...this.defaultOpts, ...opts };
     const normalized = normalizeRoleName(role);
     const slug = resolveSlug(normalized, merged);
-    const authority = getRoleAuthority(normalized);
+    const authority = getRoleAuthority(normalized, merged);
     const policy = ROLE_POLICY_TABLE[normalized];
     const overridden = merged.modelOverride !== undefined && merged.modelOverride !== null;
     const legacyFallback = normalized === "navi" && isNaviLegacyFallbackRequested(merged);

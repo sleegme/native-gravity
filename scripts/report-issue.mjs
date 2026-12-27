@@ -177,7 +177,7 @@ function computeMilestoneStatus(m, ledger) {
   const current = ledger?.current_milestone;
   const blockers = Array.isArray(ledger?.blockers) ? ledger.blockers : [];
   const verification = ledger?.verification || {};
-  const ver = verification[id];
+  const ver = Object.hasOwn(verification, id) ? verification[id] : null;
 
   if (completed.has(id)) {
     return "COMPLETED";

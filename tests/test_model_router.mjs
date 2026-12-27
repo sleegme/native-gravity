@@ -172,7 +172,8 @@ test("Dynamic model overrides validate fail-closed and strictly decouple capabil
     AuthorityExpansionError
   );
   assert.equal(getRoleAuthority("strix-halo").readOnly, true);
-  assert.deepEqual(getRoleAuthority("strix-halo").allowedCallers, ["steamroller", "bulldozer", "bobcat"]);
+  assert.deepEqual(getRoleAuthority("strix-halo").allowedCallers, ["steamroller", "bulldozer"]);
+  assert.deepEqual(getRoleAuthority("bobcat").allowedDelegations, []);
 });
 
 test("listInstalledModels caches agy models at session scope (#230)", (t) => {

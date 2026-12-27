@@ -1,7 +1,5 @@
 export {
-  MODEL_CALIBRATION_PROFILES,
   buildLayer1Calibration,
-  resolveCalibrationProfile,
 } from "./model-calibration.mjs";
 
 export {

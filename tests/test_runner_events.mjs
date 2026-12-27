@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { legacyLedger } from './fixtures/legacy-ledger.mjs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -88,14 +89,14 @@ test('run emits paired start/end events for execution and review matching ledger
   const lines = readEvents(h.ledger);
   assert.deepEqual(lines.map(l => `${l.role}:${l.event}:${l.milestone}`), [
     'piledriver:start:null', 'piledriver:end:null',
-    'bulldozer:start:one', 'bulldozer:end:one', 'zen:start:one', 'zen:end:one',
+    'bobcat:start:one', 'bobcat:end:one', 'zen:start:one', 'zen:end:one',
   ], 'one start/end pair per runner-dispatched invocation, in dispatch order');
   assertLineShapes(lines);
 
   const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
   const usage = disk.usage.one;
-  assert.deepEqual(usage.map(e => `${e.role}:${e.status}`), ['bulldozer:DONE', 'zen:GO']);
-  const bulldozerEnd = lines.find(l => l.role === 'bulldozer' && l.event === 'end');
+  assert.deepEqual(usage.map(e => `${e.role}:${e.status}`), ['bobcat:DONE', 'zen:GO']);
+  const bulldozerEnd = lines.find(l => l.role === 'bobcat' && l.event === 'end');
   const zenEnd = lines.find(l => l.role === 'zen' && l.event === 'end');
   assert.equal(bulldozerEnd.status, usage[0].status, 'end status equals the ledger usage status');
   assert.equal(bulldozerEnd.duration_ms, usage[0].duration_ms, 'end duration equals the ledger usage duration');
@@ -121,7 +122,7 @@ test('specialist adapter invocations emit events; declared native delegations em
             plan_version: 'v1',
             evidence_basis: observed,
           },
-          { caller: 'bobcat' }
+          { caller: 'bulldozer' }
         );
       }
       return {
@@ -145,7 +146,7 @@ test('specialist adapter invocations emit events; declared native delegations em
         slug: 'gemini-3.8-flash-high',
         duration_ms: 80,
         response: JSON.stringify({
-          caller: 'bobcat',
+          caller: 'bulldozer',
           candidate_id_or_run_id: slice?.candidate_id_or_run_id,
           reviewed_diff_digest: slice?.reviewed_diff_digest,
           acceptance_criteria_digest: slice?.acceptance_criteria_digest,
@@ -156,7 +157,7 @@ test('specialist adapter invocations emit events; declared native delegations em
       };
     },
   } });
-  await h.cli('init', '--plan', h.write('plan.json', plan()));
+  legacyLedger(plan()).save(h.ledger);
   const { code } = await h.cli('run');
   assert.equal(code, 0);
 
@@ -191,13 +192,13 @@ test('transport failures and thrown invocation errors emit an end whose status m
   {
     const h = harness(t, { deps: {
       requireInitialPlanning: false,
-      invokeRole: async () => ({ ok: false, error: 'TIMEOUT', role: 'bulldozer', slug: 'gemini-3.8-flash-high' }),
+      invokeRole: async () => ({ ok: false, error: 'TIMEOUT', role: 'bobcat', slug: 'gemini-3.8-flash-high' }),
     } });
     await h.cli('init', '--plan', h.write('plan.json', plan()));
-    await assert.rejects(h.cli('run'), /bulldozer invocation failed/);
+    await assert.rejects(h.cli('run'), /bobcat invocation failed/);
     const lines = readEvents(h.ledger);
     assert.deepEqual(lines.map(l => `${l.role}:${l.event}:${l.status ?? ''}:${l.milestone}`),
-      ['bulldozer:start::one', 'bulldozer:end:TIMEOUT:one']);
+      ['bobcat:start::one', 'bobcat:end:TIMEOUT:one']);
     assertLineShapes(lines);
     const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
     assert.equal(disk.usage.one[0].status, 'TIMEOUT');
@@ -216,7 +217,7 @@ test('transport failures and thrown invocation errors emit an end whose status m
     await assert.rejects(h.cli('run'), /agy spawn killed/);
     const lines = readEvents(h.ledger);
     assert.deepEqual(lines.map(l => `${l.role}:${l.event}:${l.status ?? ''}`),
-      ['bulldozer:start:', 'bulldozer:end:ETIMEDOUT']);
+      ['bobcat:start:', 'bobcat:end:ETIMEDOUT']);
     const disk = JSON.parse(readFileSync(h.ledger, 'utf8'));
     assert.equal(disk.usage.one[0].status, 'ETIMEDOUT');
     assert.equal(lines[1].status, disk.usage.one[0].status);
@@ -230,11 +231,11 @@ test('event strings pass through telemetry redaction at the runner seam', async 
     invokeRole: async () => ({
       ok: false,
       error: 'transport failed after sk-TESTKEY0123456789 at /home/someone/secret/path',
-      role: 'bulldozer',
+      role: 'bobcat',
     }),
   } });
   await h.cli('init', '--plan', h.write('plan.json', plan()));
-  await assert.rejects(h.cli('run'), /bulldozer invocation failed/);
+  await assert.rejects(h.cli('run'), /bobcat invocation failed/);
   const content = readFileSync(eventsPath(h.ledger), 'utf8');
   assert.ok(!content.includes('sk-TESTKEY0123456789'), 'secret token must be redacted in events.jsonl');
   assert.ok(!content.includes('/home/someone'), 'user path must be redacted in events.jsonl');
@@ -338,7 +339,7 @@ test('recover emits the observed end pairing a killed supervisor start', async t
 
   // The dead supervisor's start line is durable before its invocation hangs.
   assert.deepEqual(readEvents(h.ledger).map(l => `${l.role}:${l.event}:${l.milestone}`),
-    ['bulldozer:start:one']);
+    ['bobcat:start:one']);
 
   const recovered = await h.cli('recover', '--evidence', 'supervisor SIGKILLed mid-invocation');
   assert.equal(recovered.code, 0);
@@ -346,7 +347,7 @@ test('recover emits the observed end pairing a killed supervisor start', async t
 
   const lines = readEvents(h.ledger);
   assert.deepEqual(lines.map(l => `${l.role}:${l.event}:${l.milestone}:${l.status ?? ''}`), [
-    'bulldozer:start:one:',
+    'bobcat:start:one:',
     'null:end:one:INVOCATION_FAILURE',
   ], 'recover closes the dangling start: unknown role, ledger-mirrored status, unknown duration');
   assert.equal(lines[1].role, null);
