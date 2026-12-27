@@ -150,9 +150,9 @@ export function recoverStaleLock(ledgerPath, { expectedToken, isProcessAlive = d
 }
 
 /** Hold a ledger's lock across the entire read/modify/write session. */
-export function acquireLedgerLock(ledgerPath, { handleSignals = true, ownerToken } = {}) {
+export function acquireLedgerLock(ledgerPath, { handleSignals = true, ownerToken, createDirectory = true } = {}) {
   const path = resolve(ledgerPath);
-  mkdirSync(dirname(path), { recursive: true });
+  if (createDirectory) mkdirSync(dirname(path), { recursive: true });
   const lockPath = join(realpathSync(dirname(path)), `${basename(path)}.lock`);
   const token = ownerToken || randomUUID();
   let fd;

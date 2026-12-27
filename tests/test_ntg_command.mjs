@@ -80,6 +80,15 @@ for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out
   });
 }
 
+for (const cmd of ['status', 'resume', 'graph']) {
+  test(`read-only ${cmd} leaves nonexistent directory absent`, t => {
+    const { cwd, call } = directCli(t);
+    const res = call(cmd, '--ledger', 'absent/ledger.json');
+    assert.equal(res.status, 1);
+    assert.equal(existsSync(join(cwd, 'absent')), false);
+  });
+}
+
 function createTestHarness() {
   const tempDir = mkdtempSync(join(tmpdir(), 'ntg-cmd-test-'));
   const logFile = join(tempDir, 'stub-invocations.jsonl');

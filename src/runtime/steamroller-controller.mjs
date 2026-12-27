@@ -540,7 +540,7 @@ export class SteamrollerController {
     this.ledgerPath = ledgerPath;
     this.trackRunner.ledgerPath = ledgerPath;
     this.#closed = false;
-    this.#releaseLock = acquireLedgerLock(ledgerPath, { handleSignals });
+    this.#releaseLock = acquireLedgerLock(ledgerPath, { handleSignals, createDirectory: plan !== undefined });
     try {
       if (plan !== undefined) {
         if (existsSync(ledgerPath)) throw new Error("Refusing to replace an existing ledger");
@@ -947,7 +947,7 @@ export class SteamrollerController {
     // Injected ledgers have no openLedger lifetime. Take a scoped lease, and
     // never adopt a stale snapshot merely because its old owner has left.
     if (!this.#ledger || !this.ledgerPath || this.#releaseLock) return this.#requestHaloReview(options);
-    const release = acquireLedgerLock(this.ledgerPath, { handleSignals: false });
+    const release = acquireLedgerLock(this.ledgerPath, { handleSignals: false, createDirectory: false });
     this.#releaseLock = release;
     try {
       if (JSON.stringify(this.#ledger) !== JSON.stringify(AuthoritativeLedger.load(this.ledgerPath))) {

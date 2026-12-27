@@ -52,7 +52,7 @@ import { TrackRunner, computePlanningInputDigest, normalizePiledriverMode, unwra
 import { createEventLog, makeEvent } from './events.mjs';
 import { AuthoritativeLedger, computeUsageRollup } from './ledger.mjs';
 import { countProbeHits, MAX_PROBE_HITS, normalizeBoundedScope } from './coverage.mjs';
-import { parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
+import { LedgerLockedError, parseLockFileContent, verifyLedgerIntegrity } from './ledger-lock.mjs';
 import {
   AuthorityExpansionError, PROVIDER_AGY, PROVIDER_AUTO, PROVIDER_STUDIO,
   UnresolvedModelSlugError, VALID_PROVIDERS,
@@ -1600,13 +1600,21 @@ export async function main(argv, deps = {}) {
   }
 
   try {
-    controller.openLedger({
-      ledgerPath: opts.ledger,
-      plan: initialPlan,
-      track: opts.command === 'init' ? opts.track : null,
-      handleSignals: deps.handleSignals ?? true,
-    });
-    ledgerOpen = true;
+    if (opts.command === 'status') {
+      // Saves use atomic rename. Read one snapshot without creating a lock,
+      // a directory or a replacement for a live controller's cached ledger.
+      const path = resolve(opts.ledger);
+      if (existsSync(`${path}.lock`)) throw new LedgerLockedError(`${path}.lock`);
+      controller.ledger = AuthoritativeLedger.fromJSON(readJson(path));
+    } else {
+      controller.openLedger({
+        ledgerPath: opts.ledger,
+        plan: initialPlan,
+        track: opts.command === 'init' ? opts.track : null,
+        handleSignals: deps.handleSignals ?? true,
+      });
+      ledgerOpen = true;
+    }
     switch (opts.command) {
       case 'begin': {
         const undecided = controller.ledger.agy_cli_available === null;
