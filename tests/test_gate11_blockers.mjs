@@ -25,6 +25,7 @@ import {
   computeDiffDigest,
 } from '../src/core/lightweight-log.mjs';
 import { TrackRunner } from '../src/runtime/track-runner.mjs';
+import { isolateGuardGit } from './fixtures/guard-git.mjs';
 
 const step = (id, fields = {}) => ({
   id,
@@ -64,6 +65,7 @@ function tempDir(t, prefix) {
 }
 
 async function setupDirect(t, { milestones = [step('a')], plan = {} } = {}) {
+  isolateGuardGit(t);
   const cwd = tempDir(t, 'ntg-gate12-direct-');
   const path = file => join(cwd, file);
   const put = (file, value) => {

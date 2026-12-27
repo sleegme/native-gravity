@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROLE_AUTHORITY_TABLE } from '../src/core/model-router.mjs';
 import { getAllowedStudioTools, STUDIO_TOOL_NAMES } from '../src/core/studio-tool-adapter.mjs';
+import { guardGitEnv } from './fixtures/guard-git.mjs';
 
 const config = JSON.parse(readFileSync(new URL('../hooks.json', import.meta.url)));
 const pre = Object.values(config).flatMap(group => group.PreToolUse ?? []);
@@ -18,7 +19,7 @@ const tools = [...STUDIO_TOOL_NAMES, ...reads, ...edits, 'manage_task', 'schedul
 function registered(t, role, access, child = null) {
   const cwd = mkdtempSync(join(tmpdir(), 'ntg-hooks-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const env = { ...process.env, NTG_TELEMETRY_LOG: join(cwd, 'log'), NTG_TELEMETRY_STATE_DIR: cwd };
+  const env = { ...process.env, ...guardGitEnv, NTG_TELEMETRY_LOG: join(cwd, 'log'), NTG_TELEMETRY_STATE_DIR: cwd };
   delete env.NTG_ACTIVE_ROLE;
   delete env.NTG_BOBCAT_ACCESS;
   if (role) env.NTG_ACTIVE_ROLE = role;

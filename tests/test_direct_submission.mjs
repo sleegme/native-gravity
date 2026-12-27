@@ -11,6 +11,7 @@ import { main, runCli } from '../scripts/ntg-vnext.mjs';
 import { runNtgCommand } from '../scripts/ntg-command.mjs';
 import { parseResponsePacket } from '../scripts/runner.mjs';
 import { legacyLedger } from './fixtures/legacy-ledger.mjs';
+import { isolateGuardGit } from './fixtures/guard-git.mjs';
 
 const command = fileURLToPath(new URL('../scripts/ntg-command.mjs', import.meta.url));
 const step = (id, fields = {}) => ({
@@ -23,6 +24,7 @@ const report = id => ({
 });
 
 async function setup(t, { milestones = [step('a')], plan = {}, legacy = false } = {}) {
+  isolateGuardGit(t);
   const cwd = mkdtempSync(join(tmpdir(), 'ntg direct '));
   t.after(() => rmSync(cwd, { force: true, recursive: true }));
   const path = file => join(cwd, file);

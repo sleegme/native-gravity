@@ -12,10 +12,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "hooks" / "shell-safety-guard.py"
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def setUpModule():
+    global workspace
+    workspace = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(workspace.cleanup)
+    subprocess.run(["git", "init", "-q"], cwd=workspace.name, check=True,
+                   env={**os.environ, **GIT_ENV})
 
 
 def run_guard(payload, env=None):
-    merged_env = dict(os.environ)
+    merged_env = {**os.environ, **GIT_ENV}
     merged_env.pop("NTG_ACTIVE_ROLE", None)
     merged_env.pop("NTG_BOBCAT_ACCESS", None)
     for key in ("PAGER", "GIT_PAGER", "GIT_EXTERNAL_DIFF", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
@@ -40,7 +49,7 @@ def cmd_call(command):
     return {
         "toolCall": {
             "name": "run_command",
-            "args": {"CommandLine": command, "Cwd": str(ROOT), "WaitMsBeforeAsync": 5000},
+            "args": {"CommandLine": command, "Cwd": workspace.name, "WaitMsBeforeAsync": 5000},
         },
         "conversationId": "11111111-1111-1111-1111-111111111111",
     }
@@ -228,15 +237,23 @@ main()
 
     def test_git_search_refuses_configured_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            env = {**os.environ, **GIT_ENV}
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True, env=env)
             call = cmd_call("git diff HEAD")
             call["toolCall"]["args"]["Cwd"] = tmp
+            role = {"NTG_ACTIVE_ROLE": "piledriver"}
+            self.assertEqual(run_guard(call, role)["decision"], "allow")
+            # A machine-wide filter (e.g. Git LFS) must still block inspection.
+            config = str(Path(tmp) / "global.gitconfig")
+            subprocess.run(["git", "config", "--file", config, "filter.lfs.clean", "not-executed"],
+                           check=True, env=env)
+            self.assertEqual(run_guard(call, {**role, "GIT_CONFIG_GLOBAL": config})["decision"], "deny")
             for key in ("diff.external", "diff.x.textconv", "diff.x.command", "core.fsmonitor",
                         "core.pager", "pager.diff", "filter.x.clean"):
                 with self.subTest(key=key):
-                    subprocess.run(["git", "config", key, "not-executed"], cwd=tmp, check=True)
+                    subprocess.run(["git", "config", key, "not-executed"], cwd=tmp, check=True, env=env)
                     self.assertEqual(run_guard(call, {"NTG_ACTIVE_ROLE": "piledriver"})["decision"], "deny")
-                    subprocess.run(["git", "config", "--unset", key], cwd=tmp, check=True)
+                    subprocess.run(["git", "config", "--unset", key], cwd=tmp, check=True, env=env)
 
     def test_search_only_discovery(self):
         for role in ("bobcat", "strix-halo", "piledriver", "instinct"):
