@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -140,6 +140,165 @@ function officialFixture(h, roles = 'strix-halo', { explicit = true } = {}) {
     hook(id, true);
     if (fault === 'modified') put(path(id), text + '\n');
   };
+}
+
+for (const entry of ['ntg-command', 'ntg-vnext']) {
+  for (const mode of ['missing', 'failed', 'timeout', 'stamped']) {
+    test(`installed direct flow probes once: ${entry} ${mode}`, async t => {
+      const h = await setup(t);
+      const replay = officialFixture(h, '', { explicit: false });
+      const root = h.path('.ntg/node_modules/native-gravity');
+      const bin = h.path('.ntg/bin');
+      mkdirSync(bin);
+      const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+      assert.equal(python.status, 0);
+      symlinkSync(python.stdout.trim(), join(bin, 'python3'));
+      for (const part of ['scripts', 'src', 'hooks', 'package.json', 'plugin.json']) {
+        cpSync(new URL(`../${part}`, import.meta.url), join(root, part), { recursive: true });
+      }
+      if (mode === 'stamped') {
+        const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+        writeFileSync(join(root, '.ntg-postinstall-applied'), pkg.version);
+      }
+      const env = { HOME: h.deps.env.HOME, PATH: bin, NTG_NO_REPORT_PROMPT: '1' };
+      const log = join(env.HOME, 'calls');
+      if (mode !== 'missing') {
+        writeFileSync(join(bin, 'agy'), `#!/bin/sh\necho "$*" >> "$HOME/calls"\n${
+          mode === 'timeout' ? 'exec /bin/sleep 12' : 'exit 7'}\n`, { mode: 0o755 });
+      }
+      const calls = () => existsSync(log) ? readFileSync(log, 'utf8') : '';
+      const run = (...args) => {
+        const res = spawnSync(process.execPath, [join(root, `scripts/${entry}.mjs`), ...args, '--ledger', h.ledger],
+          { cwd: h.cwd, env, encoding: 'utf8', timeout: 9000, killSignal: 'SIGKILL' });
+        assert.equal(res.status, 0, `${args[0]}: ${res.error ?? res.stderr}`);
+        return JSON.parse(res.stdout);
+      };
+      const begin = run('begin');
+      assert.equal(begin.state.direct_sessions.at(-1).agy_cli_available, false);
+      const initialCalls = calls();
+      run('status');
+      run('status');
+      h.put('a.js', 'result');
+      h.put('.ntg/report.json', report('a'));
+      const pending = run('submit', '--packet', '.ntg/report.json');
+      assert.equal(pending.status, 'ZEN_REVIEW_NEEDED');
+      const ticket = h.load().directSession().zen_ticket;
+      replay(ticket, { milestone_id: 'a', plan_version: begin.plan_version, result_ref: pending.result_ref,
+        verdict: 'GO', verification_evidence: report('a').verification_evidence });
+      const done = run('review', '--review-id', ticket.id, '--conversation-id', 'child');
+      assert.equal(done.global_completion.completed, true);
+      assert.equal(initialCalls, mode === 'missing' ? '' : '--version\n');
+      assert.equal(calls(), initialCalls);
+    });
+  }
+}
+
+test('direct ledger reuses its first decision after recovery and on the next milestone', async t => {
+  const h = await setup(t, { milestones: [step('a'), step('b')] });
+  officialFixture(h, '', { explicit: false });
+  const agy = h.path('.ntg/agy');
+  h.deps.runnerOptions.agyPath = agy;
+  writeFileSync(agy, '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 1\n', { mode: 0o755 });
+  await h.cli('begin');
+  await h.cli('recover', '--evidence', 'interrupted');
+  h.put('.ntg/agy', '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 0\n');
+  await h.cli('begin');
+  h.put('a.js', 'done');
+  assert.equal((await h.submit()).out.status, 'STAGED');
+  await h.cli('begin');
+  assert.equal(h.load().directSession().agy_cli_available, false);
+  assert.equal(readFileSync(`${agy}.calls`, 'utf8'), '--version\n');
+});
+
+for (const recorded of [undefined, false, true]) {
+  test(`older direct ledger never probes: ${recorded}`, async t => {
+    const h = await setup(t);
+    officialFixture(h, '', { explicit: false });
+    const legacy = h.load();
+    if (recorded !== undefined) {
+      await h.cli('begin');
+      await h.cli('recover', '--evidence', 'older session');
+    }
+    const state = recorded === undefined ? legacy.toJSON() : h.load().toJSON();
+    delete state.agy_cli_available;
+    if (recorded !== undefined) state.direct_sessions.at(-1).agy_cli_available = recorded;
+    h.put('.ntg/ledger.json', state);
+    const agy = h.path('.ntg/agy');
+    writeFileSync(agy, '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 1\n', { mode: 0o755 });
+    h.deps.runnerOptions.agyPath = agy;
+    await h.cli('begin');
+    assert.equal(h.load().directSession().agy_cli_available, recorded);
+    assert.equal(existsSync(`${agy}.calls`), false);
+  });
+}
+
+for (const mode of ['single', 'integrated', 'BLOCKED', 'model', 'halo', 'missing', 'drift', 'NO-GO', 'recover']) {
+  test(`GUI-only direct Zen: ${mode}`, async t => {
+    const h = await setup(t, mode === 'integrated' ? { milestones: [step('a'), step('b')] } : {});
+    const replay = officialFixture(h, '', { explicit: false });
+    delete h.deps.runnerOptions.installedModels;
+    h.deps.runnerOptions.agyPath = h.path('missing-agy');
+    await h.cli('begin', ...(mode === 'halo' ? ['--escalate'] : []));
+    h.put('a.js', 'result');
+    let result = await h.submit();
+    if (mode === 'integrated') {
+      assert.equal(result.out.status, 'STAGED');
+      await h.cli('begin');
+      h.put('b.js', 'result');
+      result = await h.submit(report('b'));
+    } else if (mode === 'halo') {
+      assert.equal(result.out.status, 'HALO_REVIEW_NEEDED');
+      const halo = h.load().directSession().halo_ticket;
+      replay(halo, { ...halo.request, verdict: 'ACCEPT', evidence_basis: ['checked files'] }, null, 'halo');
+      result = await h.cli('finish-halo', '--review-id', halo.id, '--conversation-id', 'halo');
+    }
+    assert.equal(result.code, 0);
+    assert.equal(result.out.status, 'ZEN_REVIEW_NEEDED');
+    assert.equal(result.out.invoke_subagent.Model, 'Gemini Carbon (High)');
+    const { zen_ticket: ticket, zen_route } = h.load().direct_sessions.at(-1);
+    assert.equal(zen_route.transport, 'official-subagent');
+    assert.equal(zen_route.reason, 'agy-cli-unavailable');
+    assert.equal(zen_route.model, 'gemini-4-carbon-high');
+    const req = JSON.parse(ticket.call.Prompt.split('\n').at(-1));
+    const answer = {
+      milestone_id: req.milestone_id, plan_version: req.plan_version, result_ref: req.result_ref,
+      verdict: 'GO', verification_evidence: req.contract.acceptance_criteria.map(criterion =>
+        ({ classification: 'OBSERVED', criterion, result: 'verified' })),
+      ...(mode === 'BLOCKED' ? { status: 'BLOCKED' } : {}),
+      ...(mode === 'NO-GO' ? { verdict: 'NO-GO', repair_needs: 'fix a' } : {}),
+    };
+    if (mode === 'missing') h.deps.runnerOptions.stopWaitMs = 5;
+    const stop = replay(ticket, answer, ['model', 'missing'].includes(mode) ? mode : null);
+    const finish = () => h.cli('review', '--review-id', ticket.id, '--conversation-id', 'child');
+    if (mode === 'missing') {
+      assert.equal((await finish()).out.review.status, 'WAITING_FOR_STOP');
+      stop();
+    }
+    if (mode === 'drift') {
+      h.put('a.js', 'unreviewed');
+      await assert.rejects(finish(), /digest/);
+      h.put('a.js', 'result');
+    }
+    if (mode === 'recover') {
+      await h.cli('recover', '--evidence', 'interrupted');
+      await assert.rejects(finish());
+      const retry = await h.cli('review');
+      assert.equal(retry.out.review.status, 'ZEN_REVIEW_NEEDED');
+      assert.notEqual(retry.out.review.review_id, ticket.id);
+      assert.deepEqual(h.calls, []);
+      return;
+    }
+    const done = await finish();
+    const failure = ['model', 'BLOCKED', 'NO-GO'].includes(mode);
+    assert.equal(done.code, failure ? 2 : 0);
+    assert.equal(done.out.review.verified, !failure);
+    if (!failure) assert.equal(done.out.global_completion.completed, true);
+    else if (mode === 'NO-GO') assert.equal(h.load().verification.a.verdict, 'NO-GO');
+    else assert.equal(done.out.review.status, mode === 'model' ? 'NEEDS_INSPECTION' : 'BLOCKED');
+    assert.equal(h.load().completed_milestones.length, failure ? 0 : req.candidates?.length ?? 1);
+    await assert.rejects(finish());
+    assert.deepEqual(h.calls, []);
+  });
 }
 
 for (const fault of ['GO', 'NO-GO', 'REVISE', 'model', 'root', 'replay', 'main', 'registration', 'unregistered',

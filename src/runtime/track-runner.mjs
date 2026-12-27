@@ -1445,6 +1445,7 @@ export class TrackRunner {
     haloReview = null,
     requireHalo = track === "M",
     prepareHalo = null,
+    prepareZen = null,
     invokeHalo = null,
     invokeZen = null,
     caller = "steamroller",
@@ -1573,17 +1574,20 @@ export class TrackRunner {
     }
 
     const { harness: _ignoredContractHarness, ...zenContract } = contract;
+    const zenRequest = {
+      milestone_id: milestoneId,
+      plan_version: planVersion,
+      result_ref: expectedResultRef,
+      track: normalizedTrack,
+      candidate,
+      contract: zenContract,
+      halo_review: activeHalo,
+      ...(expectedTreeDigest ? { delivered_tree_digest: expectedTreeDigest } : {}),
+    };
+    const pending = prepareZen?.(zenRequest);
+    if (pending) return { pending };
     const zenVerdict = zenReceipt(
-      await invokeReview(zenFn, {
-        milestone_id: milestoneId,
-        plan_version: planVersion,
-        result_ref: expectedResultRef,
-        track: normalizedTrack,
-        candidate,
-        contract: zenContract,
-        halo_review: activeHalo,
-        ...(expectedTreeDigest ? { delivered_tree_digest: expectedTreeDigest } : {}),
-      }, this.#runnerOptions), InvalidTransitionError, InvalidTransitionError, {
+      await invokeReview(zenFn, zenRequest, this.#runnerOptions), InvalidTransitionError, InvalidTransitionError, {
         run_id: milestoneId, candidate_id_or_run_id: candidateRef, reviewed_diff_digest: expectedDiffDigest,
         acceptance_criteria_digest: expectedCriteriaDigest, delivered_tree_digest: expectedTreeDigest,
       }, { apiKey, env }

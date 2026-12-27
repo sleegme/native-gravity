@@ -19,6 +19,60 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COMMAND_SCRIPT = resolve(HERE, '..', 'scripts', 'ntg-command.mjs');
 
+function directCli(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'ntg-status-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const agy = join(cwd, '.ntg', 'fake-agy');
+  const env = { PATH: process.env.PATH, HOME: cwd, AGY_PATH: agy, SKIP_LIVE_TESTS: '1' };
+  const call = (...args) => spawnSync(process.execPath, [COMMAND_SCRIPT, ...args], { cwd, env, encoding: 'utf8' });
+  const ok = (...args) => {
+    const res = call(...args);
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  writeFileSync(join(cwd, 'plan.json'), JSON.stringify({ goal: 'Deliver', milestones: [
+    { id: 'm1', objective: 'Add health', bounded_scope: ['health.js'], acceptance_criteria: ['works'] },
+  ] }));
+  ok('init', '--plan', 'plan.json');
+  const install = () => writeFileSync(agy, `#!/usr/bin/env node
+const fs = require('node:fs');
+const role = process.env.NTG_ACTIVE_ROLE;
+const arg = process.argv[2];
+if (arg === '--version') console.log('1.6.4');
+else if (arg === 'models') console.log('claude-sonnet-5-5-high Claude Sonnet 5.5 (High)');
+else {
+  fs.appendFileSync(__filename + '.calls', role + ' ' + process.argv[3] + ' ' + process.argv.at(-2) + '\\n');
+  const req = JSON.parse(process.argv.at(-1).split('\\n').at(-1));
+  const evidence = [{classification:'OBSERVED',criterion:'works',result:'checked'}];
+  const packet = {milestone_id:req.milestone_id,plan_version:req.plan_version,result_ref:req.result_ref,verdict:'GO',verification_evidence:evidence};
+  console.log(JSON.stringify({status:'SUCCESS',response:JSON.stringify(packet)}));
+}
+`, { mode: 0o755 });
+  return { cwd, agy, env, call, ok, install };
+}
+
+for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out']) {
+  test(`direct CLI provider: ${mode}`, t => {
+    const { cwd, agy, env, call, ok, install } = directCli(t);
+    if (mode === 'installed') install();
+    if (mode === 'opt-out') env.NTG_SUBAGENTS = '';
+    if (['google-ai-studio', 'auto'].includes(mode)) env.NTG_PROVIDER = mode;
+    for (const action of ['begin', 'status']) {
+      const res = call(action);
+      assert.equal(res.status, 0, res.stderr);
+      const session = JSON.parse(res.stdout).state.direct_sessions.at(-1);
+      if (mode === 'installed') assert.equal(session.agy_cli_available, true);
+    }
+    if (mode === 'installed') {
+      writeFileSync(join(cwd, 'health.js'), 'ok');
+      writeFileSync(join(cwd, '.ntg/packet.json'), JSON.stringify({ changes_made: ['health.js'],
+        verification_evidence: [{ classification: 'OBSERVED', criterion: 'works', result: 'ok' }] }));
+      assert.equal(ok('submit', '--packet', '.ntg/packet.json').verified, true);
+      assert.match(readFileSync(`${agy}.calls`, 'utf8'), /zen claude-sonnet-5-5-high -p/);
+    }
+  });
+}
+
 function createTestHarness() {
   const tempDir = mkdtempSync(join(tmpdir(), 'ntg-cmd-test-'));
   const logFile = join(tempDir, 'stub-invocations.jsonl');

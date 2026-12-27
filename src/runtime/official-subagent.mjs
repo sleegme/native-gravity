@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { isFailedChildStatus } from "../core/child-status.mjs";
+import { decideReceiptOutcome } from "../core/receipt-decision.mjs";
 import { bindHaloAnswer, redactReview } from "../core/lightweight-log.mjs";
 import { parseResponsePacket, redactStudioKey } from "../../scripts/runner.mjs";
 import { redactTelemetryText } from "../../scripts/telemetry.mjs";
@@ -50,19 +51,22 @@ function context(env, cwd) {
   return { root, brain };
 }
 
-export function officialCall(role, packet, { env, cwd, route }) {
-  if (!officialRoleEnabled(role, env)) {
+export function officialCall(role, packet, { env, cwd, route, cliUnavailable = false }) {
+  const zenFallback = role === "zen" && cliUnavailable;
+  if (!(zenFallback && configuredOfficialRoles(env) === null) && !officialRoleEnabled(role, env)) {
     return { reason: `${role} not enabled for official subagents`, disabled: true };
   }
   try {
     const { root, brain } = context(env, cwd);
-    const { slug, provider } = route();
+    const { slug, provider } = zenFallback ? { slug: "gemini-4-carbon-high", provider: "agy" } : route();
     const match = /^gemini-4-(neon|hydrogen|carbon)-(low|medium|high|xhigh)$/.exec(slug);
     if (provider !== "agy" || !match) throw new Error("No supported explicit Gemini model");
     const title = s => s[0].toUpperCase() + s.slice(1);
     const Model = `Gemini ${title(match[1])} (${match[2] === "xhigh" ? "XHigh" : title(match[2])})`;
     const id = randomUUID();
-    const instruction = role === "strix-halo"
+    const instruction = zenFallback
+      ? "Independently verify the delivered tree against all contract.acceptance_criteria, including coverage tables. Never edit or delegate. Return one JSON object echoing milestone_id, plan_version and result_ref unchanged, verdict GO or NO-GO, and verification_evidence with classification OBSERVED, exact criterion and result for each criterion. For NO-GO include nonempty repair_needs and for integrated review repair_milestones (affected IDs or [] for replan)."
+      : role === "strix-halo"
       ? "Read the bounded files and callers. Return one JSON object with caller steamroller, verdict ACCEPT, REVISE or ESCALATE and findings. Echo candidate_id_or_run_id, reviewed_diff_digest, acceptance_criteria_digest and plan_version exactly. In evidence_basis report your own non-empty observations, not a copy of the submitted evidence. Never edit or run tests."
       : role === "bobcat"
       ? "Implement and test only this bounded assignment. On success return exactly completed_report, not its wrapper. Use one path string per change and one classification per evidence row. List unknowns and deviations as strings. Never delegate."
@@ -228,6 +232,11 @@ async function verifyOfficialResult(ticket, child, { env, cwd, timeoutMs, apiKey
       throw new Error(`Invalid final packet: ${parsed.error}${detail}`);
     }
     const { packet } = parsed;
+    if (role === "zen") {
+      const decision = decideReceiptOutcome(packet, { role, env, apiKey });
+      if (!decision.valid) throw Object.assign(new Error(decision.reason), { failedStatus: decision.failedStatus });
+      return { packet: decision.packet, refused_calls: redactReview(refused_calls, { env, apiKey }) };
+    }
     if (role === "strix-halo") {
       try {
         const record = bindHaloAnswer(packet, { ...ticket.request, milestone_id: ticket.milestone_id,

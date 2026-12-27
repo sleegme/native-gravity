@@ -113,7 +113,11 @@ ntg-vnext alt --ledger .ntg/ledger.json --milestone m1 --task "Challenge our cur
 
 ### Official children (interactive direct sessions)
 
-Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. Only interactive work inside a new direct session uses these calls. Set `NTG_SUBAGENTS` before starting AGY to a comma-separated list to opt in only individually checked roles, or set it to an empty string to opt out and keep `agy --print` routing. Explicit `google-ai-studio` routing stays on Studio; `auto` may route to `agy --print` (or Studio) instead of official children. If an official call is unavailable or fails, NTG reports an actionable error and never falls back to `agy --print`; unattended runs, Zen, Instinct and Navi keep their existing execution paths. Hook registration identifies roles; an unknown child is not treated as an NTG role and cannot supply a verified review. A Stop receipt and the child transcript are local evidence, not protection against a same-user rewrite.
+Official AGY children are the default for interactive direct Bobcat, Strix Halo and Piledriver calls when `NTG_SUBAGENTS` is unset and the provider is `agy`. Before starting AGY, set it to a comma-separated list to enable only listed roles, or an empty string to keep `agy --print`. Studio and `auto` keep their own routes. An official failure never retries through the CLI. Registration, Stop and transcript checks are local evidence, not protection against a same-user rewrite.
+
+The first eligible AGY `begin` checks `agy --version` once per ledger (five-second limit). With a working CLI, Zen keeps its CLI route. If the executable is missing or the check fails, Zen uses an official Gemini 4 Carbon High child. `status`, recovery and later milestones reuse the decision. Installing the CLI affects new ledgers, not the current one. An explicit role list must include `zen` to allow that child.
+
+When `submit`, `finish-halo` or a gate retry returns `ZEN_REVIEW_NEEDED`, pass `invoke_subagent` unchanged, then run `ntg-vnext review --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`. Repeat that command with the same IDs for `WAITING_FOR_STOP`. Only a verified GO counts.
 
 After `begin`, request help only if wanted: `ntg-vnext assist --ledger .ntg/ledger.json --role bobcat --task "Implement the approved scope"` (or `--role piledriver` for advice). Pass the returned `invoke_subagent` arguments unchanged. Finish with `assist --role ROLE --request-id ID --conversation-id CHILD` on the same ledger. Check the result before submitting. If `submit` returns `HALO_REVIEW_NEEDED`, make the specified call, then use `ntg-vnext finish-halo --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`. If the official call is unavailable or fails, the helper returns a clear error; do not omit the child ID to request `agy --print` fallback. To keep `agy --print` for a role, set `NTG_SUBAGENTS` to an explicit list that excludes it (or to an empty string for all roles) before starting AGY, or use `--provider auto`, which never uses official children. Inspect any partial worker edits first. Never relay a verdict yourself.
 
@@ -222,7 +226,7 @@ Internal architecture and hook guards are covered in [Internals](internals.md).
 
 ## Install details
 
-You need **Node.js 18+**, **Antigravity CLI (`agy`) >= 1.3.0** on your `PATH`, and working model access. Global installation automatically registers the `agy` plugin via `postinstall`:
+CLI registration requires **Node.js 18+**, **Antigravity CLI (`agy`) >= 1.3.0** on your `PATH`, and working model access. The GUI-only route above applies to runtime availability, not plugin installation. Global installation automatically registers the `agy` plugin via `postinstall`:
 
 - **npm (<= 11):**
 

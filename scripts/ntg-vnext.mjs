@@ -215,8 +215,9 @@ function parseArgs(argv, env = process.env) {
   }
   if (!['init', 'begin', 'assist', 'submit', 'finish-halo', 'plan', 'run', 'replan', 'tactical-replan', 'recover', 'alt', 'status', 'review', 'navi'].includes(command)) throw new Error(USAGE);
   if (command !== 'assist' && (opts.role || opts.requestId)) throw new Error('--role and --request-id require assist');
-  if (command !== 'finish-halo' && opts.reviewId) throw new Error('--review-id requires finish-halo');
-  if (!['assist', 'finish-halo'].includes(command) && opts.conversationId) throw new Error('Unexpected --conversation-id');
+  if (!['finish-halo', 'review'].includes(command) && opts.reviewId) throw new Error('--review-id requires finish-halo or review');
+  if (!['assist', 'finish-halo'].includes(command) && !(command === 'review' && opts.reviewId) &&
+      opts.conversationId) throw new Error('Unexpected --conversation-id');
   if (command === 'finish-halo' && !opts.reviewId) throw new Error('finish-halo requires --review-id');
   if (['begin', 'submit'].includes(command) && (opts.track || opts.plan || opts.all)) {
     throw new Error('Direct work uses the approved ledger plan and track');
@@ -1608,7 +1609,9 @@ export async function main(argv, deps = {}) {
     ledgerOpen = true;
     switch (opts.command) {
       case 'begin': {
-        const handoff = controller.beginDirect(opts.milestone, { escalate: opts.escalate });
+        const handoff = controller.beginDirect(opts.milestone, {
+          escalate: opts.escalate, onCliAvailable: deps.onCliAvailable,
+        });
         return { code: 0, out: { ...handoff, state: controller.state } };
       }
       case 'assist': {
@@ -1629,7 +1632,7 @@ export async function main(argv, deps = {}) {
         });
         const staged = result.status === 'STAGED' || result.status === 'HALO_ACCEPTED';
         return {
-          code: result.verified || staged || ['HALO_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(result.status) ? 0 : 2,
+          code: result.verified || staged || ['HALO_REVIEW_NEEDED', 'ZEN_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(result.status) ? 0 : 2,
           out: {
             ...result, next_milestone: controller.ledger.nextMilestone(),
             global_completion: result.verified ? controller.declareGlobalCompletion() : null,
@@ -1709,8 +1712,15 @@ export async function main(argv, deps = {}) {
       case 'review': {
         // Gate-only retry (§4): re-run Zen on the last persisted candidate
         // without re-executing any milestone work.
-        const review = await controller.reviewCandidate(opts.milestone ?? null);
-        return { code: review.verified ? 0 : 2, out: { review, state: controller.state } };
+        const review = opts.reviewId
+          ? await controller.finishZen(opts.reviewId, opts.conversationId)
+          : await controller.reviewCandidate(opts.milestone ?? null);
+        const pending = ['ZEN_REVIEW_NEEDED', 'WAITING_FOR_STOP'].includes(review.status);
+        return { code: review.verified || pending ? 0 : 2, out: {
+          review,
+          ...(opts.reviewId && review.verified ? { global_completion: controller.declareGlobalCompletion() } : {}),
+          state: controller.state,
+        } };
       }
       case 'run': {
         if (controller.ledger.directSession()) {
@@ -1899,9 +1909,13 @@ export async function runCli(argv, io = {}) {
 }
 
 if (invokedDirectly()) {
-  ensureInstalledPluginApplied();
   const argv = process.argv.slice(2);
-  runCli(argv).then(({ code }) => {
+  // Preserve the argument-free registration shortcut. Ledger commands must
+  // never run a separate installer probe, even on an unstamped installation.
+  if (!argv.length) ensureInstalledPluginApplied();
+  runCli(argv, { deps: {
+    onCliAvailable: versionProbe => ensureInstalledPluginApplied({ versionProbe }),
+  } }).then(({ code }) => {
     process.exitCode = code;
   });
 }

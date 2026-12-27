@@ -113,7 +113,11 @@ ntg-vnext alt --ledger .ntg/ledger.json --milestone m1 --task "Challenge our cur
 
 ### 공식 하위 에이전트 (대화형 직접 세션)
 
-AGY 공식 하위 에이전트는 `NTG_SUBAGENTS`가 없고 제공자가 `agy`일 때 대화형 직접 Bobcat, Strix Halo, Piledriver 호출의 기본 경로입니다. 새 직접 제출 세션에서 대화형으로만 호출합니다. AGY 시작 전 `NTG_SUBAGENTS`에 개별 검증을 마친 역할을 쉼표로 구분해 지정하면 해당 역할만 선택하고, 빈 문자열로 지정하면 공식 경로를 끄고 기존 `agy --print` 경로를 유지합니다. 명시적인 `google-ai-studio` 경로는 Studio를 사용하고, `auto`는 공식 하위 에이전트 대신 `agy --print`(또는 Studio)로 라우팅될 수 있습니다. 공식 호출을 사용할 수 없거나 실패하면 NTG가 조치 가능한 오류를 보고하며 `agy --print`로 대체하지 않습니다. 무인 실행과 Zen, Instinct, Navi는 기존 방식을 유지합니다. 등록 파일로 역할을 판별하며 식별할 수 없는 하위 에이전트는 NTG 역할로 보지 않고 검수 결과도 인정하지 않습니다. Stop 기록과 하위 대화 로그는 로컬 증거일 뿐 같은 사용자 권한으로 둘 다 변경하면 알아낼 수 없습니다.
+제공자가 `agy`이고 `NTG_SUBAGENTS`를 설정하지 않으면 대화형 직접 세션에서 Bobcat, Strix Halo, Piledriver는 공식 하위 에이전트를 사용합니다. AGY 시작 전에 쉼표로 구분한 목록을 지정하면 해당 역할만 허용하며, 빈 문자열이면 `agy --print`를 유지합니다. Studio와 `auto`의 경로는 그대로입니다. 공식 호출이 실패해도 CLI로 재시도하지 않습니다. 등록 파일, Stop 기록과 대화 로그는 로컬 증거이며 같은 사용자 권한으로 모두 수정하면 감지할 수 없습니다.
+
+원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen은 기존 CLI를 사용합니다. 실행 파일이 없거나 확인에 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수합니다. `status`, 복구 및 다음 마일스톤은 기존 결정을 재사용합니다. CLI 설치는 새 원장부터 반영됩니다. 역할 목록을 지정했다면 `zen`을 포함해야 이 하위 에이전트를 허용합니다.
+
+`submit`, `finish-halo` 또는 검수 재시도 결과가 `ZEN_REVIEW_NEEDED`이면 `invoke_subagent` 인자를 그대로 전달한 뒤 `ntg-vnext review --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`를 실행하세요. `WAITING_FOR_STOP`이면 같은 ID로 이 명령만 반복합니다. 검증된 GO만 인정합니다.
 
 `begin` 이후 원하는 경우에만 `ntg-vnext assist --ledger .ntg/ledger.json --role bobcat --task "Implement the approved scope"`로 도움을 요청합니다(자문은 `--role piledriver`). 응답의 `invoke_subagent` 인자를 그대로 전달하고 같은 원장에서 `assist --role ROLE --request-id ID --conversation-id CHILD`로 마칩니다. 제출 전 결과를 확인하세요. `submit`이 `HALO_REVIEW_NEEDED`를 반환하면 지시된 호출 후 `ntg-vnext finish-halo --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`를 사용합니다. 공식 호출을 사용할 수 없거나 실패하면 도우미가 명확한 오류를 반환합니다. 하위 ID를 생략해 `agy --print` 경로로 전환하지 마세요. 특정 역할에 `agy --print`를 쓰려면 AGY 시작 전 `NTG_SUBAGENTS`에 해당 역할을 제외한 명시적 목록을 지정하거나 모든 역할을 끄려면 빈 문자열로 설정하세요. 공식 하위 에이전트를 사용하지 않는 `--provider auto`를 선택해도 됩니다. 부분 수정은 먼저 확인하세요. 검수 판정을 대신 전달하지 마세요.
 
@@ -198,7 +202,7 @@ ntg-dag --ledger tests/fixtures/dag-view/all-states.ledger.json --width 80 --no-
 
 ## 설치 세부 사항
 
-Node.js 18+, PATH에 있는 Antigravity CLI(`agy`) >= 1.3.0과 모델 접근 권한이 필요합니다. npm 11 이하, npm 12 이상의 `--allow-scripts`, Bun의 `--trust`, 일회성 설치와 GitHub 스크립트는 [설치 방법](README.md#설치-방법)을 참고하세요. 전역 설치 후 `postinstall`이 생략되면 `ntg`, `native-gravity` 또는 `ntg-vnext`를 한 번 실행하여 등록하세요. 설치 프로그램은 먼저 `agy plugin list --json`으로 목록을 확인합니다. `native-gravity`가 있으면 비활성 상태여도 제거하고, 없으면 바로 설치합니다. 설치 후 활성 상태를 검사합니다. 목록 조회나 해석 또는 기존 플러그인 제거에 실패하면 중단합니다. Bun에서는 이후 업데이트를 위해 두 패키지를 전역 `trustedDependencies`에 추가합니다.
+CLI를 통한 플러그인 등록에는 Node.js 18+, PATH에 있는 Antigravity CLI(`agy`) >= 1.3.0과 모델 접근 권한이 필요합니다. 위의 GUI 전용 경로는 등록 후 실행 시점에 적용됩니다. npm 11 이하, npm 12 이상의 `--allow-scripts`, Bun의 `--trust`, 일회성 설치와 GitHub 스크립트는 [설치 방법](README.md#설치-방법)을 참고하세요. 전역 설치 후 `postinstall`이 생략되면 `ntg`, `native-gravity` 또는 `ntg-vnext`를 한 번 실행하여 등록하세요. 설치 프로그램은 먼저 `agy plugin list --json`으로 목록을 확인합니다. `native-gravity`가 있으면 비활성 상태여도 제거하고, 없으면 바로 설치합니다. 설치 후 활성 상태를 검사합니다. 목록 조회나 해석 또는 기존 플러그인 제거에 실패하면 중단합니다. Bun에서는 이후 업데이트를 위해 두 패키지를 전역 `trustedDependencies`에 추가합니다.
 
 [현재 버전과 검증 범위](status.md)를 확인하세요. 원장 잠금은 한 번에 한 세션만 소유하며 Linux의 PID·토큰 기반 복구에는 `/proc`과 Python `os.pidfd_open`이 필요합니다.
 
@@ -214,4 +218,4 @@ ntg-report-issue --ledger .ntg/ledger.json
 
 ## 관련 문서
 
-[조직도](architecture.md) · [내부 동작](../internals.md) · [Navi](../navi/README.md) · [설계 명세](../specs/ntg-2.0-architecture-contract.md) · [상태](status.md) · [버전 정책](../versioning.md)
+[조직도](architecture.md) · [내부 동작](internals.md) · [Navi](../navi/README.md) · [설계 명세](../specs/ntg-2.0-architecture-contract.md) · [상태](status.md) · [버전 정책](../versioning.md)

@@ -672,6 +672,46 @@ test('postinstall in installed context applies plugin, writes stamp, is idempote
   }
 });
 
+test('installer version probe makes one bounded attempt even if agy does not respond', t => {
+  const h = createHarness();
+  t.after(h.cleanup);
+  writeFileSync(join(h.binDir, 'agy'),
+    '#!/bin/sh\necho "$*" >> "$HOME/probes"\nexec /bin/sleep 12\n');
+  const res = h.runInstaller(['install'], {}, { timeout: 9000, killSignal: 'SIGKILL' });
+  assert.equal(res.status, 1, String(res.error ?? res.stderr));
+  assert.match(res.stderr, /Could not execute `agy --version`/);
+  assert.equal(readFileSync(join(h.tempHome, 'probes'), 'utf8'), '--version\n');
+});
+
+test('installed begin registers and verifies the plugin using the same successful version probe', t => {
+  const h = createHarness();
+  t.after(h.cleanup);
+  const root = join(h.tempDir, 'node_modules/native-gravity');
+  for (const part of ['scripts', 'src', 'package.json', 'plugin.json']) {
+    cpSync(join(REPO_ROOT, part), join(root, part), { recursive: true });
+  }
+  const cwd = join(h.tempDir, 'workspace');
+  mkdirSync(cwd);
+  const env = { HOME: h.tempHome, PATH: h.binDir, STUB_AGY_LOG_FILE: h.logFile };
+  writeFileSync(join(cwd, 'plan.json'), JSON.stringify({ goal: 'Deliver', milestones: [
+    { id: 'm1', objective: 'Add health', bounded_scope: ['health.js'], acceptance_criteria: ['works'] },
+  ] }));
+  const run = (...args) => {
+    const res = spawnSync(process.execPath, [join(root, 'scripts/ntg-command.mjs'), ...args],
+      { cwd, env, encoding: 'utf8', timeout: 9000 });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  run('init', '--plan', 'plan.json');
+  assert.equal(h.readInvocations().length, 0);
+  assert.equal(run('begin').state.direct_sessions.at(-1).agy_cli_available, true);
+  run('status');
+  assert.deepEqual(h.readInvocations().map(call => call.argv), [
+    ['--version'], ['plugin', 'list', '--json'], ['plugin', 'install', root], ['plugin', 'list', '--json'],
+  ]);
+  assert.ok(existsSync(join(root, '.ntg-postinstall-applied')));
+});
+
 test('postinstall when agy is missing on PATH exits 0 with a warning on stderr', () => {
   const h = createHarness();
   try {
