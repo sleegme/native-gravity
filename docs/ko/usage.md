@@ -119,7 +119,7 @@ ntg-vnext alt --ledger .ntg/ledger.json --milestone m1 --task "Challenge our cur
 
 `submit`, `finish-halo` 또는 검수 재시도 결과가 `ZEN_REVIEW_NEEDED`이면 `invoke_subagent` 인자를 그대로 전달한 뒤 `ntg-vnext review --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`를 실행하세요. `WAITING_FOR_STOP`이면 같은 ID로 이 명령만 반복합니다. 검증된 GO만 인정합니다.
 
-`status`는 원장이 없으면 디렉터리를 만들지 않고 종료 코드 1을 반환합니다.
+`status`는 원장 옆에 기록된 마지막 경량 실행의 작업, 결과, 변경 파일, 검수 판정, 모델 및 시간을 보여 줍니다. Track L 완료는 원장의 위임 기록이 아닙니다. 로그 끝이 손상되면 경고를 별도로 표시하며 원장이 없으면 디렉터리를 만들지 않고 종료 코드 1을 반환합니다.
 
 `begin` 이후 원하는 경우에만 `ntg-vnext assist --ledger .ntg/ledger.json --role bobcat --task "Implement the approved scope"`로 도움을 요청합니다(자문은 `--role piledriver`). 응답의 `invoke_subagent` 인자를 그대로 전달하고 같은 원장에서 `assist --role ROLE --request-id ID --conversation-id CHILD`로 마칩니다. 제출 전 결과를 확인하세요. `submit`이 `HALO_REVIEW_NEEDED`를 반환하면 지시된 호출 후 `ntg-vnext finish-halo --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`를 사용합니다. 공식 호출을 사용할 수 없거나 실패하면 도우미가 명확한 오류를 반환합니다. 하위 ID를 생략해 `agy --print` 경로로 전환하지 마세요. 특정 역할에 `agy --print`를 쓰려면 AGY 시작 전 `NTG_SUBAGENTS`에 해당 역할을 제외한 명시적 목록을 지정하거나 모든 역할을 끄려면 빈 문자열로 설정하세요. 공식 하위 에이전트를 사용하지 않는 `--provider auto`를 선택해도 됩니다. 부분 수정은 먼저 확인하세요. 검수 판정을 대신 전달하지 마세요.
 

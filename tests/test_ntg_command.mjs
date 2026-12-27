@@ -39,12 +39,14 @@ const fs = require('node:fs');
 const role = process.env.NTG_ACTIVE_ROLE;
 const arg = process.argv[2];
 if (arg === '--version') console.log('1.6.4');
-else if (arg === 'models') console.log('claude-sonnet-5-5-high Claude Sonnet 5.5 (High)\\nclaude-opus-5-5-low Claude Opus 5.5 (Low)');
+else if (arg === 'models') console.log('gemini-4-hydrogen-medium Gemini 4 Hydrogen (Medium)\\ngemini-4-neon-medium Gemini 4 Neon (Medium)\\nclaude-sonnet-5-5-high Claude Sonnet 5.5 (High)\\nclaude-opus-5-5-low Claude Opus 5.5 (Low)');
 else {
   fs.appendFileSync(__filename + '.calls', role + ' ' + process.argv[3] + ' ' + process.argv.at(-2) + '\\n');
   const req = role === 'instinct' ? {} : JSON.parse(process.argv.at(-1).split('\\n').at(-1));
   const evidence = [{classification:'OBSERVED',criterion:'works',result:'checked'}];
-  const packet = role === 'instinct' ? {recommendation:'check scope'}
+  const packet = role === 'bobcat' ? {status:'READY',changes_made:['health.js'],verification_evidence:evidence}
+    : role === 'strix-halo' ? {...req,verdict:'ACCEPT',evidence_basis:['observed health']}
+    : role === 'instinct' ? {recommendation:'check scope'}
     : {milestone_id:req.milestone_id,plan_version:req.plan_version,result_ref:req.result_ref,verdict:'GO',verification_evidence:evidence};
   console.log(JSON.stringify({status:'SUCCESS',response:JSON.stringify(packet)}));
 }
@@ -79,6 +81,32 @@ for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out
     }
   });
 }
+
+test('status reports latest lightweight run for this ledger without promoting it', t => {
+  const { cwd, ok, install } = directCli(t);
+  install();
+  const before = ok('status');
+  ok('init', '--plan', 'plan.json', '--ledger', '.ntg/other.json');
+  writeFileSync(join(cwd, 'health.js'), 'ok');
+  ok('run', '--plan', 'plan.json', '--track', 'L', '--milestone', 'm1', '--task', 'Implement health');
+  const status = ok('status');
+  assert.match(status.state.next_action, /lightweight run finished.*no delegation/i);
+  assert.deepEqual(status.state.completed_milestones, []);
+  assert.deepEqual(ok('status', '--ledger', '.ntg/other.json'), before);
+  const summary = JSON.stringify(status.lightweight);
+  for (const text of ['Track L', 'Implement health', 'COMPLETED', 'gemini-4-hydrogen-medium',
+    'health.js', 'gemini-4-neon-medium', 'ACCEPT', 'Started', 'duration']) assert.ok(summary.includes(text), text);
+  const log = join(cwd, '.ntg/lightweight-runs.jsonl');
+  for (const status of ['REFUSED', 'ABANDONED']) {
+    writeFileSync(log, JSON.stringify({ track: 'L', run_id: 'm1', status }) + '\n', { flag: 'a' });
+    assert.match(JSON.stringify(ok('status').lightweight), new RegExp(status));
+  }
+  writeFileSync(log, '{bad\n', { flag: 'a' });
+  const damaged = ok('status');
+  assert.match(damaged.lightweight_warning, /malformed/i);
+  assert.equal(damaged.state.next_action, before.state.next_action);
+  assert.match(JSON.stringify(damaged.lightweight), /ABANDONED/);
+});
 
 for (const cmd of ['status', 'resume', 'graph']) {
   test(`read-only ${cmd} leaves nonexistent directory absent`, t => {

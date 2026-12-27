@@ -64,6 +64,7 @@ import {
 } from './runner.mjs';
 import { isDelegationAllowed, redactStructuredValue } from '../src/core/studio-tool-adapter.mjs';
 import { isReservedMilestoneId } from '../src/core/ledger-kernel.mjs';
+import { redactReview } from '../src/core/lightweight-log.mjs';
 import { invokeStudio } from './studio-runner.mjs';
 import { createInterface } from 'node:readline';
 import { ensureInstalledPluginApplied } from './npm-install.mjs';
@@ -810,6 +811,32 @@ export function terminateOrphanedExecutors(deadPid, ledgerPath) {
   return found.map(({ pid }) => pid);
 }
 
+function addLightweightStatus(out, { run, warning }, options) {
+  if (warning) out.lightweight_warning = warning;
+  if (!run) return;
+  const details = run.details ?? run;
+  const worker = run.worker_result;
+  const review = run.halo_review;
+  const missing = 'not recorded';
+  const changes = details.changes_made ?? worker?.changes_made;
+  const duration = Number.isFinite(details.duration_ms) ? `${details.duration_ms} ms` : missing;
+  out.lightweight = redactReview({
+    run: `Track L: ${details.task || run.goal || run.run_id} — ${run.status}`,
+    worker: `Worker: ${details.worker_model ?? worker?.slug ?? worker?.model ?? missing}; changed: ${
+      Array.isArray(changes) ? changes.join(', ') || 'none' : changes ?? missing}`,
+    reviewer: `Reviewer: ${details.reviewer_model ?? review?.slug ?? review?.model ?? missing}; verdict: ${
+      details.reviewer_verdict ?? review?.verdict ?? missing}`,
+    timing: `Started: ${details.started_at ?? missing}; duration: ${duration}`,
+  }, options);
+  const id = details.milestone_id ?? run.run_id;
+  const sameVersion = run.plan_version == null ||
+    String(run.plan_version).replace(/^v/, '') === String(out.state.plan_version).replace(/^v/, '');
+  if (run.status === 'COMPLETED' && id === out.next_milestone && sameVersion &&
+      !out.state.current_milestone && out.state.next_action === `Ready to delegate initial milestone: ${id}`) {
+    out.state = { ...out.state, next_action: `Lightweight run finished for ${id}; the ledger holds no delegation.` };
+  }
+}
+
 export async function main(argv, deps = {}) {
   const opts = parseArgs(argv, deps.env ?? process.env);
   if (opts.command !== 'recover') {
@@ -1554,6 +1581,7 @@ export async function main(argv, deps = {}) {
         .slice(0, 12)}`;
     const lResult = await controller.runTrackL({
       runId: stableRunId,
+      milestoneId: planMilestone?.id ?? opts.milestone,
       task: taskText,
       goal: goalText,
       workerRole: deps.workerRole ?? null,
@@ -1661,6 +1689,9 @@ export async function main(argv, deps = {}) {
         const rollup = computeUsageRollup(controller.state);
         if (rollup !== null) {
           out.usage = rollup;
+        }
+        if (opts.command === 'status') {
+          addLightweightStatus(out, controller.lightweightLog.latestRun(opts.ledger), spineRunnerOptions);
         }
         return {
           code: 0,

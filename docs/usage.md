@@ -119,7 +119,7 @@ The first eligible AGY `begin` checks `agy --version` once per ledger (five-seco
 
 When `submit`, `finish-halo` or a gate retry returns `ZEN_REVIEW_NEEDED`, pass `invoke_subagent` unchanged, then run `ntg-vnext review --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`. Repeat that command with the same IDs for `WAITING_FOR_STOP`. Only a verified GO counts.
 
-`status` exits 1 for a missing ledger without creating its directory.
+`status` also summarizes the last lightweight run beside the ledger: task, outcome, worker changes, reviewer verdict, models and timing. A finished Track L run is not a durable delegation. A malformed log tail produces a warning, not a failed status. A missing ledger still exits 1 without creating its directory.
 
 After `begin`, request help only if wanted: `ntg-vnext assist --ledger .ntg/ledger.json --role bobcat --task "Implement the approved scope"` (or `--role piledriver` for advice). Pass the returned `invoke_subagent` arguments unchanged. Finish with `assist --role ROLE --request-id ID --conversation-id CHILD` on the same ledger. Check the result before submitting. If `submit` returns `HALO_REVIEW_NEEDED`, make the specified call, then use `ntg-vnext finish-halo --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`. If the official call is unavailable or fails, the helper returns a clear error; do not omit the child ID to request `agy --print` fallback. To keep `agy --print` for a role, set `NTG_SUBAGENTS` to an explicit list that excludes it (or to an empty string for all roles) before starting AGY, or use `--provider auto`, which never uses official children. Inspect any partial worker edits first. Never relay a verdict yourself.
 

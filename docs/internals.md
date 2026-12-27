@@ -14,6 +14,8 @@ The first eligible AGY `begin` resolves `agy_cli_available` once per ledger. New
 
 On failure, that `begin` emits “Install the agy CLI to use Zen with Sonnet 5.5 High.” once on stderr. Instinct is `SKIPPED`; Zen records `official-subagent`, `agy-cli-unavailable`, `gemini-4-carbon-high`. With the CLI available both roles retain their native routes. A failed official attempt never replays through the CLI. `review --review-id ID --conversation-id CHILD` checks the child registration, Stop, prompt, model, transcript and verdict bindings before applying the gate.
 
+`status` projects the last non-planning Track L record from `lightweight-runs.jsonl` without saving a ledger transition. Older entries without ledger identity are directory-scoped; unrecorded fields stay unknown.
+
 - **State ownership:** Controller and kernel APIs own authoritative records. Do not write protected state through model tools.
 - **Owner-token ledger lock:** `src/core/lock-manager.mjs` writes `<pid>\ntoken:<uuid>\n` exclusively via `O_CREAT | O_EXCL` (`wx`), tracks active owner tokens in-process, and validates dead-owner PIDs before stale-lock recovery (`breakStaleLedgerLock` uses `parseLockFileContent`).
 

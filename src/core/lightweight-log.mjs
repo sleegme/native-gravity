@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { snapshotScope } from '../../scripts/coverage.mjs';
 import { decideReceiptOutcome } from './receipt-decision.mjs';
 import { redactStructuredValue } from './studio-tool-adapter.mjs';
@@ -232,6 +232,7 @@ export class LightweightLog {
       track: 'L',
       ...(status === 'COMPLETED' ? { assurance_badge: expectedBadge } : {}),
       ...(entry.worker_result ? { worker_result: structuredClone(entry.worker_result) } : {}),
+      ...(entry.details ? { details: structuredClone(entry.details) } : {}),
       status,
       plan_version: planVersion,
       goal: typeof entry.goal === 'string' ? entry.goal : '',
@@ -268,6 +269,31 @@ export class LightweightLog {
       records.push(JSON.parse(trimmed));
     }
     return records;
+  }
+
+  // Status is observational. Keep the authoritative planning reader strict,
+  // but don't let an interrupted append obscure the last complete run.
+  latestRun(ledgerPath) {
+    let text;
+    try {
+      text = readFileSync(this.logPath, 'utf8');
+    } catch (error) {
+      return error.code === 'ENOENT' ? {} : { warning: 'Cannot read lightweight run log.' };
+    }
+    let warning;
+    for (const line of text.trimEnd().split(/\r?\n/).reverse()) {
+      if (!line.trim()) continue;
+      let run;
+      try { run = JSON.parse(line); } catch { /* report invalid records below */ }
+      if (run?.track !== 'L' || typeof run.status !== 'string' || typeof run.run_id !== 'string') {
+        warning = 'Malformed lightweight run log entry; showing the last readable run if available.';
+        continue;
+      }
+      if (run.status.startsWith('PLANNING_')) continue;
+      if (run.details?.ledger && run.details.ledger !== basename(ledgerPath)) continue;
+      return { run, warning };
+    }
+    return { warning };
   }
 
   getByRunId(runId) {

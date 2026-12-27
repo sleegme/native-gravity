@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   InvalidTransitionError,
   LedgerKernel,
@@ -710,6 +710,7 @@ export class TrackRunner {
    */
   async runTrackL({
     runId,
+    milestoneId = null,
     task = "",
     goal = "",
     workerRole = null,
@@ -743,6 +744,7 @@ export class TrackRunner {
     crossFileDependency = false,
     requiresCoordinator = false,
   } = {}) {
+    const started = Date.now();
     if (!runId || typeof runId !== "string" || !runId.trim()) {
       throw new Error("Track L execution requires a non-empty runId");
     }
@@ -1031,11 +1033,23 @@ export class TrackRunner {
     observedProvider = resolvedWorkerResult?.provider || envelope?.provider || observedProvider;
     observedFallbackFrom = resolvedWorkerResult?.fallback_from || envelope?.fallback_from;
 
+    let rawHalo = haloReview;
+    const runDetails = () => redactReview({
+      ledger: this.ledgerPath ? basename(this.ledgerPath) : null,
+      milestone_id: milestoneId,
+      task: task || goal,
+      started_at: new Date(started).toISOString(),
+      duration_ms: Math.max(0, Date.now() - started),
+      worker_model: envelope?.slug ?? resolvedWorkerResult?.slug ?? modelSlug,
+      changes_made: resolvedWorkerResult?.changes_made ?? null,
+      reviewer_model: rawHalo?.slug ?? rawHalo?.model ?? null,
+      reviewer_verdict: rawHalo?.verdict ?? null,
+    }, redactOpts);
     const stopWorker = (worker_result, { recordStatus = worker_result.status } = {}) => {
       const { status } = worker_result;
       const record = this.lightweightLog.recordRun({
         run_id: runId, track: "L", plan_version: planVersion, goal: goal || task, caller,
-        status: recordStatus, worker_role: effectiveRole, worker_result,
+        status: recordStatus, worker_role: effectiveRole, worker_result, details: runDetails(),
         acceptance_criteria_digest: acceptanceCriteriaDigest,
         ...(resolvedPlanningPass ? { planning_pass: resolvedPlanningPass } : {}),
       });
@@ -1118,7 +1132,6 @@ export class TrackRunner {
       previous_verdict: previousVerdict,
     });
 
-    let rawHalo = haloReview;
     if (!rawHalo) {
       if (typeof this.#invokeHalo !== "function") {
         throw new Error("Track L requires invokeHalo for mandatory Strix Halo review");
@@ -1404,6 +1417,7 @@ export class TrackRunner {
       status: "COMPLETED",
       plan_version: planVersion,
       goal: goal || task,
+      details: runDetails(),
       caller,
       worker_role: effectiveRole,
       reviewed_diff_digest: reviewedDiffDigest,
