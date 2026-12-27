@@ -1810,7 +1810,7 @@ export class SteamrollerController {
    * failure history and records the returned framing as advisory evidence.
    */
   async requestAltFraming(task, options = {}) {
-    this.#idle();
+    this.#open();
     if (typeof task !== "string" || !task.trim()) {
       throw new TypeError("Alternate-framing task required");
     }
@@ -1818,6 +1818,12 @@ export class SteamrollerController {
     if (milestoneId !== null && !this.state.milestones.some((m) => m.id === milestoneId)) {
       throw new TypeError(`Unknown milestone for NEEDS_ALT context: "${milestoneId}"`);
     }
+    const session = this.#ledger.direct_sessions.at(-1);
+    if (this.#usesOfficialZen(session) && session.plan_version === this.#ledger.plan_version &&
+        session.status !== "ABANDONED" && (!milestoneId || milestoneId === session.milestone_id)) {
+      return deepFreeze(deepClone(session.instinct));
+    }
+    this.#idle();
     const target = selectAltTarget(
       recommendNeedsAlt(this.state.evidence, this.state._verification_history),
       milestoneId
@@ -2185,6 +2191,9 @@ export class SteamrollerController {
     }
     if (eligible && typeof this.#ledger.agy_cli_available === "boolean") {
       session.agy_cli_available = this.#ledger.agy_cli_available;
+      if (!session.agy_cli_available) {
+        session.instinct = { status: "SKIPPED", reason: "agy-cli-unavailable" };
+      }
     }
     this.#saveLedger();
     return {

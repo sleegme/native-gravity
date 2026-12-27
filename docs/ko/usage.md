@@ -115,7 +115,7 @@ ntg-vnext alt --ledger .ntg/ledger.json --milestone m1 --task "Challenge our cur
 
 제공자가 `agy`이고 `NTG_SUBAGENTS`를 설정하지 않으면 대화형 직접 세션에서 Bobcat, Strix Halo, Piledriver는 공식 하위 에이전트를 사용합니다. AGY 시작 전에 쉼표로 구분한 목록을 지정하면 해당 역할만 허용하며, 빈 문자열이면 `agy --print`를 유지합니다. Studio와 `auto`의 경로는 그대로입니다. 공식 호출이 실패해도 CLI로 재시도하지 않습니다. 등록 파일, Stop 기록과 대화 로그는 로컬 증거이며 같은 사용자 권한으로 모두 수정하면 감지할 수 없습니다.
 
-원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen은 기존 CLI를 사용합니다. 실행 파일이 없거나 확인에 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수합니다. `status`, 복구 및 다음 마일스톤은 기존 결정을 재사용합니다. CLI 설치는 새 원장부터 반영됩니다. 역할 목록을 지정했다면 `zen`을 포함해야 이 하위 에이전트를 허용합니다.
+원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen과 Instinct는 기존 CLI를 사용합니다. 실행 파일이 없거나 확인에 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수하고 Instinct는 건너뜁니다. `status`, 복구 및 다음 마일스톤은 기존 결정을 재사용합니다. CLI 설치는 새 원장부터 반영됩니다. 역할 목록을 지정했다면 `zen`을 포함해야 이 하위 에이전트를 허용합니다.
 
 `submit`, `finish-halo` 또는 검수 재시도 결과가 `ZEN_REVIEW_NEEDED`이면 `invoke_subagent` 인자를 그대로 전달한 뒤 `ntg-vnext review --ledger .ntg/ledger.json --review-id ID --conversation-id CHILD`를 실행하세요. `WAITING_FOR_STOP`이면 같은 ID로 이 명령만 반복합니다. 검증된 GO만 인정합니다.
 

@@ -46,6 +46,6 @@ Season 2 공식 명세는 [specs/ntg-2.0-architecture-contract.md](../specs/ntg-
 
 제공자가 `agy`이고 `NTG_SUBAGENTS`를 설정하지 않으면 대화형 직접 세션에서 Bobcat, Strix Halo, Piledriver는 공식 하위 에이전트를 사용합니다. 쉼표로 구분한 목록은 해당 역할만 허용하며, 빈 문자열이면 `agy --print`를 유지합니다. Studio, `auto`, 무인 실행과 Navi의 경로는 그대로입니다. 공식 호출이 실패해도 `agy --print`로 재시도하지 않습니다. 등록 파일, Stop 기록과 대화 로그는 로컬 증거이며 같은 사용자 권한으로 모두 수정하면 감지할 수 없습니다.
 
-원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen은 CLI를 사용합니다. 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수합니다. `status`, 재시도 및 다음 마일스톤에서는 확인을 반복하지 않습니다. 단일 및 통합 검수의 판정 기준은 바뀌지 않습니다. 완료 명령은 [사용법](usage.md)을 참고하세요.
+원장마다 공식 호출을 허용한 첫 AGY 직접 `begin`에서만 `agy --version`을 한 번 확인합니다(제한 시간 5초). 성공하면 Zen과 Instinct는 CLI를 사용합니다. 실패하면 Zen은 공식 Gemini 4 Carbon High 하위 에이전트로 검수하고 Instinct는 건너뜁니다. `status`, 재시도 및 다음 마일스톤에서는 확인을 반복하지 않습니다. 단일 및 통합 검수의 판정 기준은 바뀌지 않습니다. 완료 명령은 [사용법](usage.md)을 참고하세요.
 
 구현 세부 사항은 [내부 동작](internals.md), 검증 기록은 [상태](status.md)를 참고하세요.

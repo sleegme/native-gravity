@@ -12,7 +12,7 @@ Official AGY children are the default for interactive direct Bobcat, Strix Halo 
 
 The first eligible AGY `begin` resolves `agy_cli_available` once per ledger. New ledgers start with `null`; the five-second `agy --version` probe replaces it with a boolean. An unstamped package can register using the same successful probe. Older ledgers without the field reuse a recorded direct-session decision if present, otherwise remain unprobed. Neither `status` nor later milestones repeat the check.
 
-On failure, Zen records `official-subagent`, `agy-cli-unavailable`, `gemini-4-carbon-high`. With the CLI available Zen retains its native route. A failed official attempt never replays through the CLI. `review --review-id ID --conversation-id CHILD` checks the child registration, Stop, prompt, model, transcript and verdict bindings before applying the gate.
+On failure, Instinct is `SKIPPED`; Zen records `official-subagent`, `agy-cli-unavailable`, `gemini-4-carbon-high`. With the CLI available both roles retain their native routes. A failed official attempt never replays through the CLI. `review --review-id ID --conversation-id CHILD` checks the child registration, Stop, prompt, model, transcript and verdict bindings before applying the gate.
 
 - **State ownership:** Controller and kernel APIs own authoritative records. Do not write protected state through model tools.
 - **Owner-token ledger lock:** `src/core/lock-manager.mjs` writes `<pid>\ntoken:<uuid>\n` exclusively via `O_CREAT | O_EXCL` (`wx`), tracks active owner tokens in-process, and validates dead-owner PIDs before stale-lock recovery (`breakStaleLedgerLock` uses `parseLockFileContent`).

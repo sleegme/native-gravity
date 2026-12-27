@@ -301,6 +301,24 @@ for (const mode of ['single', 'integrated', 'BLOCKED', 'model', 'halo', 'missing
   });
 }
 
+test('GUI-only direct session records Instinct skip and never re-probes a failed version', async t => {
+  const h = await setup(t);
+  officialFixture(h, '', { explicit: false });
+  const probe = h.path('.ntg/agy');
+  writeFileSync(probe, '#!/bin/sh\necho "$1" >> "$0.calls"\nexit 1\n', { mode: 0o755 });
+  h.deps.runnerOptions.agyPath = probe;
+  await h.cli('begin');
+  const session = h.load().directSession();
+  assert.equal(session.agy_cli_available, false);
+  assert.deepEqual(session.instinct, { status: 'SKIPPED', reason: 'agy-cli-unavailable' });
+  assert.deepEqual((await h.cli('alt', '--task', 'diagnose')).out.advisory_alt, session.instinct);
+  await h.cli('status');
+  h.put('a.js', 'done');
+  assert.equal((await h.submit()).out.status, 'ZEN_REVIEW_NEEDED');
+  assert.equal(readFileSync(`${probe}.calls`, 'utf8'), '--version\n');
+  assert.deepEqual(h.calls, []);
+});
+
 for (const fault of ['GO', 'NO-GO', 'REVISE', 'model', 'root', 'replay', 'main', 'registration', 'unregistered',
   's6', 's6-swap', 's6-extra', 's6-unrelated', 's6-no-proof', 'extra-instruction',
   'prefixed-instruction', 'after-envelope',

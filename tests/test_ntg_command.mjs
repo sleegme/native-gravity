@@ -39,12 +39,13 @@ const fs = require('node:fs');
 const role = process.env.NTG_ACTIVE_ROLE;
 const arg = process.argv[2];
 if (arg === '--version') console.log('1.6.4');
-else if (arg === 'models') console.log('claude-sonnet-5-5-high Claude Sonnet 5.5 (High)');
+else if (arg === 'models') console.log('claude-sonnet-5-5-high Claude Sonnet 5.5 (High)\\nclaude-opus-5-5-low Claude Opus 5.5 (Low)');
 else {
   fs.appendFileSync(__filename + '.calls', role + ' ' + process.argv[3] + ' ' + process.argv.at(-2) + '\\n');
-  const req = JSON.parse(process.argv.at(-1).split('\\n').at(-1));
+  const req = role === 'instinct' ? {} : JSON.parse(process.argv.at(-1).split('\\n').at(-1));
   const evidence = [{classification:'OBSERVED',criterion:'works',result:'checked'}];
-  const packet = {milestone_id:req.milestone_id,plan_version:req.plan_version,result_ref:req.result_ref,verdict:'GO',verification_evidence:evidence};
+  const packet = role === 'instinct' ? {recommendation:'check scope'}
+    : {milestone_id:req.milestone_id,plan_version:req.plan_version,result_ref:req.result_ref,verdict:'GO',verification_evidence:evidence};
   console.log(JSON.stringify({status:'SUCCESS',response:JSON.stringify(packet)}));
 }
 `, { mode: 0o755 });
@@ -62,13 +63,17 @@ for (const mode of ['missing', 'installed', 'google-ai-studio', 'auto', 'opt-out
       assert.equal(res.status, 0, res.stderr);
       const session = JSON.parse(res.stdout).state.direct_sessions.at(-1);
       if (mode === 'installed') assert.equal(session.agy_cli_available, true);
+      if (mode !== 'missing') assert.equal(session.instinct, undefined);
     }
     if (mode === 'installed') {
       writeFileSync(join(cwd, 'health.js'), 'ok');
       writeFileSync(join(cwd, '.ntg/packet.json'), JSON.stringify({ changes_made: ['health.js'],
         verification_evidence: [{ classification: 'OBSERVED', criterion: 'works', result: 'ok' }] }));
       assert.equal(ok('submit', '--packet', '.ntg/packet.json').verified, true);
-      assert.match(readFileSync(`${agy}.calls`, 'utf8'), /zen claude-sonnet-5-5-high -p/);
+      const alt = spawnSync(process.execPath, [DEFAULT_VNEXT_SCRIPT, 'alt', '--ledger', DEFAULT_LEDGER,
+        '--task', 'check'], { cwd, env, encoding: 'utf8' });
+      assert.equal(alt.status, 0, alt.stderr);
+      assert.match(readFileSync(`${agy}.calls`, 'utf8'), /zen claude-sonnet-5-5-high -p\ninstinct claude-opus-5-5-low --print/);
     }
   });
 }
