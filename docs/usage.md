@@ -258,11 +258,11 @@ CLI registration requires **Node.js 18+**, **Antigravity CLI (`agy`) >= 1.3.0** 
 
 If you installed without `--allow-scripts` (npm 12+) or `--trust` (Bun) and `postinstall` was skipped, run `ntg` once (or `native-gravity` / `ntg-vnext`) to register the `agy` plugin automatically (and add `native-gravity` and `@sleeg/ntg` to Bun's global `trustedDependencies` for future updates).
 
-You can also run `npx --yes native-gravity`, `bunx native-gravity`, the curl installer (`curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.sh | sh`), or PowerShell (`irm https://raw.githubusercontent.com/sleegme/native-gravity/v2.2.0/scripts/install.ps1 | iex`).
+You can also run `npx --yes native-gravity`, `bunx native-gravity`, the curl installer (`curl -fsSL https://raw.githubusercontent.com/sleegme/native-gravity/v3.0.0/scripts/install.sh | sh`), or PowerShell (`irm https://raw.githubusercontent.com/sleegme/native-gravity/v3.0.0/scripts/install.ps1 | iex`).
 
 The installer checks `agy plugin list --json` first. It removes `native-gravity` only if present, including a disabled copy, then installs and checks that the plugin is enabled. A failed or unreadable list or an uninstall failure stops the install.
 
-Current release: version 2.2.0, alpha, validated across offline deterministic JS + Python test suites and host `agy models` policy surface checks.
+Current release: version 3.0.0, alpha, validated across offline deterministic JS + Python test suites and host `agy models` policy surface checks.
 
 Current limits: Crash lock PID+token termination recovery uses Linux `/proc` and Python `os.pidfd_open`; only one session owns `.ntg/ledger.json.lock` at a time.
 
