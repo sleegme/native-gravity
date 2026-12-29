@@ -3,6 +3,34 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [3.0.0](https://github.com/sleegme/native-gravity/compare/native-gravity-v2.2.0...native-gravity-v3.0.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* **test:** NTG 3.0 changes the default orchestration for new ledgers: Bobcat is the only builder and Zen judges the finished result once. Ledgers created before 3.0 keep their original flow, roles and per-milestone Zen procedure, and are not migrated on resume.
+
+### Features
+
+* attach agent-lib-snaps local skill to Hydrogen worker roles ([#252](https://github.com/sleegme/native-gravity/issues/252)) ([c29c12a](https://github.com/sleegme/native-gravity/commit/c29c12acb893edaab5971d6729a3833567323593))
+* **cli:** explain the Sonnet upgrade once on the first CLI-less begin per ledger ([db07855](https://github.com/sleegme/native-gravity/commit/db07855b07ea6045bddd5edcee8bd111fd456636))
+* **cli:** show the latest Track L result for the selected ledger ([832f5d1](https://github.com/sleegme/native-gravity/commit/832f5d146826a3e316ee18edd018d82f5e44f0f1))
+* NTG 2.1.2 — ntg update conflict/version checks & selective Piledriver invocation ([#242](https://github.com/sleegme/native-gravity/issues/242)) ([48b1023](https://github.com/sleegme/native-gravity/commit/48b1023d4f4dd9267f5a4aba37c7c3cbf2a163dd))
+* NTG 2.2.0 — Google AI Studio provider integration ([#244](https://github.com/sleegme/native-gravity/issues/244)) ([#247](https://github.com/sleegme/native-gravity/issues/247)) ([aff1348](https://github.com/sleegme/native-gravity/commit/aff13483aaadf1f73dc22be25c0f4bd8a2aa9d59))
+* NTG 3.0 follow-up: CLI-less Zen route, status summaries, Git LFS allowance ([f442fc3](https://github.com/sleegme/native-gravity/commit/f442fc37ae3981028bc44e68102b2398d1d57ece))
+* NTG 3.0 reorganisation ([4e96f1a](https://github.com/sleegme/native-gravity/commit/4e96f1a3c3f2568f2cfa1f075a3c3d8d25d805d7))
+* **runtime:** reuse one agy probe per ledger for registration and official Carbon High Zen routing ([2bf7e8f](https://github.com/sleegme/native-gravity/commit/2bf7e8f17e1c45459c7e5f0840951af547a97d0e))
+
+
+### Bug Fixes
+
+* **cli:** read ledger status without creating directories or replacing cached state ([2d22b5b](https://github.com/sleegme/native-gravity/commit/2d22b5b5321fb6172d7ed2c33be792bfffdddd65))
+* **hooks:** allow only canonical system and global Git LFS filters on guarded reads ([bf16c1f](https://github.com/sleegme/native-gravity/commit/bf16c1f55e2a345b062fb62432866bdac20b3d46))
+* remap Flash/Argon policy seats to Hydrogen/Carbon ([#250](https://github.com/sleegme/native-gravity/issues/250)) ([#251](https://github.com/sleegme/native-gravity/issues/251)) ([27cd905](https://github.com/sleegme/native-gravity/commit/27cd905df1f737e1c78f6dff6d925ca1012d5be3))
+* **runtime:** re-ask a malformed lightweight packet once before failing ([#253](https://github.com/sleegme/native-gravity/issues/253)) ([b01a245](https://github.com/sleegme/native-gravity/commit/b01a245a750ceb36574dcb16f6d4fded5db22ce9))
+* **runtime:** record skipped Instinct advice when the agy CLI is unavailable ([c0d4b1e](https://github.com/sleegme/native-gravity/commit/c0d4b1ee4db5cc3fefc6b1a5cfd8f4f94676d662))
+* **test:** isolate guard fixtures from ambient Git helpers ([5cfc61a](https://github.com/sleegme/native-gravity/commit/5cfc61a123c027b2f9accdfca093029e9e149baa))
+
 ## [2.1.0](https://github.com/sleegme/native-gravity/compare/native-gravity-v2.0.0...native-gravity-v2.1.0) (2026-11-23)
 
 
